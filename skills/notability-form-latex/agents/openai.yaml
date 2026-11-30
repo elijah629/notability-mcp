@@ -1,4 +1,0 @@
-interface:
-  display_name: "Notability"
-  short_description: "Create and view editable Notability documents"
-  default_prompt: "Use $notability-form-latex to make an editable Notability note and check how each page looks."
