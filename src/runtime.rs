@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn diffmath_has_rocm() -> bool;
     fn diffmath_device_memory(device: libc::c_int) -> usize;
     fn diffmath_set_bf16_autocast();
+    fn diffmath_set_memory_efficient_attention(enabled: bool);
     fn diffmath_set_fast_fp32_matmul();
 }
 
@@ -63,6 +64,8 @@ pub fn rocm(config: &Runtime) -> Result<Gpu> {
             .max_by_key(|&(index, bytes)| (bytes, std::cmp::Reverse(index)))
             .context("could not read visible GPU memory; set runtime.gpu_index in diffmath.toml")?,
     };
+    // ROCm 7.2 can leave an invalid HIP launch status after efficient SDPA on gfx1201.
+    unsafe { diffmath_set_memory_efficient_attention(config.memory_efficient_attention) };
     let bf16 = !matches!(config.precision, Precision::Fp32);
     if bf16 {
         unsafe { diffmath_set_bf16_autocast() };

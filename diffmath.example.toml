@@ -4,6 +4,7 @@
 # gpu_index = 0 # Omit to select the visible GPU with the most VRAM.
 precision = "bf16" # Radeon RX 9070 XT. Use "fp32" to disable BF16 autocast.
 fast_fp32_matmul = true # Allow LibTorch’s high-precision matmul mode during training.
+memory_efficient_attention = false # Avoid a HIP launch failure on the RX 9070 XT.
 
 [data]
 archive = "data/mathwriting-2024.tgz"

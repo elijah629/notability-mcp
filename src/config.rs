@@ -42,6 +42,7 @@ pub struct Runtime {
     pub gpu_index: Option<usize>,
     pub precision: Precision,
     pub fast_fp32_matmul: bool,
+    pub memory_efficient_attention: bool,
 }
 
 impl Default for Runtime {
@@ -50,6 +51,7 @@ impl Default for Runtime {
             gpu_index: None,
             precision: Precision::Auto,
             fast_fp32_matmul: true,
+            memory_efficient_attention: false,
         }
     }
 }

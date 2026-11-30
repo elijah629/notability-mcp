@@ -12,6 +12,7 @@
         LIBTORCH = "${libtorch}/torch";
         LIBTORCH_CXX11_ABI = "1";
         LD_LIBRARY_PATH = "${libtorch}/torch/lib";
+        AMDGPU_ASIC_ID_TABLE_PATHS = "${pkgs.libdrm}/share/libdrm";
       };
       dependencies = [ pkgs.sqlite pkgs.zlib ];
       toolchain = {
@@ -30,7 +31,9 @@
         buildInputs = dependencies;
         doCheck = false;
         postFixup = ''
-          wrapProgram "$out/bin/diffmath" --prefix LD_LIBRARY_PATH : "${environment.LD_LIBRARY_PATH}"
+          wrapProgram "$out/bin/diffmath" \
+            --prefix LD_LIBRARY_PATH : "${environment.LD_LIBRARY_PATH}" \
+            --suffix AMDGPU_ASIC_ID_TABLE_PATHS : "${environment.AMDGPU_ASIC_ID_TABLE_PATHS}"
         '';
         meta.mainProgram = "diffmath";
       });

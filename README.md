@@ -34,6 +34,8 @@ Ctrl+C saves the last completed update. To continue a run, set `training.resume 
 
 The example uses BF16 autocast, BF16 Muon iterations, and batches of 32 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. Batch size 32 is a starting point for a card that also drives the desktop. If training reports a GPU memory error, try `training.batch_size = 16` in a fresh run. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
+Keep `runtime.memory_efficient_attention = false` with ROCm 7.2 on the RX 9070 XT. LibTorch can use its other scaled dot-product attention backends with BF16 still enabled.
+
 The first Nix build downloads the 6.2 GB ROCm wheel and needs additional disk space for the extracted libraries. To reuse an existing ROCm LibTorch installation, enter `nix develop .#toolchain`, export `LIBTORCH` to its root, and set `LD_LIBRARY_PATH` to its library directory. If the headers and libraries are split across outputs, also set `LIBTORCH_INCLUDE` and `LIBTORCH_LIB` to the respective roots. Then run `cargo run --release -- <action>` from the repository directory.
 
 ## Data and model sizes

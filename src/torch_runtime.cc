@@ -21,6 +21,10 @@ extern "C" std::size_t diffmath_device_memory(int device) noexcept {
     return total_memory && total_memory(&bytes, device) == 0 ? bytes : 0;
 }
 
+extern "C" void diffmath_set_memory_efficient_attention(bool enabled) noexcept {
+    at::globalContext().setSDPUseMemEfficient(enabled);
+}
+
 extern "C" void diffmath_set_fast_fp32_matmul() noexcept {
     at::globalContext().setFloat32MatmulPrecision("high");
 }
