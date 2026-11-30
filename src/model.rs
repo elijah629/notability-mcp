@@ -863,7 +863,9 @@ fn align_content(graph: &Tensor, graph_mask: &Tensor, valid: &Tensor) -> Tensor 
         )
     };
     let fraction = fraction.to_kind(graph.kind());
-    let aligned = gather(&left).lerp(&gather(&right), &fraction);
+    let low = gather(&left);
+    let high = gather(&right);
+    let aligned = &low + (high - &low) * fraction;
     mask_values(&aligned, valid)
 }
 
