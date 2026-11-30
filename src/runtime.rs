@@ -7,8 +7,24 @@ unsafe extern "C" {
     fn diffmath_has_rocm() -> bool;
     fn diffmath_device_memory(device: libc::c_int) -> usize;
     fn diffmath_set_bf16_autocast();
+    fn diffmath_enter_autocast(enabled: bool) -> bool;
+    fn diffmath_exit_autocast(previous: bool);
     fn diffmath_set_memory_efficient_attention(enabled: bool);
     fn diffmath_set_fast_fp32_matmul();
+}
+
+// LibTorch keeps autocast state on the calling thread.
+pub fn autocast<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct RestoreAutocast(bool);
+
+    impl Drop for RestoreAutocast {
+        fn drop(&mut self) {
+            unsafe { diffmath_exit_autocast(self.0) };
+        }
+    }
+
+    let _restore = RestoreAutocast(unsafe { diffmath_enter_autocast(enabled) });
+    f()
 }
 
 pub struct Gpu {

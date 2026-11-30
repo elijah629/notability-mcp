@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use tch::{Device, Kind, Tensor, autocast, nn, no_grad};
+use tch::{Device, Kind, Tensor, nn, no_grad};
 
 use crate::{
     config::{Config, Stage},
@@ -99,6 +99,7 @@ fn save(
     vs: &nn::VarStore,
     optimizer: &Optimizer,
     frozen: Option<&FrozenVae>,
+    quiet: bool,
 ) -> Result<()> {
     let mut tensors = vec![(
         "manifest".into(),
@@ -134,7 +135,9 @@ fn save(
         .persist(path)
         .with_context(|| format!("publish {}", path.display()))?;
     File::open(directory)?.sync_all()?;
-    eprintln!("Saved step {} to {}", manifest.step, path.display());
+    if !quiet {
+        eprintln!("Saved step {} to {}", manifest.step, path.display());
+    }
     Ok(())
 }
 
@@ -172,7 +175,7 @@ impl Net {
             Self::Dit(net) => {
                 let vae = frozen.expect("DiT requires a frozen VAE");
                 let (clean, valid) = no_grad(|| {
-                    autocast(false, || {
+                    runtime::autocast(false, || {
                         let (mean, _, valid) = vae.model.encode(ink);
                         let clean = (&mean - &vae.mean) / &vae.std;
                         (clean * valid.unsqueeze(-1).to_kind(Kind::Float), valid)
@@ -241,7 +244,6 @@ fn latent_stats(
     limit: usize,
     std_floor: f64,
 ) -> Result<(Tensor, Tensor)> {
-    eprintln!("Measuring latent normalization on selected training data.");
     let size = source.batches().min(limit);
     let mut total = None;
     let mut square = None;
@@ -327,7 +329,7 @@ impl Compute {
         no_grad(|| {
             for i in 0..size {
                 let batch = source.batch(i * source.batches() / size, self.device, false)?;
-                let out = autocast(self.bf16, || net.loss(&batch, step, false, frozen));
+                let out = runtime::autocast(self.bf16, || net.loss(&batch, step, false, frozen));
                 for (name, value) in values(&out) {
                     totals
                         .entry(name)
@@ -441,7 +443,9 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     };
 
     if step_limit.is_some_and(|limit| manifest.step >= limit) {
-        eprintln!("Run already reached step {}.", manifest.step);
+        if !training.quiet {
+            eprintln!("Run already reached step {}.", manifest.step);
+        }
         return Ok(());
     }
 
@@ -498,6 +502,9 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
                     && vae.selection == manifest.selection,
                 "VAE and DiT require matching corpus, selection, seed, vocabulary, and [model] settings"
             );
+            if !training.quiet {
+                eprintln!("Measuring latent normalization on selected training data.");
+            }
             Some(frozen_from(
                 &mut cp,
                 compute.device,
@@ -511,14 +518,16 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     };
     drop(previous);
 
-    eprintln!(
-        "{}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
-        stage.name(),
-        compute.description,
-        source.len(),
-        training.batch_size,
-        manifest.step
-    );
+    if !training.quiet {
+        eprintln!(
+            "{}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
+            stage.name(),
+            compute.description,
+            source.len(),
+            training.batch_size,
+            manifest.step
+        );
+    }
     catch_interrupts()?;
     let mut saved_step = manifest.step;
     let mut start = Instant::now();
@@ -528,7 +537,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         let batch = source.batch(step, compute.device, true)?;
         seed(training.seed, step + 1);
         optimizer.zero_grad()?;
-        let out = autocast(compute.bf16, || {
+        let out = runtime::autocast(compute.bf16, || {
             net.loss(&batch, step, true, frozen.as_ref())
         });
         out.total
@@ -537,7 +546,9 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         let norm = optimizer.step(step)?;
         manifest.step += 1;
         examples += batch.0.size()[0];
-        if manifest.step == 1 || manifest.step.is_multiple_of(training.log_every) {
+        if !training.quiet
+            && (manifest.step == 1 || manifest.step.is_multiple_of(training.log_every))
+        {
             let report = metrics_text(
                 values(&out)
                     .map(|(name, value)| (name, value.double_value(&[])))
@@ -552,7 +563,14 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
             examples = 0;
         }
         if manifest.step.is_multiple_of(training.save_every) {
-            save(&latest, &manifest, &vs, &optimizer, frozen.as_ref())?;
+            save(
+                &latest,
+                &manifest,
+                &vs,
+                &optimizer,
+                frozen.as_ref(),
+                training.quiet,
+            )?;
             saved_step = manifest.step;
         }
         if let Some(valid) = &mut validation
@@ -567,11 +585,20 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
                 manifest.step,
                 cfg.evaluation.seed,
             )?;
-            eprintln!("valid {:>7}  {metrics}", manifest.step);
+            if !training.quiet {
+                eprintln!("valid {:>7}  {metrics}", manifest.step);
+            }
         }
     }
     if manifest.step != saved_step {
-        save(&latest, &manifest, &vs, &optimizer, frozen.as_ref())?;
+        save(
+            &latest,
+            &manifest,
+            &vs,
+            &optimizer,
+            frozen.as_ref(),
+            training.quiet,
+        )?;
     }
     Ok(())
 }

@@ -3,9 +3,22 @@
 #include <cstddef>
 #include <dlfcn.h>
 
-// tch exposes the autocast guard but leaves the device dtype at FP16.
 extern "C" void diffmath_set_bf16_autocast() noexcept {
     at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+}
+
+extern "C" bool diffmath_enter_autocast(bool enabled) noexcept {
+    const bool previous = at::autocast::is_autocast_enabled(at::kCUDA);
+    at::autocast::set_autocast_enabled(at::kCUDA, enabled);
+    at::autocast::increment_nesting();
+    return previous;
+}
+
+extern "C" void diffmath_exit_autocast(bool previous) noexcept {
+    if (at::autocast::decrement_nesting() == 0) {
+        at::autocast::clear_cache();
+    }
+    at::autocast::set_autocast_enabled(at::kCUDA, previous);
 }
 
 extern "C" bool diffmath_has_rocm() noexcept {
