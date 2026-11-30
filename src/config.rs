@@ -174,6 +174,7 @@ pub struct Training {
     pub steps: Option<usize>,
     pub vae_steps: usize,
     pub dit_steps: usize,
+    pub dit_symbol_weight: f64,
     pub batch_size: usize,
     pub seed: u64,
     pub log_every: usize,
@@ -195,6 +196,7 @@ impl Default for Training {
             steps: None,
             vae_steps: 25_000,
             dit_steps: 0,
+            dit_symbol_weight: 0.05,
             batch_size: 32,
             seed: 42,
             log_every: 25,
@@ -220,6 +222,10 @@ impl Training {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.dit_symbol_weight.is_finite() && self.dit_symbol_weight >= 0.,
+            "training.dit_symbol_weight must be finite and nonnegative"
+        );
         ensure!(self.steps != Some(0), "training.steps must be positive");
         ensure!(
             [

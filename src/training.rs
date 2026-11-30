@@ -168,6 +168,7 @@ impl Net {
         step: usize,
         train: bool,
         frozen: Option<&FrozenVae>,
+        dit_symbol_weight: f64,
     ) -> Loss {
         let (ink, tree, count) = batch;
         match self {
@@ -184,7 +185,22 @@ impl Net {
                 let point_counts =
                     ink.select(-1, 3)
                         .sum_dim_intlist([1].as_slice(), false, Kind::Float);
-                net.loss(&clean, &valid, tree, count, &point_counts, train)
+                let symbol_loss = (dit_symbol_weight > 0.).then_some(
+                    |prediction: &Tensor, conditioned: &Tensor| {
+                        let latent = prediction * &vae.std + &vae.mean;
+                        let loss = vae.model.symbol_loss(&latent, &valid, tree, conditioned);
+                        (dit_symbol_weight, loss)
+                    },
+                );
+                net.loss(
+                    &clean,
+                    &valid,
+                    tree,
+                    count,
+                    &point_counts,
+                    train,
+                    symbol_loss,
+                )
             }
         }
     }
@@ -302,6 +318,7 @@ struct Compute {
     device: Device,
     bf16: bool,
     description: String,
+    dit_symbol_weight: f64,
 }
 
 impl Compute {
@@ -311,6 +328,7 @@ impl Compute {
             device: gpu.device(),
             bf16: gpu.bf16,
             description: gpu.description(),
+            dit_symbol_weight: cfg.training.dit_symbol_weight,
         })
     }
 
@@ -329,7 +347,9 @@ impl Compute {
         no_grad(|| {
             for i in 0..size {
                 let batch = source.batch(i * source.batches() / size, self.device, false)?;
-                let out = runtime::autocast(self.bf16, || net.loss(&batch, step, false, frozen));
+                let out = runtime::autocast(self.bf16, || {
+                    net.loss(&batch, step, false, frozen, self.dit_symbol_weight)
+                });
                 for (name, value) in values(&out) {
                     totals
                         .entry(name)
@@ -538,7 +558,13 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         seed(training.seed, step + 1);
         optimizer.zero_grad()?;
         let out = runtime::autocast(compute.bf16, || {
-            net.loss(&batch, step, true, frozen.as_ref())
+            net.loss(
+                &batch,
+                step,
+                true,
+                frozen.as_ref(),
+                compute.dit_symbol_weight,
+            )
         });
         out.total
             .f_backward()

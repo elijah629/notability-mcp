@@ -48,6 +48,10 @@ Set `data.train_fraction` to use a fraction of the prepared training records. Op
 
 The defaults use model width 192, six attention heads, eight DiT blocks, and 32 latent channels. Adjust `model.width`, `model.heads`, `model.layers`, and `model.latent` before starting the VAE. Reduce `training.batch_size` to lower GPU memory use.
 
+## Fine-tune DiT symbol legibility
+
+DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
+
 ## Evaluate and sample
 
 ```sh

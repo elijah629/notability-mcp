@@ -404,6 +404,22 @@ impl MathVae {
         )
     }
 
+    pub fn symbol_loss(
+        &self,
+        latent: &Tensor,
+        valid: &Tensor,
+        tree: &Tensor,
+        conditioned: &Tensor,
+    ) -> Tensor {
+        let (symbols, _, _) = self.recognize(latent, valid, tree.size()[1]);
+        let targets = tree.select(-1, 0);
+        classification(
+            &symbols,
+            &targets,
+            &targets.gt(1).logical_and(&conditioned.unsqueeze(1)),
+        )
+    }
+
     pub fn loss(&self, ink: &Tensor, tree: &Tensor, stochastic: bool, step: u64) -> Loss {
         let cfg = &self.config;
         let valid = ink.select(-1, 3).to_kind(Kind::Bool);
@@ -700,6 +716,7 @@ impl MathDit {
         counts: &Tensor,
         point_counts: &Tensor,
         training: bool,
+        symbol_loss: Option<impl FnOnce(&Tensor, &Tensor) -> (f64, Tensor)>,
     ) -> Loss {
         let graph = self.graph.forward(tree, counts);
         let (encoding, mask, counts) = if training && self.config.condition_dropout > 0. {
@@ -721,15 +738,18 @@ impl MathDit {
         let (signal, noise_weight) = noise_schedule(&time);
         let xt = signal * clean + noise_weight * clean.randn_like();
         let predicted = self.denoise(&xt, valid, &time, &counts, &encoding, &mask);
-        let diffusion = masked_mean(&(predicted - clean).square(), valid);
+        let diffusion = masked_mean(&(&predicted - clean).square(), valid);
         let distance =
             (point_counts.to_kind(Kind::Float).log() - graph.location) * (-&graph.log_scale).exp();
         let length = (distance.square() * 0.5 + graph.log_scale).mean(Kind::Float);
-        let total = &diffusion + &length * self.config.length_weight;
-        Loss {
-            total,
-            metrics: vec![("diffusion", diffusion), ("length_nll", length)],
+        let mut total = &diffusion + &length * self.config.length_weight;
+        let mut metrics = vec![("diffusion", diffusion), ("length_nll", length)];
+        if let Some(symbol_loss) = symbol_loss {
+            let (weight, loss) = symbol_loss(&predicted, &counts.gt(0));
+            total += &loss * weight;
+            metrics.push(("dit_symbol", loss));
         }
+        Loss { total, metrics }
     }
 
     pub fn generate(
