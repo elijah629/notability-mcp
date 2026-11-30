@@ -653,44 +653,59 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 .sum()
         };
         let report = !training.quiet && (update == 1 || update.is_multiple_of(training.log_every));
+        let mut metric_names = Vec::new();
         let mut metrics = Vec::new();
         optimizer.zero_grad()?;
-        for index in microbatches {
-            let batch = source.batch(index, compute.device, true)?;
-            seed(training.seed, index + 1);
-            let out = runtime::autocast(compute.bf16, || {
-                net.loss(
+        // Keep cached BF16 parameter copies until the optimizer changes the weights.
+        runtime::autocast(compute.bf16, || -> Result<()> {
+            for index in microbatches {
+                let batch = source.batch(index, compute.device, true)?;
+                seed(training.seed, index + 1);
+                let out = net.loss(
                     &batch,
                     step,
                     true,
                     frozen.as_ref(),
                     compute.dit_symbol_weight,
-                )
-            });
-            let weight = batch.0.size()[0] as f64 / total_rows as f64;
-            let backward = if accumulation_steps == 1 {
-                out.total.f_backward()
-            } else {
-                (&out.total * weight).f_backward()
-            };
-            backward.context("backpropagate training loss")?;
-            if report {
-                if metrics.is_empty() {
-                    metrics.extend(
-                        values(&out).map(|(name, value)| (name, value.double_value(&[]) * weight)),
-                    );
-                } else {
-                    for ((_, sum), (_, value)) in metrics.iter_mut().zip(values(&out)) {
-                        *sum += value.double_value(&[]) * weight;
+                );
+                let weight = batch.0.size()[0] as f64 / total_rows as f64;
+                runtime::autocast(false, || {
+                    if accumulation_steps == 1 {
+                        out.total.f_backward()
+                    } else {
+                        (&out.total * weight).f_backward()
                     }
+                })
+                .context("backpropagate training loss")?;
+                if report {
+                    if metrics.is_empty() {
+                        metric_names.extend(values(&out).map(|(name, _)| name));
+                    }
+                    let scalars: Vec<_> = values(&out).map(|(_, value)| value.detach()).collect();
+                    metrics.push((weight, Tensor::stack(&scalars, 0)));
                 }
             }
-        }
+            Ok(())
+        })?;
         let norm = optimizer.step(step)?;
         manifest.step = update;
         examples += total_rows;
         if report {
-            let report = metrics_text(metrics.into_iter().chain(std::iter::once(("grad", norm))));
+            let (weights, samples): (Vec<_>, Vec<_>) = metrics.into_iter().unzip();
+            let batch_values =
+                Vec::<Vec<f64>>::try_from(Tensor::stack(&samples, 0).f_to_device(Device::Cpu)?)?;
+            let mut averages = vec![0.; metric_names.len()];
+            for (weight, row) in weights.into_iter().zip(batch_values) {
+                for (average, value) in averages.iter_mut().zip(row) {
+                    *average += weight * value;
+                }
+            }
+            let report = metrics_text(
+                metric_names
+                    .into_iter()
+                    .zip(averages)
+                    .chain(std::iter::once(("grad", norm))),
+            );
             eprintln!(
                 "step {:>8}  {:>7.1} expr/s  {report}",
                 manifest.step,
@@ -937,7 +952,7 @@ mod tests {
         cfg.training.dit_run = root.join("dit");
         cfg.training.vae_steps = 1;
         cfg.training.dit_steps = 1;
-        cfg.training.quiet = true;
+        cfg.training.quiet = false;
         cfg.training.validate_every = 0;
         let compute = || Compute {
             device: Device::Cpu,
@@ -1017,7 +1032,8 @@ mod tests {
         let dit = MathDit::new(&vs.root(), &saved.manifest.model, tokens.len() as i64);
         let vocab = tokens.iter().cloned().zip(0_i64..).collect();
         let rows = relast::parse("y+x")?;
-        let tree = Tensor::from_slice(&relast::encode(&rows, &vocab)).view([1, rows.len() as i64, 4]);
+        let tree =
+            Tensor::from_slice(&relast::encode(&rows, &vocab)).view([1, rows.len() as i64, 4]);
         let count = Tensor::from_slice(&[relast::symbol_count(&rows)]);
         restore(&vs, &mut saved.tensors, "model")?;
         let frozen = frozen_from(&mut saved, Device::Cpu, None)?;
