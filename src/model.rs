@@ -134,6 +134,8 @@ pub fn is_auxiliary(name: &str) -> bool {
 
 thread_local! {
     static POSITION_FREQUENCIES: RefCell<HashMap<(tch::Device, i64), Tensor>> = RefCell::new(HashMap::new());
+    static POSITION_TABLES: RefCell<HashMap<(tch::Device, i64), Tensor>> = RefCell::new(HashMap::new());
+    static NOISE_TABLES: RefCell<HashMap<(tch::Device, i64), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
     static ROTARY_TABLES: RefCell<HashMap<(tch::Device, i64, Kind), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
 }
 
@@ -147,6 +149,30 @@ fn positions(index: &Tensor, width: i64) -> Tensor {
     });
     let phase = index.to_kind(Kind::Float).unsqueeze(-1) * frequencies;
     Tensor::cat(&[phase.sin(), phase.cos()], -1)
+}
+
+fn sequence_positions(length: i64, width: i64, device: tch::Device) -> Tensor {
+    POSITION_TABLES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (device, width);
+        if cache.get(&key).is_none_or(|table| table.size()[0] < length) {
+            let table = positions(&Tensor::arange(length, (Kind::Float, device)), width);
+            cache.insert(key, table);
+        }
+        cache[&key].narrow(0, 0, length)
+    })
+}
+
+fn training_noise_schedule(indices: &Tensor, steps: i64) -> (Tensor, Tensor) {
+    NOISE_TABLES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (indices.device(), steps);
+        let (signal, noise) = cache.entry(key).or_insert_with(|| {
+            let times = Tensor::arange(steps + 1, (Kind::Float, indices.device())) / steps as f64;
+            noise_schedule(&times)
+        });
+        (signal.index_select(0, indices), noise.index_select(0, indices))
+    })
 }
 
 pub fn mask_values(tensor: &Tensor, mask: &Tensor) -> Tensor {
@@ -452,8 +478,8 @@ impl MathVae {
         let w = self.config.width;
         let device = latent.device();
         let memory = self.ocr_input.forward(latent)
-            + positions(&Tensor::arange(size[1], (Kind::Float, device)), w);
-        let query = positions(&Tensor::arange(tokens, (Kind::Float, device)), w)
+            + sequence_positions(size[1], w, device);
+        let query = sequence_positions(tokens, w, device)
             .unsqueeze(0)
             .expand([size[0], -1, -1], true);
         let attended = self.ocr_attn.forward(&query, &memory, valid);
@@ -624,10 +650,7 @@ impl GraphEncoder {
         let tokens = Tensor::stack(&[relations, symbols], 2).flatten(1, 2);
         let valid = valid.unsqueeze(-1).expand([-1, -1, 2], true).flatten(1, 2);
         let x = self.local.forward(&tokens, &valid);
-        let pos = positions(
-            &Tensor::arange(x.size()[1], (Kind::Float, x.device())),
-            x.size()[2],
-        );
+        let pos = sequence_positions(x.size()[1], x.size()[2], x.device());
         let x = x + pos;
         let normalized = self.norm.forward(&x);
         let encoded = mask_values(
@@ -758,7 +781,7 @@ impl MathDit {
             )
         } else {
             (
-                positions(&Tensor::arange(length, (Kind::Float, noisy.device())), w),
+                sequence_positions(length, w, noisy.device()),
                 None,
             )
         };
@@ -812,15 +835,14 @@ impl MathDit {
             (graph.encoded, graph.valid, counts.shallow_clone())
         };
         let steps = self.config.diffusion_timesteps;
-        let time = Tensor::randint_low(
+        let indices = Tensor::randint_low(
             1,
             steps + 1,
             [clean.size()[0]],
             (Kind::Int64, clean.device()),
-        )
-        .to_kind(Kind::Float)
-            / steps as f64;
-        let (signal, noise_weight) = noise_schedule(&time);
+        );
+        let time = indices.to_kind(Kind::Float) / steps as f64;
+        let (signal, noise_weight) = training_noise_schedule(&indices, steps);
         let xt = signal * clean + noise_weight * clean.randn_like();
         let predicted = self.denoise(&xt, valid, &time, &counts, &encoding, &mask);
         let diffusion = masked_mean(&(&predicted - clean).square(), valid);
@@ -967,6 +989,21 @@ mod dit_tests {
         let aligned = align_content(&graph, &graph_mask, &valid);
         let actual = Vec::<f32>::try_from(&aligned.to_device(Device::Cpu).flatten(0, -1)).unwrap();
         assert_eq!(actual, vec![1., 1.5, 2.5, 3., 7., 7., 0., 0.]);
+    }
+
+    #[test]
+    fn cached_positions_and_noise_match_direct_calculation() {
+        let device = Device::Cpu;
+        let ids = Tensor::from_slice(&[1_i64, 17, 500, 1000]);
+        let time = ids.to_kind(Kind::Float) / 1000.;
+        let (signal, noise) = noise_schedule(&time);
+        let (cached_signal, cached_noise) = training_noise_schedule(&ids, 1000);
+        assert!(cached_signal.allclose(&signal, 1e-6, 1e-6, false));
+        assert!(cached_noise.allclose(&noise, 1e-6, 1e-6, false));
+        let _ = sequence_positions(64, 32, device);
+        let cached = sequence_positions(13, 32, device);
+        let direct = positions(&Tensor::arange(13, (Kind::Float, device)), 32);
+        assert!(cached.allclose(&direct, 1e-6, 1e-6, false));
     }
 
     #[test]

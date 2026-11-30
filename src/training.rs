@@ -1085,6 +1085,10 @@ mod tests {
         assert_ne!(vae_data.fingerprint, dit_data.fingerprint);
         train_on(&cfg, Stage::Dit, compute())?;
 
+        let cached_run = root.join("dit-cached");
+        fs::create_dir_all(&cached_run)?;
+        fs::copy(cfg.training.dit_run.join(LATEST), cached_run.join(LATEST))?;
+
         cfg.training.resume = true;
         cfg.training.dit_steps = 2;
         cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
@@ -1113,6 +1117,22 @@ mod tests {
                 tensor.equal(&uninterrupted.tensors[name]),
                 "{name} differs after resume"
             );
+        }
+
+        cfg.training.dit_run = cached_run;
+        cfg.training.resume = true;
+        cfg.training.cache_latents = true;
+        cfg.training.prefetch_batches = 2;
+        train_on(&cfg, Stage::Dit, compute())?;
+        let cached = load(&cfg.training.dit_run, Device::Cpu)?;
+        assert_eq!(cached.manifest.step, saved.manifest.step);
+        for (name, tensor) in &saved.tensors {
+            let other = &cached.tensors[name];
+            if tensor.kind() == Kind::Float {
+                assert!(tensor.allclose(other, 1e-4, 1e-5, false), "{name} differs after cached resume");
+            } else {
+                assert!(tensor.equal(other), "{name} differs after cached resume");
+            }
         }
 
         let vs = nn::VarStore::new(Device::Cpu);
