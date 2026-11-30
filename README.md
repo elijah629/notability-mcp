@@ -55,6 +55,10 @@ For a 32-example DiT memorization run, set `data.train_fraction = 1.0` and
 trained VAE. Set `training.dit_run` to a fresh directory and
 `training.resume = false`, then run `nix run .#pipeline -- train_dit`.
 
+## Resume-safe runtime optimizations
+
+Positional frequency vectors and RoPE tables are cached by device and dtype; global gradient norms are reduced without concatenating the entire model. These changes do not alter checkpoint tensor names or optimizer settings. Floating-point reduction order can differ, so bitwise continuation from earlier binaries is not promised. The ROCm memory-efficient attention workaround remains unchanged.
+
 ## Retrain DiT with direct structural conditioning
 
 The DiT now interleaves relation and depth-aware symbol features, aligns them

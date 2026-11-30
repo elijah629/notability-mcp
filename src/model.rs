@@ -1,5 +1,7 @@
 //! Graph-conditioned diffusion and a structure-preserving stroke autoencoder.
 
+use std::{cell::RefCell, collections::HashMap};
+
 use crate::relast::RELATIONS;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -130,10 +132,19 @@ pub fn is_auxiliary(name: &str) -> bool {
     .any(|suffix| name == *suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
 }
 
+thread_local! {
+    static POSITION_FREQUENCIES: RefCell<HashMap<(tch::Device, i64), Tensor>> = RefCell::new(HashMap::new());
+    static ROTARY_TABLES: RefCell<HashMap<(tch::Device, i64, Kind), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
+}
+
 fn positions(index: &Tensor, width: i64) -> Tensor {
-    let frequencies = (Tensor::arange(width / 2, (Kind::Float, index.device()))
-        * (-10_000_f64.ln() / (width / 2 - 1) as f64))
-        .exp();
+    let frequencies = POSITION_FREQUENCIES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entry((index.device(), width)).or_insert_with(|| {
+            (Tensor::arange(width / 2, (Kind::Float, index.device()))
+                * (-10_000_f64.ln() / (width / 2 - 1) as f64)).exp()
+        }).shallow_clone()
+    });
     let phase = index.to_kind(Kind::Float).unsqueeze(-1) * frequencies;
     Tensor::cat(&[phase.sin(), phase.cos()], -1)
 }
@@ -292,26 +303,31 @@ struct Attention {
 }
 
 struct RotaryPositions {
-    cos: Tensor,
-    sin: Tensor,
+    length: i64,
+    head_width: i64,
 }
 
 impl RotaryPositions {
-    fn new(length: i64, head_width: i64, like: &Tensor) -> Self {
-        let half = head_width / 2;
-        let options = (Kind::Float, like.device());
-        let frequency = (Tensor::arange(half, options) * (-10_000_f64.ln() / half as f64)).exp();
-        let phase = Tensor::arange(length, options).unsqueeze(-1) * frequency;
-        Self {
-            cos: phase.cos(),
-            sin: phase.sin(),
-        }
+    fn new(length: i64, head_width: i64, _like: &Tensor) -> Self {
+        Self { length, head_width }
     }
 
     fn rotate(&self, projected: &Tensor) -> Tensor {
         let components = projected.chunk(2, -1);
-        let cos = self.cos.to_kind(projected.kind());
-        let sin = self.sin.to_kind(projected.kind());
+        let (cos, sin) = ROTARY_TABLES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let key = (projected.device(), self.head_width, projected.kind());
+            let replace = cache.get(&key).is_none_or(|(cos, _)| cos.size()[0] < self.length);
+            if replace {
+                let half = self.head_width / 2;
+                let options = (Kind::Float, projected.device());
+                let frequency = (Tensor::arange(half, options) * (-10_000_f64.ln() / half as f64)).exp();
+                let phase = Tensor::arange(self.length, options).unsqueeze(-1) * frequency;
+                cache.insert(key, (phase.cos().to_kind(projected.kind()), phase.sin().to_kind(projected.kind())));
+            }
+            let (cos, sin) = &cache[&key];
+            (cos.narrow(0, 0, self.length), sin.narrow(0, 0, self.length))
+        });
         let first = &components[0] * &cos - &components[1] * &sin;
         let second = &components[1] * cos + &components[0] * sin;
         Tensor::cat(&[first, second], -1)

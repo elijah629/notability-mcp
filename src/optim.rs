@@ -208,7 +208,9 @@ impl Optimizer {
                 })
                 .collect();
             ensure!(!gradients.is_empty(), "backward pass produced no gradients");
-            let norm = f64::try_from(Tensor::f_cat(&gradients, 0)?.f_norm()?)?;
+            // Reduce each gradient independently instead of allocating a full-model copy.
+            let norms: Vec<_> = gradients.iter().map(Tensor::f_norm).collect::<Result<_, _>>()?;
+            let norm = f64::try_from(Tensor::f_stack(&norms, 0)?.f_norm()?)?;
             ensure!(
                 norm.is_finite(),
                 "non-finite gradient norm at step {}",
