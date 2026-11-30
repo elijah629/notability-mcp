@@ -48,6 +48,33 @@ Set `data.train_fraction` to use a fraction of the prepared training records. Op
 
 The defaults use model width 192, six attention heads, eight DiT blocks, and 32 latent channels. Adjust `model.width`, `model.heads`, `model.layers`, and `model.latent` before starting the VAE. Reduce `training.batch_size` to lower GPU memory use.
 
+## Retrain DiT with direct structural conditioning
+
+The DiT now interleaves relation and depth-aware symbol features, aligns them
+to the valid trajectory length, and concatenates them with noisy latents before
+the input projection. Cross-attention remains available for flexible alignment.
+The count prior uses the time-dependent scaling in DiffMath Eq. 6. Length-head
+gradients are isolated from the shared structural encoder.
+
+The DiT input projection and count modulation have changed, so old DiT
+checkpoints are not compatible. The VAE architecture and weights are unchanged.
+Keep the original model and data settings and use a new run directory:
+
+```toml
+[training]
+vae_run = "runs/vae"
+dit_run = "runs/dit-structural"
+resume = false
+dit_symbol_weight = 0.05
+```
+
+Point both `evaluation.checkpoint` and `sampling.checkpoint` at
+`runs/dit-structural`. Run `nix run .#pipeline -- train_dit`. Set
+`resume = true` after the first run has saved a checkpoint. Do not retrain the
+VAE or overwrite the previous DiT checkpoint. Alignment is a normalized-position
+interpolation because symbol-to-stroke durations are not explicitly annotated;
+it is an implementation choice, not an exact reproduction of the paper.
+
 ## Fine-tune DiT symbol legibility
 
 DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.

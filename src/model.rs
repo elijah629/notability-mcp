@@ -554,13 +554,14 @@ impl GraphEncoder {
         let parents = symbols
             .constant_pad_nd([0, 0, 1, 0])
             .gather(1, &parents, false);
-        let x = self.local.forward(
-            &(symbols
-                + self.relation.forward(&tree.select(-1, 1))
-                + self.depth.forward(&tree.select(-1, 2).clamp_max(MAX_DEPTH))
-                + self.parent_projection.forward(&parents)),
-            &valid,
-        );
+        // RelAST serializes relation and depth-aware symbol nodes separately.
+        let relations = self.relation.forward(&tree.select(-1, 1));
+        let symbols = symbols
+            + self.depth.forward(&tree.select(-1, 2).clamp_max(MAX_DEPTH))
+            + self.parent_projection.forward(&parents);
+        let tokens = Tensor::stack(&[relations, symbols], 2).flatten(1, 2);
+        let valid = valid.unsqueeze(-1).expand([-1, -1, 2], true).flatten(1, 2);
+        let x = self.local.forward(&tokens, &valid);
         let pos = positions(
             &Tensor::arange(x.size()[1], (Kind::Float, x.device())),
             x.size()[2],
@@ -576,7 +577,7 @@ impl GraphEncoder {
         let length = self
             .length_head
             .forward(&Tensor::cat(
-                &[pooled, counts.to_kind(Kind::Float).log1p().unsqueeze(1)],
+                &[pooled.detach(), counts.to_kind(Kind::Float).log1p().unsqueeze(1)],
                 1,
             ))
             .to_kind(Kind::Float);
@@ -632,6 +633,7 @@ pub struct MathDit {
     null_graph: Tensor,
     input: nn::Linear,
     condition: nn::Sequential,
+    count_scale: Tensor,
     blocks: Vec<DitBlock>,
     norm: nn::LayerNorm,
     output: nn::Linear,
@@ -645,8 +647,9 @@ impl MathDit {
             config: config.clone(),
             graph: GraphEncoder::new(p / "graph", config, vocabulary),
             null_graph: p.zeros("null_graph", &[w]),
-            input: linear(p / "input", config.latent, w, true),
-            condition: feed_forward(p / "condition", w + 1, w, w, Tensor::silu),
+            input: linear(p / "input", config.latent + w, w, true),
+            condition: feed_forward(p / "condition", w, w, w, Tensor::silu),
+            count_scale: p.zeros("count_scale", &[1]),
             blocks: (0..config.layers)
                 .map(|i| DitBlock::new(&block / i, w, config.heads))
                 .collect(),
@@ -665,14 +668,20 @@ impl MathDit {
         graph_mask: &Tensor,
     ) -> Tensor {
         let w = self.config.width;
-        let condition = self.condition.forward(&Tensor::cat(
-            &[
-                positions(&(time * self.config.diffusion_timesteps as f64), w),
-                counts.to_kind(Kind::Float).log1p().unsqueeze(1),
-            ],
-            1,
+        let time_embedding = self.condition.forward(&positions(
+            &(time * self.config.diffusion_timesteps as f64),
+            w,
         ));
-        let x = self.input.forward(noisy)
+        // DiffMath Eq. 6: progressively incorporate the global symbol count.
+        let scale = self.count_scale.tanh()
+            * (Tensor::ones_like(time) - time)
+            * counts.to_kind(Kind::Float).log1p() + 1.;
+        let condition = time_embedding * scale.unsqueeze(1);
+        // The RelAST and ink sequences have different lengths. Align content
+        // by normalized position before channel fusion, retaining cross-attention
+        // in the blocks to learn nonuniform symbol durations and stroke order.
+        let aligned = align_content(graph, graph_mask, valid);
+        let x = self.input.forward(&Tensor::cat(&[noisy, &aligned], -1))
             + positions(
                 &Tensor::arange(noisy.size()[1], (Kind::Float, noisy.device())),
                 w,
@@ -827,7 +836,58 @@ impl MathDit {
     }
 }
 
+/// Resample a contiguous, prefix-masked content sequence to the valid ink
+/// length. This uses per-example lengths, so padding and batch composition do
+/// not affect alignment. A one-token CFG null condition broadcasts naturally.
+fn align_content(graph: &Tensor, graph_mask: &Tensor, valid: &Tensor) -> Tensor {
+    let size = graph.size();
+    let length = valid.size()[1];
+    let source = graph_mask
+        .sum_dim_intlist([1].as_slice(), true, Kind::Float)
+        .clamp_min(1.);
+    let target = valid
+        .sum_dim_intlist([1].as_slice(), true, Kind::Float)
+        .clamp_min(1.);
+    let positions = Tensor::arange(length, (Kind::Float, graph.device())).unsqueeze(0);
+    let index = ((positions + 0.5) * &source / target - 0.5)
+        .clamp_min(0.)
+        .minimum(&(&source - 1.));
+    let left = index.floor().to_kind(Kind::Int64);
+    let right = (&left + 1).clamp_max(size[1] - 1);
+    let fraction = (index - left.to_kind(Kind::Float)).unsqueeze(-1);
+    let gather = |idx: &Tensor| {
+        graph.gather(
+            1,
+            &idx.unsqueeze(-1).expand([-1, -1, size[2]], true),
+            false,
+        )
+    };
+    let fraction = fraction.to_kind(graph.kind());
+    let aligned = gather(&left).lerp(&gather(&right), &fraction);
+    mask_values(&aligned, valid)
+}
+
 fn noise_schedule(time: &Tensor) -> (Tensor, Tensor) {
     let angle = time.unsqueeze(1).unsqueeze(1) * std::f64::consts::FRAC_PI_2;
     (angle.cos().clamp_min(0.), angle.sin())
+}
+
+#[cfg(test)]
+mod dit_tests {
+    use super::*;
+    use tch::Device;
+
+    #[test]
+    fn content_alignment_respects_padding_and_null_condition() {
+        let graph = Tensor::from_slice(&[1_f32, 3., 99., 7., 99., 99.]).view([2, 3, 1]);
+        let graph_mask = Tensor::from_slice(&[1_i64, 1, 0, 1, 0, 0])
+            .view([2, 3])
+            .to_kind(Kind::Bool);
+        let valid = Tensor::from_slice(&[1_i64, 1, 1, 1, 1, 1, 0, 0])
+            .view([2, 4])
+            .to_kind(Kind::Bool);
+        let aligned = align_content(&graph, &graph_mask, &valid);
+        let actual = Vec::<f32>::try_from(&aligned.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+        assert_eq!(actual, vec![1., 1.5, 2.5, 3., 7., 7., 0., 0.]);
+    }
 }
