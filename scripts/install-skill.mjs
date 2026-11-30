@@ -5,16 +5,14 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { inspectRelease } from './release-files.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = path.join(repo, 'skills/notability-form-latex');
 const options = {};
 for (let i = 2; i < process.argv.length; i++) {
   const key = process.argv[i];
-  if (key === '--trained' && !options[key]) { options[key] = true; continue; }
   if (!['--to', '--decoder', '--binary', '--runtime'].includes(key) || !process.argv[i + 1] || process.argv[i + 1].startsWith('--')) {
-    console.error('Usage: node scripts/install-skill.mjs [--to DIRECTORY] [--trained | --decoder FILE --binary FILE]');
+    console.error('Usage: node scripts/install-skill.mjs [--to DIRECTORY] [--decoder FILE --binary FILE]');
     process.exit(1);
   }
   if (options[key]) throw new Error(`Duplicate option: ${key}`);
@@ -24,9 +22,7 @@ const destination = options['--to'] ?? path.join(os.homedir(), '.agents/skills/n
 if (fs.existsSync(destination)) throw new Error(`Destination exists; choose a fresh --to directory: ${destination}`);
 if (destination === source || destination.startsWith(source + path.sep)) throw new Error('Install outside the source skill directory.');
 if (Boolean(options['--decoder']) !== Boolean(options['--binary'])) throw new Error('Provide --decoder and --binary together, or omit both for PDF fields only.');
-if (options['--trained'] && options['--decoder']) throw new Error('Choose --trained or your own --decoder and --binary.');
-if (options['--runtime'] && (options['--trained'] || options['--decoder'])) throw new Error('Use the legacy installer for the earlier PDF decoder.');
-const trained = options['--trained'] ? inspectRelease(repo, { includeFiles: true }).contents : null;
+if (options['--runtime'] && options['--decoder']) throw new Error('Use the legacy installer for the earlier PDF decoder.');
 if (options['--decoder']) {
   const decoder = JSON.parse(fs.readFileSync(options['--decoder'], 'utf8'));
   if (!decoder || typeof decoder !== 'object') throw new Error('Decoder must be a JSON object.');
@@ -44,16 +40,10 @@ fs.mkdirSync(path.dirname(destination), { recursive: true });
 // Reserve a new directory. Never replace or merge an existing skill.
 fs.mkdirSync(destination);
 try {
-  for (const file of trained ? [] : sourceFiles) {
+  for (const file of sourceFiles) {
     const target = path.join(destination, path.relative(source, file));
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
-  }
-  if (trained) for (const [name, data] of trained) {
-    if (name === 'checksums.json') continue;
-    const target = path.join(destination, name);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, data, { flag: 'wx', mode: name === 'bin/ink-infer' ? 0o755 : 0o644 });
   }
   if (options['--decoder']) {
     fs.mkdirSync(path.join(destination, 'assets/models'), { recursive: true });
@@ -70,7 +60,7 @@ try {
     execFileSync('nix-store', ['--add-root', path.join(destination, '.runtime'), '--indirect', '--realise', options['--runtime']], { stdio: ['ignore', 'ignore', 'inherit'] });
     fs.symlinkSync('../.runtime/bin/notability', path.join(destination, 'bin/notability'));
   }
-  console.log(JSON.stringify({ installed: destination, mode: options['--runtime'] ? 'Native Notability and local handwriting' : trained ? 'PDF fields and bundled m027 handwriting model' : options['--decoder'] ? 'PDF fields and local handwriting model' : 'Source skill and PDF tools', verify: `node ${path.join(destination, 'scripts/verify.mjs')}` }, null, 2));
+  console.log(JSON.stringify({ installed: destination, mode: options['--runtime'] ? 'Native Notability and local handwriting' : options['--decoder'] ? 'PDF fields and local handwriting model' : 'Source skill and PDF tools', verify: `node ${path.join(destination, 'scripts/verify.mjs')}` }, null, 2));
 } catch (error) {
   fs.rmSync(destination, { recursive: true, force: true });
   throw error;

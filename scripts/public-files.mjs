@@ -3,14 +3,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { releasePath, inspectRelease } from './release-files.mjs';
 const exec = promisify(execFile);
 export const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export async function git(args) {
   return (await exec('git', args, { cwd: repo, maxBuffer: 32 * 1024 * 1024 })).stdout;
 }
 export function privatePath(name) {
-  if (name === releasePath) return false;
   const parts = name.split('/');
   if (parts.some(part => ['.git', '.env', '.aws', '.private', 'node_modules', 'target', 'legacy', 'downloads', 'resources', 'models', 'runs', 'reports', 'output', 'exports', 'private'].includes(part))) return true;
   if (parts[0] === 'data' && name !== 'data/README.md') return true;
@@ -21,7 +19,7 @@ export function privatePath(name) {
 }
 function allowed(name) {
   if (privatePath(name)) return false;
-  if ([releasePath, 'releases/SHA256SUMS', 'releases/README.md', '.githooks/pre-push'].includes(name)) return true;
+  if (name === '.githooks/pre-push') return true;
   if (['README.md', 'INSTALL.md', 'AGENTS.md', 'CONTRIBUTING.md', '.gitignore', 'flake.nix', 'flake.lock', 'data/README.md', 'src/recipes/README.md'].includes(name)) return true;
   if (/^docs\/.+\.(?:md|json|sha256)$/.test(name)) return true;
   if (/^scripts\/[a-z-]+\.mjs$/.test(name)) return true;
@@ -39,8 +37,7 @@ export async function publicFiles() {
   for (const name of files) {
     const stat = fs.lstatSync(path.join(repo, name));
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Not a regular source file: ${name}`);
-    if (stat.size > (name === releasePath ? 25_000_000 : 2_000_000)) throw new Error(`Unexpected large public file: ${name}`);
+    if (stat.size > 2_000_000) throw new Error(`Unexpected large public file: ${name}`);
   }
-  if (files.includes(releasePath)) inspectRelease(repo);
   return files;
 }

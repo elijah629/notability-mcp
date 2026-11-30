@@ -26,4 +26,4 @@ Put the built `notability` on PATH or copy it to the installed skill's `bin/`. T
 
 - `nix run .#form -- inspect /absolute/input.pdf` inspects PDF fields. [PDF form guide](skills/notability-form-latex/references/pdf-forms.md)
 - `nix run .#ink -- --help` runs the earlier model CLI. `nix run .#training -- --help` runs its optional native training backend.
-- `nix run .#install-legacy -- --trained --to /path/to/legacy-skill` installs the previously published m027 ZIP. Keep this in a separate directory whenever the current skill is installed.
+- `nix run .#install-legacy -- --decoder /path/to/decoder.json --binary /path/to/ink-infer --to /path/to/legacy-skill` installs a supplied decoder for PDF handwriting.

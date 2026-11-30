@@ -61,6 +61,3 @@ node_modules/
 decoder.json
 vocabulary.json
 /PUBLIC-SOURCE.json
-
-# The owner-approved inference release is the only public model package.
-!/releases/notability.zip

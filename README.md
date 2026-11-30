@@ -12,4 +12,4 @@ nix run . -- view /absolute/new.note --out /absolute/new-view
 
 The default flake app is `notability`. Its Rust handwriting pipeline runs on the CPU and trains only when invoked. A trained local model is required for `handwriting` and `handwritten_latex`. Original notes, review records and model weights stay private.
 
-The prior Rust engine, approved m027 ZIP, and PDF workflows remain available through the [legacy commands](INSTALL.md#legacy-workflows).
+The earlier Rust engine and PDF workflows remain available through the [legacy commands](INSTALL.md#legacy-workflows).

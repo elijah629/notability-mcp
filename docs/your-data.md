@@ -1,8 +1,8 @@
 # Use your own handwriting
 
-The current CPU workflow starts with [native backup preparation and review](../skills/notability-form-latex/references/handwriting.md). The instructions below are for the earlier sequence engine and its m027 release.
+The current CPU workflow starts with [native backup preparation and review](../skills/notability-form-latex/references/handwriting.md). The instructions below are for the earlier sequence engine.
 
-The public repository ships the framework and a separate owner-approved m027 inference download. To train your own style, supply your own writing and labels. No original source samples are distributed.
+To train your own style, supply your own writing and labels.
 
 ## Set up a local checkout
 
@@ -76,7 +76,7 @@ A recipe change needs a new model version. Evaluate the test split only after fi
 
 ## Install your decoder
 
-Build `ink-infer` using [INSTALL.md](../INSTALL.md), then install the skill with your model:
+Build `ink-infer` from the Cargo workspace, then install the skill with your model:
 
 ```sh
 node scripts/install-skill.mjs \
@@ -85,4 +85,4 @@ node scripts/install-skill.mjs \
   --binary src/target/release/ink-infer
 ```
 
-Your installed skill contains private weights. Keep it out of public commits and releases. `nix run .#ink -- export m000` creates a separate inference-only package, but it still contains those private weights. The public-source export includes only the owner-approved m027 release, not your private model export.
+Your installed skill contains private weights. Keep it out of public commits and releases. `nix run .#ink -- export m000` creates a separate inference-only package, but it still contains those private weights. Public-source exports exclude trained weights.

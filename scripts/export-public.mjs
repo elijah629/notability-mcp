@@ -17,5 +17,5 @@ try {
     checks[name] = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
   }
   fs.writeFileSync(path.join(destination, 'PUBLIC-SOURCE.json'), JSON.stringify({ description: 'Current tracked working files, without Git history or private artifacts. Review source content before publishing.', files: checks }, null, 2) + '\n');
-  console.log(`Exported ${files.length} source files to ${destination}. No Git history or personal samples copied. The approved trained release is included.`);
+  console.log(`Exported ${files.length} source files to ${destination}.`);
 } catch (error) { console.error(`Error: ${error.message}`); process.exitCode = 1; }

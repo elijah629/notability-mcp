@@ -7,8 +7,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { repo, privatePath } from './public-files.mjs';
-import { inspectRelease, releasePath } from './release-files.mjs';
-import crypto from 'node:crypto';
 const exec = promisify(execFile);
 const require = createRequire(import.meta.url);
 const { PDFDocument, PDFName } = require('../skills/notability-form-latex/vendor/pdf-lib.cjs');
@@ -64,25 +62,12 @@ try {
   for (const name of ['data/corpus.jsonl', 'models/m000/decoder.json', 'notes.note', '.env.local', 'docs/personal.png', 'skills/notability-form-latex/assets/models/decoder.json']) assert(privatePath(name));
   assert(privatePath('.private/history-before-public.git/config'));
   assert(privatePath('releases/other-model.zip'));
-  assert(!privatePath('releases/notability.zip'));
+  assert(privatePath('releases/notability.zip'));
   for (const name of ['README.md', 'docs/research/README.md', 'src/crates/ink-infer/src/main.rs', 'skills/notability-form-latex/SKILL.md']) assert(!privatePath(name));
   console.log('PASS: private artifact path checks');
 
-  const trainedInstall = path.join(temp, 'trained-skill');
-  await run(['scripts/install-skill.mjs', '--trained', '--to', trainedInstall]);
-  await run([path.join(trainedInstall, 'scripts/verify.mjs')]);
-  assert(fs.existsSync(path.join(trainedInstall, 'assets/models/decoder.json')));
-  inspectRelease(repo);
-  const badRepo = path.join(temp, 'bad-release');
-  fs.mkdirSync(path.join(badRepo, 'releases'), { recursive: true });
-  const archive = Buffer.from(fs.readFileSync(path.join(repo, releasePath)));
-  const oldName = Buffer.from('examples/plan.json'), badName = Buffer.from('examples/leak.note');
-  assert.equal(oldName.length, badName.length);
-  let cursor = 0, replacements = 0;
-  while ((cursor = archive.indexOf(oldName, cursor)) >= 0) { badName.copy(archive, cursor); cursor += badName.length; replacements++; }
-  assert(replacements >= 2);
-  fs.writeFileSync(path.join(badRepo, releasePath), archive);
-  fs.writeFileSync(path.join(badRepo, 'releases/SHA256SUMS'), `${crypto.createHash('sha256').update(archive).digest('hex')}  notability.zip\n`);
-  assert.throws(() => inspectRelease(badRepo), /Unapproved release entry/);
-  console.log('PASS: trained installation and rejection of a source-note path inside its ZIP');
+  const retiredInstall = path.join(temp, 'retired-skill');
+  await assert.rejects(run(['scripts/install-skill.mjs', '--trained', '--to', retiredInstall]), { code: 1 });
+  assert(!fs.existsSync(retiredInstall));
+  console.log('PASS: retired bundled model installation is unavailable');
 } finally { fs.rmSync(temp, { recursive: true, force: true }); }

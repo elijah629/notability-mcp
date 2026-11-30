@@ -14,11 +14,9 @@
           in builtins.elem relative [ "Cargo.toml" "Cargo.lock" "crates" "recipes" "export-flake.nix" ]
             || lib.hasPrefix "crates/" relative || lib.hasPrefix "recipes/" relative;
       };
-      # The single distributed skill holds the selected inference weights.
-      skill = pkgs.runCommand "notability-skill" { nativeBuildInputs = [ pkgs.unzip ]; } ''
-        mkdir -p $out
-        unzip -q ${./releases/notability.zip} -d $TMPDIR
-        cp -r $TMPDIR/notability-form-latex/. $out/
+      skill = pkgs.runCommand "notability-skill" { } ''
+        mkdir -p "$out"
+        cp -r ${./skills/notability-form-latex}/. "$out/"
       '';
       libtorch = import ./src/nix/libtorch-rocm.nix { inherit pkgs; };
       trainingRuntime = import ./src/nix/ort-training.nix { inherit pkgs; };
@@ -72,7 +70,6 @@
         text = workspace + ''
           mkdir -p "$work"
           cd "$work"
-          export INK_DEFAULT_MODEL="''${INK_DEFAULT_MODEL:-${skill}/assets/models}"
           exec ${binary}/bin/ink "$@"
         '';
       };
@@ -104,13 +101,11 @@
         name = "notability-form";
         runtimeInputs = [ pkgs.nodejs ];
         text = ''
-          export INK_DECODER="''${INK_DECODER:-${skill}/assets/models/decoder.json}"
           export INK_BINARY="''${INK_BINARY:-${engine}/bin/ink-infer}"
           exec node ${self}/skills/notability-form-latex/scripts/form.mjs "$@"
         '';
       };
       check = nodeApp "notability-check" "scripts/check-public.mjs";
-      checkRelease = nodeApp "notability-check-release" "scripts/check-release.mjs";
       test = nodeApp "notability-test" "scripts/test-tools.mjs";
       exportSource = nodeApp "notability-export-source" "scripts/export-public.mjs";
       app = package: name: { type = "app"; program = "${package}/bin/${name}"; };
@@ -130,7 +125,6 @@
         install-legacy = app legacyInstall "notability-legacy-install";
         form = app form "notability-form";
         check = app check "notability-check";
-        check-release = app checkRelease "notability-check-release";
         test = app test "notability-test";
         export-source = app exportSource "notability-export-source";
       };
