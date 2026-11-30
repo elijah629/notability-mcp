@@ -63,6 +63,8 @@ the input projection. Cross-attention remains available for flexible alignment.
 The count prior uses the time-dependent scaling in DiffMath Eq. 6. Length-head
 gradients are isolated from the shared structural encoder.
 
+Set `model.dit_rope = true` in a fresh DiT run to use convolutional input position features and rotary self-attention as in Appendix A.3 of the paper. Existing checkpoints keep their original position encoding.
+
 The DiT input projection and count modulation have changed, so old DiT
 checkpoints are not compatible. The VAE architecture and weights are unchanged.
 Use a new DiT run directory:

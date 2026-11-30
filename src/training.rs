@@ -486,6 +486,8 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         seed: training.seed,
     };
     let tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
+    let mut model = cfg.model.clone();
+    model.dit_rope &= stage == Stage::Dit;
     let mut manifest = Manifest {
         version: VERSION,
         stage,
@@ -494,7 +496,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         max_points: corpus.max_points,
         max_tokens: corpus.max_tokens,
         tokens,
-        model: cfg.model.clone(),
+        model,
         optimizer: cfg.optimizer.clone(),
         dit_adamw: stage == Stage::Dit,
         vae: None,
@@ -966,6 +968,7 @@ mod tests {
         cfg.model.width = 32;
         cfg.model.heads = 4;
         cfg.model.latent = 8;
+        cfg.model.dit_rope = true;
         let dit_data = corpus::prepare(
             &archive,
             &cfg.data.database,
@@ -993,6 +996,8 @@ mod tests {
         assert_eq!(saved.manifest.selection.max_examples, Some(32));
         assert_eq!(saved.manifest.model.width, 32);
         assert_eq!(saved.manifest.model.latent, 4);
+        assert!(saved.manifest.model.dit_rope);
+        assert!(saved.tensors.contains_key("model.position.weight"));
         assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
 
         cfg.training.resume = false;
@@ -1007,7 +1012,32 @@ mod tests {
             );
         }
 
+        let vs = nn::VarStore::new(Device::Cpu);
+        let tokens = &saved.manifest.tokens;
+        let dit = MathDit::new(&vs.root(), &saved.manifest.model, tokens.len() as i64);
+        let vocab = tokens.iter().cloned().zip(0_i64..).collect();
+        let rows = relast::parse("y+x")?;
+        let tree = Tensor::from_slice(&relast::encode(&rows, &vocab)).view([1, rows.len() as i64, 4]);
+        let count = Tensor::from_slice(&[relast::symbol_count(&rows)]);
+        restore(&vs, &mut saved.tensors, "model")?;
         let frozen = frozen_from(&mut saved, Device::Cpu, None)?;
+        let generated = dit.generate(
+            &frozen.model,
+            &tree,
+            &count,
+            (&frozen.mean, &frozen.std),
+            &SampleOptions {
+                max_points: 32,
+                steps: 3,
+                seed: 42,
+                points: Some(13),
+                guidance: 1.,
+                length_variation: 0.,
+            },
+        );
+        assert_eq!(generated.size(), [13, 3]);
+        assert!(bool::try_from(generated.isfinite().all())?);
+
         let token_ids = Vec::<i64>::try_from(frozen.symbol_ids.unwrap())?;
         for (token, id) in saved.manifest.tokens.iter().zip(token_ids) {
             assert_eq!(

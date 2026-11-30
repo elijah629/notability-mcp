@@ -27,6 +27,7 @@ pub struct ModelConfig {
     pub relation_weight: f64,
     pub depth_weight: f64,
     pub diffusion_timesteps: i64,
+    pub dit_rope: bool,
     pub condition_dropout: f64,
     pub length_weight: f64,
 }
@@ -50,6 +51,7 @@ impl Default for ModelConfig {
             relation_weight: 0.04,
             depth_weight: 0.01,
             diffusion_timesteps: 1000,
+            dit_rope: false,
             condition_dropout: 0.1,
             length_weight: 0.05,
         }
@@ -68,6 +70,10 @@ impl ModelConfig {
         ensure!(
             self.latent > 0 && self.layers > 0 && (1..i64::MAX).contains(&self.diffusion_timesteps),
             "model.latent, model.layers, and model.diffusion_timesteps must be positive"
+        );
+        ensure!(
+            !self.dit_rope || (self.width / self.heads) % 2 == 0,
+            "model.dit_rope requires an even attention head width"
         );
         for (name, value) in [
             ("coord_beta", self.coord_beta),
@@ -285,6 +291,33 @@ struct Attention {
     out: nn::Linear,
 }
 
+struct RotaryPositions {
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl RotaryPositions {
+    fn new(length: i64, head_width: i64, like: &Tensor) -> Self {
+        let half = head_width / 2;
+        let options = (Kind::Float, like.device());
+        let frequency = (Tensor::arange(half, options) * (-10_000_f64.ln() / half as f64)).exp();
+        let phase = Tensor::arange(length, options).unsqueeze(-1) * frequency;
+        Self {
+            cos: phase.cos(),
+            sin: phase.sin(),
+        }
+    }
+
+    fn rotate(&self, projected: &Tensor) -> Tensor {
+        let components = projected.chunk(2, -1);
+        let cos = self.cos.to_kind(projected.kind());
+        let sin = self.sin.to_kind(projected.kind());
+        let first = &components[0] * &cos - &components[1] * &sin;
+        let second = &components[1] * cos + &components[0] * sin;
+        Tensor::cat(&[first, second], -1)
+    }
+}
+
 impl Attention {
     fn new(p: nn::Path, width: i64, heads: i64) -> Self {
         Self {
@@ -300,9 +333,23 @@ impl Attention {
     }
 
     fn forward(&self, query: &Tensor, context: &Tensor, valid: &Tensor) -> Tensor {
+        self.attend(query, context, valid, None)
+    }
+
+    fn attend(
+        &self,
+        query: &Tensor,
+        context: &Tensor,
+        valid: &Tensor,
+        rotary: Option<&RotaryPositions>,
+    ) -> Tensor {
         let q = self.split(&self.q.forward(query));
         let kv = self.kv.forward(context).chunk(2, -1);
         let (k, v) = (self.split(&kv[0]), self.split(&kv[1]));
+        let (q, k) = match rotary {
+            Some(positions) => (positions.rotate(&q), positions.rotate(&k)),
+            None => (q, k),
+        };
         let mask = valid.unsqueeze(1).unsqueeze(1);
         let attended =
             Tensor::scaled_dot_product_attention(&q, &k, &v, Some(&mask), 0., false, None, false);
@@ -615,10 +662,11 @@ impl DitBlock {
         graph: &Tensor,
         graph_mask: &Tensor,
         condition: &Tensor,
+        rotary: Option<&RotaryPositions>,
     ) -> Tensor {
         let m = self.modulation.forward(condition).unsqueeze(1).chunk(9, -1);
         let y = self.norm.forward(x) * (&m[1] + 1.) + &m[0];
-        let x = x + &m[2] * self.self_attn.forward(&y, &y, valid);
+        let x = x + &m[2] * self.self_attn.attend(&y, &y, valid, rotary);
         let y = self.norm.forward(&x) * (&m[4] + 1.) + &m[3];
         let x = x + &m[5] * self.cross_attn.forward(&y, graph, graph_mask);
         let y = self.norm.forward(&x) * (&m[7] + 1.) + &m[6];
@@ -631,6 +679,7 @@ pub struct MathDit {
     graph: GraphEncoder,
     null_graph: Tensor,
     input: nn::Linear,
+    position: Option<Convolution>,
     condition: nn::Sequential,
     count_scale: Tensor,
     blocks: Vec<DitBlock>,
@@ -647,6 +696,9 @@ impl MathDit {
             graph: GraphEncoder::new(p / "graph", config, vocabulary),
             null_graph: p.zeros("null_graph", &[w]),
             input: linear(p / "input", config.latent + w, w, true),
+            position: config
+                .dit_rope
+                .then(|| Convolution::new(p / "position", w, 3, 1, 1, false)),
             condition: feed_forward(p / "condition", w, w, w, Tensor::silu),
             count_scale: p.zeros("count_scale", &[1]),
             blocks: (0..config.layers)
@@ -674,20 +726,29 @@ impl MathDit {
         // DiffMath Eq. 6: progressively incorporate the global symbol count.
         let scale = self.count_scale.tanh()
             * (Tensor::ones_like(time) - time)
-            * counts.to_kind(Kind::Float).log1p() + 1.;
+            * counts.to_kind(Kind::Float).log1p()
+            + 1.;
         let condition = time_embedding * scale.unsqueeze(1);
         // The RelAST and ink sequences have different lengths. Align content
         // by normalized position before channel fusion, retaining cross-attention
         // in the blocks to learn nonuniform symbol durations and stroke order.
         let aligned = align_content(graph, graph_mask, valid);
-        let x = self.input.forward(&Tensor::cat(&[noisy, &aligned], -1))
-            + positions(
-                &Tensor::arange(noisy.size()[1], (Kind::Float, noisy.device())),
-                w,
-            );
-        let mut x = mask_values(&x, valid);
+        let input = self.input.forward(&Tensor::cat(&[noisy, &aligned], -1));
+        let length = noisy.size()[1];
+        let (pos, rotary) = if let Some(conv) = &self.position {
+            (
+                conv.forward(&mask_values(&input, valid)),
+                Some(RotaryPositions::new(length, w / self.config.heads, noisy)),
+            )
+        } else {
+            (
+                positions(&Tensor::arange(length, (Kind::Float, noisy.device())), w),
+                None,
+            )
+        };
+        let mut x = mask_values(&(input + pos), valid);
         for block in &self.blocks {
-            x = block.forward(&x, valid, graph, graph_mask, &condition);
+            x = block.forward(&x, valid, graph, graph_mask, &condition, rotary.as_ref());
         }
         mask_values(
             &self
@@ -890,5 +951,19 @@ mod dit_tests {
         let aligned = align_content(&graph, &graph_mask, &valid);
         let actual = Vec::<f32>::try_from(&aligned.to_device(Device::Cpu).flatten(0, -1)).unwrap();
         assert_eq!(actual, vec![1., 1.5, 2.5, 3., 7., 7., 0., 0.]);
+    }
+
+    #[test]
+    fn rotary_attention_uses_relative_positions() {
+        let q = Tensor::from_slice(&[1_f32, 2., 3., 4.]);
+        let k = Tensor::from_slice(&[4_f32, 3., 2., 1.]);
+        let rotary = RotaryPositions::new(5, 4, &q);
+        let q = rotary.rotate(&q);
+        let k = rotary.rotate(&k);
+        let score = |i, j| q.get(i).dot(&k.get(j)).double_value(&[]);
+
+        assert!((score(0, 0) - 20.).abs() < 1e-5);
+        assert!((score(0, 1) - score(2, 3)).abs() < 1e-5);
+        assert!((score(0, 1) - score(0, 3)).abs() > 1e-2);
     }
 }
