@@ -1,10 +1,8 @@
-# Copy this file to diffmath.toml and run: nix run .
-# Actions: device, prepare, inspect, train_vae, train_dit, evaluate, sample
-action = "prepare"
+# Copy this file to diffmath.toml. Select the action with nix run .#pipeline -- <action>.
 
 [runtime]
-gpu_index = 0
-precision = "auto" # BF16 autocast on ROCm. Set "fp32" to disable BF16 autocast.
+# gpu_index = 0 # Omit to select the visible GPU with the most VRAM.
+precision = "bf16" # Radeon RX 9070 XT. Use "fp32" to disable BF16 autocast.
 fast_fp32_matmul = true # Allow LibTorch’s high-precision matmul mode during training.
 
 [data]
@@ -61,20 +59,21 @@ vae_run = "runs/vae"
 dit_run = "runs/dit"
 # vae_checkpoint = "runs/vae/latest.ot" # Defaults to the latest checkpoint in vae_run.
 resume = false
-# steps = 25000 # Total updates for this stage, including resumed updates. Omit to run until Ctrl+C.
-batch_size = 16
+vae_steps = 25000 # Total updates, including resumed updates. Zero runs until Ctrl+C.
+dit_steps = 0
+batch_size = 32 # Starting point for the 16 GiB RX 9070 XT.
 seed = 42
 log_every = 25
-save_every = 250
-validate_every = 500 # Zero disables periodic validation.
-validation_batches = 24
+save_every = 500
+validate_every = 1000 # Zero disables periodic validation.
+validation_batches = 16
 latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [evaluation]
 checkpoint = "runs/dit" # Run directory or .ot file.
 split = "valid"
-batch_size = 16
+batch_size = 32
 # max_batches = 32
 seed = 2026
 

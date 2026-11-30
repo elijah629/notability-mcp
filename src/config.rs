@@ -27,18 +27,6 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    Device,
-    Prepare,
-    Inspect,
-    TrainVae,
-    TrainDit,
-    Evaluate,
-    Sample,
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
@@ -51,7 +39,7 @@ pub enum Precision {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Runtime {
-    pub gpu_index: usize,
+    pub gpu_index: Option<usize>,
     pub precision: Precision,
     pub fast_fp32_matmul: bool,
 }
@@ -59,7 +47,7 @@ pub struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            gpu_index: 0,
+            gpu_index: None,
             precision: Precision::Auto,
             fast_fp32_matmul: true,
         }
@@ -69,7 +57,6 @@ impl Default for Runtime {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub action: Action,
     #[serde(default)]
     pub runtime: Runtime,
     #[serde(default)]
@@ -91,7 +78,9 @@ impl Config {
         let input = fs::read_to_string(CONFIG_PATH).with_context(|| {
             format!("Read {CONFIG_PATH} from the current directory. Start with the example in the repository.")
         })?;
-        toml_edit::de::from_str(&input).with_context(|| format!("Read settings from {CONFIG_PATH}"))
+        toml_edit::de::from_str(&input).with_context(|| {
+            format!("Read settings from {CONFIG_PATH}. Select the action on the command line")
+        })
     }
 }
 
@@ -181,6 +170,8 @@ pub struct Training {
     pub vae_checkpoint: Option<PathBuf>,
     pub resume: bool,
     pub steps: Option<usize>,
+    pub vae_steps: usize,
+    pub dit_steps: usize,
     pub batch_size: usize,
     pub seed: u64,
     pub log_every: usize,
@@ -199,12 +190,14 @@ impl Default for Training {
             vae_checkpoint: None,
             resume: false,
             steps: None,
-            batch_size: 16,
+            vae_steps: 25_000,
+            dit_steps: 0,
+            batch_size: 32,
             seed: 42,
             log_every: 25,
-            save_every: 250,
-            validate_every: 500,
-            validation_batches: 24,
+            save_every: 500,
+            validate_every: 1_000,
+            validation_batches: 16,
             latent_stats_batches: 64,
             latent_std_floor: 0.05,
         }
@@ -212,6 +205,16 @@ impl Default for Training {
 }
 
 impl Training {
+    pub fn step_limit(&self, stage: Stage) -> Option<usize> {
+        self.steps.or_else(|| {
+            let limit = match stage {
+                Stage::Vae => self.vae_steps,
+                Stage::Dit => self.dit_steps,
+            };
+            (limit != 0).then_some(limit)
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(self.steps != Some(0), "training.steps must be positive");
         ensure!(
@@ -249,7 +252,7 @@ impl Default for Evaluation {
         Self {
             checkpoint: "runs/dit".into(),
             split: "valid".into(),
-            batch_size: 16,
+            batch_size: 32,
             max_batches: None,
             seed: 2026,
         }

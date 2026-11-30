@@ -7,16 +7,58 @@ mod render;
 mod runtime;
 mod training;
 
-use anyhow::{Result, ensure};
-use config::{Action, Config, Stage};
+use anyhow::{Context, Result, bail, ensure};
+use config::{Config, Stage};
+
+const USAGE: &str = "\
+Usage: nix run .#pipeline -- <action>
+
+  device     Show the selected ROCm device
+  prepare    Build the MathWriting database
+  inspect    Show database statistics
+  train_vae  Train the trajectory autoencoder
+  train_dit  Train the latent diffusion model
+  evaluate   Measure held-out losses
+  sample     Generate SVG ink from LaTeX
+
+All pipeline settings come from diffmath.toml.";
+
+enum Action {
+    Device,
+    Prepare,
+    Inspect,
+    TrainVae,
+    TrainDit,
+    Evaluate,
+    Sample,
+}
+
+impl Action {
+    fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "device" => Self::Device,
+            "prepare" => Self::Prepare,
+            "inspect" => Self::Inspect,
+            "train_vae" => Self::TrainVae,
+            "train_dit" => Self::TrainDit,
+            "evaluate" => Self::Evaluate,
+            "sample" => Self::Sample,
+            _ => bail!("unknown action {name:?}\n\n{USAGE}"),
+        })
+    }
+}
 
 fn run() -> Result<()> {
-    ensure!(
-        std::env::args_os().len() == 1,
-        "edit diffmath.toml to select the action and settings"
-    );
+    let mut args = std::env::args_os().skip(1);
+    let name = args.next().with_context(|| USAGE)?;
+    ensure!(args.next().is_none(), "expected one action\n\n{USAGE}");
+    if name == "--help" || name == "-h" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let action = Action::parse(name.to_str().context("action must be valid UTF-8")?)?;
     let settings = Config::read()?;
-    match settings.action {
+    match action {
         Action::Prepare => {
             let data = &settings.data;
             data.validate_prepare()?;
@@ -33,12 +75,11 @@ fn run() -> Result<()> {
         }
         Action::Inspect => print_metadata(&corpus::metadata(&settings.data.database)?)?,
         Action::Device => {
-            let (_, bf16) = runtime::rocm(&settings.runtime)?;
+            let gpu = runtime::rocm(&settings.runtime)?;
             println!(
-                "ROCm device {} (of {} visible), {}",
-                settings.runtime.gpu_index,
-                tch::Cuda::device_count(),
-                if bf16 { "BF16 autocast" } else { "FP32" }
+                "{}  ({} visible)",
+                gpu.description(),
+                tch::Cuda::device_count()
             );
         }
         Action::TrainVae => training::train(&settings, Stage::Vae)?,

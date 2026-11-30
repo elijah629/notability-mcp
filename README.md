@@ -4,24 +4,37 @@ Generate handwritten math from LaTeX as ordered pen trajectories. The Rust imple
 
 ## Train on the Radeon RX 9070 XT
 
-From the repository directory, copy the example once and run the selected action.
+Run these commands from the repository root. The action comes after `--`. All settings, including paths and training limits, live in `diffmath.toml`. See [diffmath.example.toml](diffmath.example.toml).
 
-```sh
-cp diffmath.example.toml diffmath.toml
-nix run .
-```
+1. Create the local config if it is missing.
+   ```sh
+   test -f diffmath.toml || cp diffmath.example.toml diffmath.toml
+   ```
+   If you have a config from the old CLI, remove the top-level `action` line. The updated example has the RX 9070 XT settings.
+2. Check that ROCm selects the card with about 16 GiB of VRAM.
+   ```sh
+   nix run .#pipeline -- device
+   ```
+   If needed, set `runtime.gpu_index` explicitly. The host needs the AMDGPU driver and access to `/dev/kfd` and the DRM render device. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.0/reference/system-requirements.html)
+3. Prepare the database from the MathWriting archive. Skip `prepare` if you already have a prepared database at `data.database`.
+   ```sh
+   nix run .#pipeline -- prepare
+   nix run .#pipeline -- inspect
+   ```
+4. Train the VAE. The default stops at 25,000 updates and saves `runs/vae/latest.ot`.
+   ```sh
+   nix run .#pipeline -- train_vae
+   ```
+5. Train the DiT using the frozen VAE checkpoint. The default runs until you press Ctrl+C. Keep the same model, data selection, and seed across stages.
+   ```sh
+   nix run .#pipeline -- train_dit
+   ```
 
-All settings live in [diffmath.example.toml](diffmath.example.toml). Edit your local `diffmath.toml` and run `nix run .` after each change. The executable accepts no arguments.
+Ctrl+C saves the last completed update. To continue a run, set `training.resume = true` and repeat that stage's command. Set it back to `false` when starting a fresh stage. The `vae_steps` and `dit_steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. A previous `training.steps` setting overrides both stage limits. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
 
-1. **Prepare.** Set `action = "prepare"` to stream the archive into the SQLite database. `action = "inspect"` reports accepted and skipped examples by split. Preparation and inspection can run without GPU access.
-2. **Train the VAE.** Set `action = "train_vae"`. For an initial run, set `training.steps = 25000` or choose your own budget.
-3. **Train the diffusion model.** Set `action = "train_dit"` and choose the DiT step budget. This reads `latest.ot` from `training.vae_run` by default and keeps the VAE frozen. Keep the same model, data selection, and seed as the VAE run.
+The example uses BF16 autocast, BF16 Muon iterations, and batches of 32 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. Batch size 32 is a starting point for a card that also drives the desktop. If training reports a GPU memory error, try `training.batch_size = 16` in a fresh run. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
-With `training.steps` omitted, training runs until Ctrl+C. A graceful stop saves the last completed update. Set `training.resume = true` to resume the selected run. The step budget counts all updates, including the ones in the checkpoint. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust writes `latest.ot` checkpoints with optimizer state. Start fresh from the prepared data if your previous run used Python `.pt` checkpoints.
-
-Nix packages the Rust executable with ROCm LibTorch for x86-64 Linux. The RX 9070 XT uses the `gfx1201` target. The host needs the AMDGPU driver and permission to access `/dev/kfd` and the DRM render device. Set `action = "device"` to check GPU visibility. Training defaults to BF16 autocast and FP32 model parameters. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/develop/reference/system-requirements.html)
-
-The first Nix build downloads the 6.2 GB ROCm wheel and needs additional disk space for the extracted libraries. To reuse an existing ROCm LibTorch installation, enter `nix develop .#toolchain`, export `LIBTORCH` to its root, and set `LD_LIBRARY_PATH` to its library directory. If the headers and libraries are split across outputs, also set `LIBTORCH_INCLUDE` and `LIBTORCH_LIB` to the respective roots. Then run `cargo run --release` from the repository directory.
+The first Nix build downloads the 6.2 GB ROCm wheel and needs additional disk space for the extracted libraries. To reuse an existing ROCm LibTorch installation, enter `nix develop .#toolchain`, export `LIBTORCH` to its root, and set `LD_LIBRARY_PATH` to its library directory. If the headers and libraries are split across outputs, also set `LIBTORCH_INCLUDE` and `LIBTORCH_LIB` to the respective roots. Then run `cargo run --release -- <action>` from the repository directory.
 
 ## Data and model sizes
 
@@ -33,6 +46,11 @@ The defaults use model width 192, six attention heads, eight DiT blocks, and 32 
 
 ## Evaluate and sample
 
-Set `action = "evaluate"` to measure held-out VAE losses or DiT denoising and length losses, depending on the checkpoint. Set `action = "sample"` with `sampling.latex` and a DiT checkpoint to generate SVG and optional stroke JSON. Each run draws a fresh random seed unless configured. Use a new SVG or JSON filename for each sample. Compare generated formulas separately from held-out losses.
+```sh
+nix run .#pipeline -- evaluate
+nix run .#pipeline -- sample
+```
+
+Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Set `sampling.latex` to the formula and choose a new SVG or JSON filename for each sample. Each run draws a fresh random seed unless configured. Compare generated formulas separately from held-out losses.
 
 The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses RMSprop for auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)

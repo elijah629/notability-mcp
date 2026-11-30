@@ -1,5 +1,7 @@
 #include <ATen/Context.h>
 #include <ATen/autocast_mode.h>
+#include <cstddef>
+#include <dlfcn.h>
 
 // tch exposes the autocast guard but leaves the device dtype at FP16.
 extern "C" void diffmath_set_bf16_autocast() noexcept {
@@ -8,6 +10,15 @@ extern "C" void diffmath_set_bf16_autocast() noexcept {
 
 extern "C" bool diffmath_has_rocm() noexcept {
     return at::globalContext().hasROCM();
+}
+
+extern "C" std::size_t diffmath_device_memory(int device) noexcept {
+    // LibTorch loads HIP. Resolve the runtime API without requiring a separate SDK.
+    using TotalMemory = int (*)(std::size_t*, int);
+    static const auto total_memory =
+        reinterpret_cast<TotalMemory>(dlsym(RTLD_DEFAULT, "hipDeviceTotalMem"));
+    std::size_t bytes = 0;
+    return total_memory && total_memory(&bytes, device) == 0 ? bytes : 0;
 }
 
 extern "C" void diffmath_set_fast_fp32_matmul() noexcept {

@@ -37,11 +37,11 @@
       app = {
         type = "app";
         program = "${diffmath}/bin/diffmath";
-        meta.description = "Run the action in diffmath.toml";
+        meta.description = "Run a DiffMath pipeline action with settings from diffmath.toml";
       };
     in {
-      packages.${system} = { default = diffmath; rocm = diffmath; };
-      apps.${system} = { default = app; rocm = app; };
+      packages.${system} = { default = diffmath; pipeline = diffmath; rocm = diffmath; };
+      apps.${system} = { default = app; pipeline = app; rocm = app; };
       devShells.${system} = {
         default = pkgs.mkShell (toolchain // environment);
         toolchain = pkgs.mkShell toolchain;

@@ -1,15 +1,43 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tch::{Cuda, Device};
 
 use crate::config::{Precision, Runtime};
 
 unsafe extern "C" {
     fn diffmath_has_rocm() -> bool;
+    fn diffmath_device_memory(device: libc::c_int) -> usize;
     fn diffmath_set_bf16_autocast();
     fn diffmath_set_fast_fp32_matmul();
 }
 
-pub fn rocm(config: &Runtime) -> Result<(Device, bool)> {
+pub struct Gpu {
+    index: usize,
+    memory: usize,
+    pub bf16: bool,
+}
+
+impl Gpu {
+    pub fn device(&self) -> Device {
+        Device::Cuda(self.index)
+    }
+
+    pub fn description(&self) -> String {
+        let precision = if self.bf16 { "BF16 autocast" } else { "FP32" };
+        let mut description = format!("ROCm device {}  {precision}", self.index);
+        if self.memory != 0 {
+            let gib = self.memory as f64 / (1_u64 << 30) as f64;
+            description.push_str(&format!("  {gib:.1} GiB VRAM"));
+        }
+        description
+    }
+}
+
+fn memory(index: usize) -> usize {
+    // The index comes from HIP's device count and the wrapper owns its output.
+    unsafe { diffmath_device_memory(index as libc::c_int) }
+}
+
+pub fn rocm(config: &Runtime) -> Result<Gpu> {
     // Both functions operate on LibTorch state and receive no Rust pointers.
     ensure!(
         unsafe { diffmath_has_rocm() },
@@ -19,15 +47,31 @@ pub fn rocm(config: &Runtime) -> Result<(Device, bool)> {
         Cuda::is_available(),
         "ROCm cannot see a GPU. Check the AMDGPU driver and permissions on /dev/kfd and /dev/dri/renderD*."
     );
-    ensure!(
-        config.gpu_index < Cuda::device_count() as usize,
-        "runtime.gpu_index is outside the visible GPU range"
-    );
+    let count = Cuda::device_count() as usize;
+    let (index, memory) = match config.gpu_index {
+        Some(index) => {
+            ensure!(
+                index < count,
+                "runtime.gpu_index is outside the visible GPU range"
+            );
+            (index, memory(index))
+        }
+        None if count == 1 => (0, memory(0)),
+        None => (0..count)
+            .map(|index| (index, memory(index)))
+            .filter(|&(_, bytes)| bytes > 0)
+            .max_by_key(|&(index, bytes)| (bytes, std::cmp::Reverse(index)))
+            .context("could not read visible GPU memory; set runtime.gpu_index in diffmath.toml")?,
+    };
     let bf16 = !matches!(config.precision, Precision::Fp32);
     if bf16 {
         unsafe { diffmath_set_bf16_autocast() };
     }
-    Ok((Device::Cuda(config.gpu_index), bf16))
+    Ok(Gpu {
+        index,
+        memory,
+        bf16,
+    })
 }
 
 pub fn configure_training(config: &Runtime) {

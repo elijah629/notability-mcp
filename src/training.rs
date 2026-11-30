@@ -299,12 +299,17 @@ fn metrics_text(metrics: impl IntoIterator<Item = (&'static str, f64)>) -> Strin
 struct Compute {
     device: Device,
     bf16: bool,
+    description: String,
 }
 
 impl Compute {
     fn new(cfg: &Config) -> Result<Self> {
-        let (device, bf16) = runtime::rocm(&cfg.runtime)?;
-        Ok(Self { device, bf16 })
+        let gpu = runtime::rocm(&cfg.runtime)?;
+        Ok(Self {
+            device: gpu.device(),
+            bf16: gpu.bf16,
+            description: gpu.description(),
+        })
     }
 
     fn validate(
@@ -375,6 +380,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     let compute = Compute::new(cfg)?;
     runtime::configure_training(&cfg.runtime);
     let training = &cfg.training;
+    let step_limit = training.step_limit(stage);
     let data = &cfg.data;
     let run = match stage {
         Stage::Vae => &training.vae_run,
@@ -434,7 +440,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         None
     };
 
-    if training.steps.is_some_and(|limit| manifest.step >= limit) {
+    if step_limit.is_some_and(|limit| manifest.step >= limit) {
         eprintln!("Run already reached step {}.", manifest.step);
         return Ok(());
     }
@@ -506,10 +512,9 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     drop(previous);
 
     eprintln!(
-        "{}  ROCm device {}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
+        "{}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
         stage.name(),
-        cfg.runtime.gpu_index,
-        if compute.bf16 { "BF16" } else { "FP32" },
+        compute.description,
         source.len(),
         training.batch_size,
         manifest.step
@@ -518,8 +523,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     let mut saved_step = manifest.step;
     let mut start = Instant::now();
     let mut examples = 0;
-    while !STOP.load(Ordering::Relaxed) && training.steps.is_none_or(|limit| manifest.step < limit)
-    {
+    while !STOP.load(Ordering::Relaxed) && step_limit.is_none_or(|limit| manifest.step < limit) {
         let step = manifest.step;
         let batch = source.batch(step, compute.device, true)?;
         seed(training.seed, step + 1);
