@@ -398,6 +398,17 @@ fn values(loss: &Loss) -> impl Iterator<Item = (&'static str, &Tensor)> {
         .chain(loss.metrics.iter().map(|(key, value)| (*key, value)))
 }
 
+// Synchronize only on explicitly profiled updates. Ordinary training remains asynchronous.
+fn profile_boundary(enabled: bool, device: Device, start: &mut Instant, total: &mut f64) {
+    if enabled {
+        if let Device::Cuda(index) = device {
+            tch::Cuda::synchronize(index as i64);
+        }
+        *total += start.elapsed().as_secs_f64() * 1000.;
+        *start = Instant::now();
+    }
+}
+
 fn metrics_text(metrics: impl IntoIterator<Item = (&'static str, f64)>) -> String {
     metrics
         .into_iter()
@@ -734,9 +745,19 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 .sum()
         };
         let report = !training.quiet && (update == 1 || update.is_multiple_of(training.log_every));
+        let profiling = training.profile_every != 0 && update.is_multiple_of(training.profile_every);
+        let mut profile = [0_f64; 6];
+        let mut phase = Instant::now();
+        if profiling {
+            if let Device::Cuda(index) = compute.device {
+                tch::Cuda::synchronize(index as i64);
+            }
+            phase = Instant::now();
+        }
         let mut metric_names = Vec::new();
         let mut metrics = Vec::new();
         optimizer.zero_grad()?;
+        profile_boundary(profiling, compute.device, &mut phase, &mut profile[0]);
         // Keep cached BF16 parameter copies until the optimizer changes the weights.
         runtime::autocast(compute.bf16, || -> Result<()> {
             for index in microbatches {
@@ -746,15 +767,31 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                     } else {
                         train_cache.as_ref().expect("cache").batch(&source.batch_ids(index, true))?
                     }.to_device(compute.device);
+                    profile_boundary(profiling, compute.device, &mut phase, &mut profile[1]);
                     seed(training.seed, index + 1);
                     let out = net.cached_loss(&batch, true, frozen.as_ref().expect("cached VAE"), compute.dit_symbol_weight);
                     (out, batch.clean.size()[0])
                 } else {
                     let batch = source.batch(index, compute.device, true)?;
+                    profile_boundary(profiling, compute.device, &mut phase, &mut profile[1]);
                     seed(training.seed, index + 1);
-                    let out = net.loss(&batch, step, true, frozen.as_ref(), compute.dit_symbol_weight);
+                    let out = if profiling {
+                        if let Net::Dit(dit) = &net {
+                            let vae = frozen.as_ref().expect("DiT frozen VAE");
+                            let (ink, tree, count) = &batch;
+                            let (clean, valid) = encode_clean(vae, ink);
+                            let points = ink.select(-1, 3).sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                            profile_boundary(true, compute.device, &mut phase, &mut profile[2]);
+                            dit_loss(dit, vae, &clean, &valid, tree, count, &points, true, compute.dit_symbol_weight)
+                        } else {
+                            net.loss(&batch, step, true, frozen.as_ref(), compute.dit_symbol_weight)
+                        }
+                    } else {
+                        net.loss(&batch, step, true, frozen.as_ref(), compute.dit_symbol_weight)
+                    };
                     (out, batch.0.size()[0])
                 };
+                profile_boundary(profiling, compute.device, &mut phase, &mut profile[3]);
                 let weight = rows as f64 / total_rows as f64;
                 runtime::autocast(false, || {
                     if accumulation_steps == 1 {
@@ -764,6 +801,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                     }
                 })
                 .context("backpropagate training loss")?;
+                profile_boundary(profiling, compute.device, &mut phase, &mut profile[4]);
                 if report {
                     if metrics.is_empty() {
                         metric_names.extend(values(&out).map(|(name, _)| name));
@@ -775,6 +813,11 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
             Ok(())
         })?;
         let norm = optimizer.step(step)?;
+        profile_boundary(profiling, compute.device, &mut phase, &mut profile[5]);
+        if profiling {
+            eprintln!("profile step {update} (ms, synchronized): zero_grad {:.2}  load+transfer {:.2}  vae {:.2}  forward {:.2}  backward {:.2}  optimizer {:.2}",
+                profile[0], profile[1], profile[2], profile[3], profile[4], profile[5]);
+        }
         manifest.step = update;
         examples += total_rows;
         if report {

@@ -76,6 +76,7 @@ dit_accumulation_steps = 1 # Microbatches per DiT optimizer update.
 dit_symbol_weight = 0.05 # Symbol loss through the frozen VAE recognizer. Zero disables it.
 cache_latents = false # Opt in to verified persistent FP32 DiT latent caching.
 prefetch_batches = 2 # CPU cached batches ahead; zero disables the worker.
+profile_every = 0 # Synchronize and time phases on every Nth update; zero disables profiling.
 batch_size = 32 # Starting point for the 16 GiB RX 9070 XT.
 seed = 42
 log_every = 25

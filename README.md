@@ -61,6 +61,8 @@ Positional frequency vectors and RoPE tables are cached by device and dtype; glo
 
 Set `training.cache_latents = true` and `training.prefetch_batches = 2` to build and reuse persistent FP32 latent/encoded graph caches for the selected training and validation splits. The cache is stored in the DiT run directory, keyed by corpus, vocabulary, selected IDs, VAE weights and normalization statistics. It is built atomically and verified against representative live encodings including shuffled batches before use. It requires disk space and a one-time encoding pass. Cached batches are CPU-prefetched in the original deterministic order; GPU transfers remain on the training thread. Set `cache_latents = false` to use the old path if verification fails. These options are not part of the checkpoint manifest; set `resume = true` and leave model, optimizer, and batch settings unchanged. Cache results are checked within tolerance, not guaranteed bitwise identical across batch shapes.
 
+For opt-in timing, set `training.profile_every = 100` (or another positive interval). This prints synchronized wall times for batch preparation/transfers, live VAE encoding, forward, backward and optimizer phases. The measurement introduces synchronization, so use `profile_every = 0` for sustained throughput benchmarks. It does not alter the checkpoint or batch order.
+
 ## Retrain DiT with direct structural conditioning
 
 The DiT now interleaves relation and depth-aware symbol features, aligns them
