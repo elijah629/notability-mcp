@@ -267,7 +267,9 @@ impl Default for Evaluation {
 #[serde(default, deny_unknown_fields)]
 pub struct Sampling {
     pub checkpoint: PathBuf,
-    pub latex: String,
+    // Accept this key in configs created before the prompt moved to the CLI.
+    #[serde(rename = "latex")]
+    _legacy_latex: Option<String>,
     pub svg: PathBuf,
     pub json: Option<PathBuf>,
     pub seed: Option<u64>,
@@ -284,7 +286,7 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             checkpoint: "runs/dit".into(),
-            latex: String::new(),
+            _legacy_latex: None,
             svg: "runs/example.svg".into(),
             json: None,
             seed: None,

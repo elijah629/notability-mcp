@@ -52,9 +52,9 @@ The defaults use model width 192, six attention heads, eight DiT blocks, and 32 
 
 ```sh
 nix run .#pipeline -- evaluate
-nix run .#pipeline -- sample
+nix run .#pipeline -- sample '\frac{x^2+1}{\sqrt{y}}'
 ```
 
-Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Set `sampling.latex` to the formula and choose a new SVG or JSON filename for each sample. Each run draws a fresh random seed unless configured. Compare generated formulas separately from held-out losses.
+Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Each successful sample replaces the SVG at `sampling.svg` and draws a fresh random seed unless configured. If `sampling.json` is enabled, use a fresh JSON filename for each run. Compare generated formulas separately from held-out losses.
 
 The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses RMSprop for auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)

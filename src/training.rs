@@ -649,7 +649,7 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn sample(cfg: &Config) -> Result<()> {
+pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
     let request = &cfg.sampling;
     ensure!(request.steps > 0, "sampling.steps must be positive");
     ensure!(
@@ -671,7 +671,7 @@ pub fn sample(cfg: &Config) -> Result<()> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg")),
         "sampling.svg must name an SVG file"
     );
-    for path in std::iter::once(&request.svg).chain(request.json.iter()) {
+    if let Some(path) = &request.json {
         ensure!(
             !path.exists(),
             "output already exists at {}",
@@ -682,7 +682,7 @@ pub fn sample(cfg: &Config) -> Result<()> {
         request.json.as_ref() != Some(&request.svg),
         "sampling.svg and sampling.json must be different paths"
     );
-    let rows = relast::parse(&request.latex)?;
+    let rows = relast::parse(latex)?;
     let compute = Compute::new(cfg)?;
     let mut cp = load(&request.checkpoint, compute.device)?;
     let saved = &cp.manifest;
@@ -752,7 +752,7 @@ pub fn sample(cfg: &Config) -> Result<()> {
             raw: request.json.as_deref(),
             threshold: request.pen_threshold,
             seed: options.seed as u64,
-            latex: &request.latex,
+            latex,
             padding: request.padding,
             pen_width: request.pen_width,
         },

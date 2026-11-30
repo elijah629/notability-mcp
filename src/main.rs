@@ -7,6 +7,8 @@ mod render;
 mod runtime;
 mod training;
 
+use std::ffi::OsString;
+
 use anyhow::{Context, Result, bail, ensure};
 use config::{Config, Stage};
 
@@ -19,9 +21,11 @@ Usage: nix run .#pipeline -- <action>
   train_vae  Train the trajectory autoencoder
   train_dit  Train the latent diffusion model
   evaluate   Measure held-out losses
-  sample     Generate SVG ink from LaTeX
+  sample '<latex>'  Generate SVG ink from LaTeX
 
-All pipeline settings come from diffmath.toml.";
+Pipeline settings come from diffmath.toml.";
+
+const SAMPLE_USAGE: &str = "Usage: nix run .#pipeline -- sample '<latex>'";
 
 enum Action {
     Device,
@@ -30,33 +34,48 @@ enum Action {
     TrainVae,
     TrainDit,
     Evaluate,
-    Sample,
+    Sample(String),
+    Help(&'static str),
 }
 
 impl Action {
-    fn parse(name: &str) -> Result<Self> {
-        Ok(match name {
+    fn parse(name: &str, mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let action = match name {
             "device" => Self::Device,
             "prepare" => Self::Prepare,
             "inspect" => Self::Inspect,
             "train_vae" => Self::TrainVae,
             "train_dit" => Self::TrainDit,
             "evaluate" => Self::Evaluate,
-            "sample" => Self::Sample,
+            "sample" => {
+                let latex = args.next().context(SAMPLE_USAGE)?;
+                match latex.to_str().context("LaTeX must be valid UTF-8")? {
+                    "-h" | "--help" => Self::Help(SAMPLE_USAGE),
+                    value if value.trim().is_empty() => bail!("LaTeX is empty\n\n{SAMPLE_USAGE}"),
+                    value => Self::Sample(value.to_owned()),
+                }
+            }
+            "-h" | "--help" => Self::Help(USAGE),
             _ => bail!("unknown action {name:?}\n\n{USAGE}"),
-        })
+        };
+        let usage = if name == "sample" {
+            SAMPLE_USAGE
+        } else {
+            USAGE
+        };
+        ensure!(args.next().is_none(), "unexpected argument\n\n{usage}");
+        Ok(action)
     }
 }
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let name = args.next().with_context(|| USAGE)?;
-    ensure!(args.next().is_none(), "expected one action\n\n{USAGE}");
-    if name == "--help" || name == "-h" {
-        println!("{USAGE}");
+    let action = Action::parse(name.to_str().context("action must be valid UTF-8")?, args)?;
+    if let Action::Help(usage) = action {
+        println!("{usage}");
         return Ok(());
     }
-    let action = Action::parse(name.to_str().context("action must be valid UTF-8")?)?;
     let settings = Config::read()?;
     match action {
         Action::Prepare => {
@@ -85,7 +104,8 @@ fn run() -> Result<()> {
         Action::TrainVae => training::train(&settings, Stage::Vae)?,
         Action::TrainDit => training::train(&settings, Stage::Dit)?,
         Action::Evaluate => training::evaluate(&settings)?,
-        Action::Sample => training::sample(&settings)?,
+        Action::Sample(latex) => training::sample(&settings, &latex)?,
+        Action::Help(_) => unreachable!(),
     }
     Ok(())
 }

@@ -81,7 +81,6 @@ seed = 2026
 
 [sampling]
 checkpoint = "runs/dit"
-latex = '\frac{x^2+1}{\sqrt{y}}' # Single quotes keep LaTeX backslashes literal.
 svg = "runs/example.svg"
 # json = "runs/example.json"
 # seed = 2026 # Omit for a new random seed each run.

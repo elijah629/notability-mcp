@@ -65,11 +65,9 @@ pub fn save_sample(points: &[[f32; 3]], sample: Sample<'_>) -> Result<usize> {
         pen_width.is_finite() && pen_width > 0.,
         "pen width must be positive and finite"
     );
-    for path in [Some(svg), raw].into_iter().flatten() {
-        ensure!(!path.exists(), "output already exists: {}", path.display());
-    }
     if let Some(raw) = raw {
         ensure!(svg != raw, "SVG and JSON must use different paths");
+        ensure!(!raw.exists(), "output already exists: {}", raw.display());
     }
 
     let mut strokes: Vec<Vec<[f32; 2]>> = vec![vec![]];
@@ -96,7 +94,14 @@ pub fn save_sample(points: &[[f32; 3]], sample: Sample<'_>) -> Result<usize> {
         max[1] - min[1] + 2. * padding,
     ];
 
-    let mut output = open_output(svg)?;
+    let directory = svg
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(directory)?;
+    let temporary = tempfile::NamedTempFile::new_in(directory)
+        .with_context(|| format!("stage SVG for {}", svg.display()))?;
+    let mut output = BufWriter::new(temporary);
     writeln!(
         output,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x:.6} {y:.6} {width:.6} {height:.6}">"#
@@ -125,7 +130,11 @@ pub fn save_sample(points: &[[f32; 3]], sample: Sample<'_>) -> Result<usize> {
         }
     }
     writeln!(output, "  </g>\n</svg>")?;
-    output.flush()?;
+    output
+        .into_inner()
+        .with_context(|| format!("flush SVG for {}", svg.display()))?
+        .persist(svg)
+        .with_context(|| format!("publish SVG to {}", svg.display()))?;
     if let Some(raw) = raw {
         let mut json = open_output(raw)?;
         serde_json::to_writer(
