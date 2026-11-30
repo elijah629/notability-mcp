@@ -1,5 +1,5 @@
 {
-  description = "One local handwriting and PDF form skill";
+  description = "One local Notability document and handwriting skill";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/6510408d147d8c5e6d76043e899e9251756f6a75";
 
   outputs = { self, nixpkgs }:
@@ -28,6 +28,8 @@
         src = source;
         cargoLock.lockFile = ./src/Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+        cargoBuildFlags = [ "--exclude" "notability-cli" "--workspace" ];
+        cargoTestFlags = [ "--exclude" "notability-cli" "--workspace" ];
         buildFeatures = lib.optional native "rocm";
         # Native optimizer fixtures run explicitly, never during an install.
         doCheck = !native;
@@ -45,6 +47,16 @@
       });
       engine = makeEngine false;
       nativeEngine = makeEngine true;
+      documentEngine = pkgs.rustPlatform.buildRustPackage {
+        pname = "notability-document-engine";
+        version = "0.1.0";
+        src = source;
+        cargoLock.lockFile = ./src/Cargo.lock;
+        cargoBuildFlags = [ "-p" "notability-cli" ];
+        cargoTestFlags = [ "-p" "notability-cli" ];
+        buildInputs = [ pkgs.libplist ];
+        meta.mainProgram = "notability";
+      };
       workspace = ''
         repo="''${INK_REPO:-$PWD}"
         if [ ! -f "$repo/src/Cargo.toml" ]; then repo=${self}; fi
@@ -73,7 +85,21 @@
           exec node "$repo/${entry}" "$@"
         '';
       };
-      install = nodeApp "notability-install" "scripts/install-skill.mjs";
+      notability = pkgs.writeShellApplication {
+        name = "notability";
+        runtimeInputs = [ pkgs.ghostscript ];
+        text = ''
+          exec ${documentEngine}/bin/notability "$@"
+        '';
+      };
+      install = pkgs.writeShellApplication {
+        name = "notability-install";
+        runtimeInputs = [ pkgs.nodejs pkgs.nix ];
+        text = ''
+          exec node ${self}/scripts/install-skill.mjs --runtime ${notability} "$@"
+        '';
+      };
+      legacyInstall = nodeApp "notability-legacy-install" "scripts/install-skill.mjs";
       form = pkgs.writeShellApplication {
         name = "notability-form";
         runtimeInputs = [ pkgs.nodejs ];
@@ -90,16 +116,18 @@
       app = package: name: { type = "app"; program = "${package}/bin/${name}"; };
     in {
       packages.${system} = {
-        default = ink;
-        inherit ink engine skill training;
+        default = notability;
+        inherit notability ink engine skill training;
         training-runtime = trainingRuntime.runtime;
         graph-tools = trainingRuntime.graphPackage;
       };
       apps.${system} = {
-        default = app ink "ink";
+        default = app notability "notability";
+        notability = app notability "notability";
         ink = app ink "ink";
         training = app training "ink";
         install = app install "notability-install";
+        install-legacy = app legacyInstall "notability-legacy-install";
         form = app form "notability-form";
         check = app check "notability-check";
         check-release = app checkRelease "notability-check-release";
@@ -108,9 +136,11 @@
       };
       devShells.${system} = {
         default = pkgs.mkShell {
-          packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy pkgs.pkg-config pkgs.nodejs ];
+          buildInputs = [ pkgs.libplist ];
+          packages = [ pkgs.ghostscript pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy pkgs.pkg-config pkgs.nodejs ];
         };
         rocm = pkgs.mkShell {
+          buildInputs = [ pkgs.libplist ];
           packages = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.clippy pkgs.pkg-config pkgs.nodejs pkgs.stdenv.cc ];
           LIBTORCH = "${libtorch}/torch";
           LIBTORCH_CXX11_ABI = "1";

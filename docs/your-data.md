@@ -1,5 +1,7 @@
 # Use your own handwriting
 
+The current CPU workflow starts with [native backup preparation and review](../skills/notability-form-latex/references/handwriting.md). The instructions below are for the earlier sequence engine and its m027 release.
+
 The public repository ships the framework and a separate owner-approved m027 inference download. To train your own style, supply your own writing and labels. No original source samples are distributed.
 
 ## Set up a local checkout
@@ -38,8 +40,8 @@ Review labels and authorship before accepting samples. The original research rec
 From the repository root:
 
 ```sh
-nix run . -- data audit data/personal/corpus.jsonl
-nix run . -- data coverage data/personal/corpus.jsonl
+nix run .#ink -- data audit data/personal/corpus.jsonl
+nix run .#ink -- data coverage data/personal/corpus.jsonl
 nix run .#training -- train --corpus data/personal/corpus.jsonl --cpu --for 2m --dry-run
 ```
 
@@ -57,8 +59,8 @@ nix run .#training -- train --corpus data/personal/corpus.jsonl --cpu --for 2m
 Use the model ID printed by the command. Replace `m000` below with that ID:
 
 ```sh
-nix run . -- generate 'x^2+1' --model m000 --seed 419 --variation 0 --out output/first
-nix run . -- verify m000 --corpus data/personal/corpus.jsonl
+nix run .#ink -- generate 'x^2+1' --model m000 --seed 419 --variation 0 --out output/first
+nix run .#ink -- verify m000 --corpus data/personal/corpus.jsonl
 nix run .#training -- evaluate --model m000 --corpus data/personal/corpus.jsonl --split validation
 ```
 
@@ -83,4 +85,4 @@ node scripts/install-skill.mjs \
   --binary src/target/release/ink-infer
 ```
 
-Your installed skill contains private weights. Keep it out of public commits and releases. `nix run . -- export m000` creates a separate inference-only package, but it still contains those private weights. The public-source export includes only the owner-approved m027 release, not your private model export.
+Your installed skill contains private weights. Keep it out of public commits and releases. `nix run .#ink -- export m000` creates a separate inference-only package, but it still contains those private weights. The public-source export includes only the owner-approved m027 release, not your private model export.

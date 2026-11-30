@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { inspectRelease } from './release-files.mjs';
 
@@ -12,7 +13,7 @@ const options = {};
 for (let i = 2; i < process.argv.length; i++) {
   const key = process.argv[i];
   if (key === '--trained' && !options[key]) { options[key] = true; continue; }
-  if (!['--to', '--decoder', '--binary'].includes(key) || !process.argv[i + 1] || process.argv[i + 1].startsWith('--')) {
+  if (!['--to', '--decoder', '--binary', '--runtime'].includes(key) || !process.argv[i + 1] || process.argv[i + 1].startsWith('--')) {
     console.error('Usage: node scripts/install-skill.mjs [--to DIRECTORY] [--trained | --decoder FILE --binary FILE]');
     process.exit(1);
   }
@@ -24,6 +25,7 @@ if (fs.existsSync(destination)) throw new Error(`Destination exists; choose a fr
 if (destination === source || destination.startsWith(source + path.sep)) throw new Error('Install outside the source skill directory.');
 if (Boolean(options['--decoder']) !== Boolean(options['--binary'])) throw new Error('Provide --decoder and --binary together, or omit both for PDF fields only.');
 if (options['--trained'] && options['--decoder']) throw new Error('Choose --trained or your own --decoder and --binary.');
+if (options['--runtime'] && (options['--trained'] || options['--decoder'])) throw new Error('Use the legacy installer for the earlier PDF decoder.');
 const trained = options['--trained'] ? inspectRelease(repo, { includeFiles: true }).contents : null;
 if (options['--decoder']) {
   const decoder = JSON.parse(fs.readFileSync(options['--decoder'], 'utf8'));
@@ -63,7 +65,12 @@ try {
   const checks = {};
   for (const file of files(destination)) checks[path.relative(destination, file)] = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   fs.writeFileSync(path.join(destination, 'checksums.json'), JSON.stringify(checks, null, 2) + '\n');
-  console.log(JSON.stringify({ installed: destination, mode: trained ? 'PDF fields and bundled m027 handwriting model' : options['--decoder'] ? 'PDF fields and local handwriting model' : 'PDF fields; add your own model for handwriting', verify: `node ${path.join(destination, 'scripts/verify.mjs')}` }, null, 2));
+  if (options['--runtime']) {
+    fs.mkdirSync(path.join(destination, 'bin'), { recursive: true });
+    execFileSync('nix-store', ['--add-root', path.join(destination, '.runtime'), '--indirect', '--realise', options['--runtime']], { stdio: ['ignore', 'ignore', 'inherit'] });
+    fs.symlinkSync('../.runtime/bin/notability', path.join(destination, 'bin/notability'));
+  }
+  console.log(JSON.stringify({ installed: destination, mode: options['--runtime'] ? 'Native Notability and local handwriting' : trained ? 'PDF fields and bundled m027 handwriting model' : options['--decoder'] ? 'PDF fields and local handwriting model' : 'Source skill and PDF tools', verify: `node ${path.join(destination, 'scripts/verify.mjs')}` }, null, 2));
 } catch (error) {
   fs.rmSync(destination, { recursive: true, force: true });
   throw error;

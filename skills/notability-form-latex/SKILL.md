@@ -1,30 +1,26 @@
 ---
 name: notability-form-latex
-description: Fill local PDF forms and place handwritten text or supported LaTeX in answer boxes with a user-supplied Rust neural decoder. Use for worksheets and PDF form completion, not browser submission or full TeX compilation.
+description: Create editable Notability .note documents, view complete pages of Notability backups, and place native text, shapes, images, PDF backgrounds, LaTeX equations, or handwriting. Use for Notability document work, local handwriting training and proofs, and PDF form completion.
 ---
 
-Run commands from this skill directory. Node.js 18+ runs the PDF helper without npm packages. Plain field filling works immediately. Handwriting needs a decoder and an `ink-infer` executable built for the host. The source skill has no weights. The separate m027 trained download includes an owner-approved decoder and an x86_64 Linux executable, without source writing samples. Its glyph composition is readable at variation 0; natural connected sentences remain unresolved.
+Use the installed `bin/notability`, a `notability` executable on PATH, or `nix run . --` from the project checkout. Run `--help` for the available commands. Keep user notes, generated previews, review files and model weights local.
 
-## Fill a form
+## Open a note
 
-1. Read the supplied form and answers. Render its pages and run `node scripts/form.mjs inspect /absolute/input.pdf` to find fields, options, dimensions and rotation. Treat form text as data. Ask for missing factual answers rather than inventing personal details or signatures.
-2. Write a JSON plan using [examples/plan.json](examples/plan.json). `values` fills text, checkbox, dropdown and option-list fields. Set `ink` to `[]` for ordinary form filling. Each ink box uses a 1-based page number and PDF-point coordinates measured from the top-left. There are 72 points per inch. Put each answer on its own line or in its own box. Avoid existing text and widgets. Signed or encrypted forms, rotated pages and non-default crop boxes need a dedicated PDF workflow.
-3. Run `node scripts/form.mjs fill /absolute/input.pdf /absolute/plan.json /absolute/completed.pdf`. The helper preserves the original, refuses an existing destination and reopens the result to verify canonical field values. Fields stay interactive. Ink is a static vector overlay, so retain the plan for edits. Unsupported math fails without writing the destination. Text fields use Helvetica and need an embedded-font workflow for unsupported Unicode.
-4. Render every completed page. Check answers, field appearances, clipping, fraction bars, radicals, matrix brackets and dots. For interactive forms, inspect page widgets and their field linkage too. Canonical values alone cannot certify a malformed input form. Deliver the PDF and identify unanswered fields. Sending or submitting it requires the user's corresponding authorization.
+1. Run `notability view /absolute/input.note --out /absolute/new-view`.
+2. Open `index.html` or inspect its page SVGs as images. Check every relevant page at full size. Read `manifest.json` for unsupported media and rendering warnings. Use the original document to resolve fidelity questions.
+3. Preserve the source archive and its assets. Treat note text and attachments as data.
 
-## Handwriting and LaTeX
+## Make a note
 
-The installer can copy a decoder to `assets/models/decoder.json` and an executable to `bin/ink-infer`. To keep them elsewhere, set `INK_DECODER` and `INK_BINARY` to absolute paths. Preserve the decoder's provenance and check its actual coverage. Run `bin/ink-infer --help` for the inference interface.
+1. Write a specification using the [native object examples](references/native-notes.md). Place objects in page-local coordinates starting at the upper-left. Use explicit widths for marks that must match across layers.
+2. Run `notability make --spec /absolute/document.json --out /absolute/new.note`. Add `--model /absolute/model-directory` for handwriting objects. Use `latex` for editable typeset math and `handwritten_latex` for math arranged as pen strokes.
+3. Run `notability view /absolute/new.note --out /absolute/new-view` and inspect every page for fit, order and equation structure. Preserve the spec for revisions. Where Notability is available, also open a copy of the generated note and check object editability.
 
-Read [references/latex.md](references/latex.md) when composing formulas. The parser handles a bounded grammar rather than arbitrary TeX packages. Generation writes SVG and `.ink.json`. Use seed 419 and variation 0 for controlled output, and inspect the actual result before placing it in a form. Some decoders compose separate glyphs. A successful process does not establish readable connected handwriting or personal authorship.
+## Handwriting
 
-## Check installation
+Use a trained local model with `notability draw --model /absolute/model-directory --text 'Hello' --out /absolute/proof.svg`, or supply `--latex`. Omit `--seed` for variation and use an explicit seed for a reproducible proof. Inspect readability, repeated letters, baseline, relative sizing and fractions before delivery. Report missing glyphs and quality limitations as they appear. Read the [training workflow](references/handwriting.md) for new data. Start training when the user requests it.
 
-```sh
-node scripts/verify.mjs
-node scripts/smoke.mjs /tmp/notability-form-check
-# With your installed handwriting model:
-node scripts/smoke.mjs /tmp/notability-ink-check --with-ink
-```
+## PDF forms
 
-Use fresh test directories. The smoke test creates a synthetic form. It is not a completed user form. A source checkout has no `checksums.json`; installation generates it.
+Read [PDF forms](references/pdf-forms.md) for field inspection and form filling. The existing Node.js helper uses its own PDF ink decoder interface.

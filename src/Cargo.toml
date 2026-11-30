@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ink-corpus", "crates/ink-layout", "crates/ink-model", "crates/ink-cli", "crates/ink-infer", "crates/ink-neural"]
+members = ["crates/ink-corpus", "crates/ink-layout", "crates/ink-model", "crates/ink-cli", "crates/ink-infer", "crates/ink-neural", "crates/notability-cli"]
 
 [workspace.package]
 edition = "2024"

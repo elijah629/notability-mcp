@@ -1,4 +1,4 @@
 interface:
-  display_name: "Notability forms and LaTeX"
-  short_description: "Fill PDF forms and render handwritten math locally"
-  default_prompt: "Use $notability-form-latex to fill this PDF and place the supplied LaTeX answers in its answer boxes."
+  display_name: "Notability"
+  short_description: "Create and view editable Notability documents"
+  default_prompt: "Use $notability-form-latex to make an editable Notability note and check how each page looks."
