@@ -8,9 +8,11 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tch::{Device, Kind, Tensor, nn, no_grad};
 
 use crate::{
+    cache::{LatentBatch, LatentCache, Prefetch},
     config::{Config, Stage, Training},
     corpus::{self, BatchSource},
     model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
@@ -192,44 +194,86 @@ impl Net {
             Self::Vae(net) => net.loss(ink, tree, train, step as u64),
             Self::Dit(net) => {
                 let vae = frozen.expect("DiT requires a frozen VAE");
-                let (clean, valid) = no_grad(|| {
-                    runtime::autocast(false, || {
-                        let (mean, _, valid) = vae.model.encode(ink);
-                        let clean = (&mean - &vae.mean) / &vae.std;
-                        (clean * valid.unsqueeze(-1).to_kind(Kind::Float), valid)
-                    })
-                });
-                let point_counts =
-                    ink.select(-1, 3)
-                        .sum_dim_intlist([1].as_slice(), false, Kind::Float);
-                let symbol_loss = (dit_symbol_weight > 0.).then_some(
-                    |prediction: &Tensor, conditioned: &Tensor| {
-                        let latent = prediction * &vae.std + &vae.mean;
-                        let targets = tree.select(-1, 0);
-                        let targets = match &vae.symbol_ids {
-                            Some(ids) => ids
-                                .index_select(0, &targets.flatten(0, -1))
-                                .view_as(&targets),
-                            None => targets,
-                        };
-                        let loss = vae
-                            .model
-                            .symbol_loss(&latent, &valid, &targets, conditioned);
-                        (dit_symbol_weight, loss)
-                    },
-                );
-                net.loss(
-                    &clean,
-                    &valid,
-                    tree,
-                    count,
-                    &point_counts,
-                    train,
-                    symbol_loss,
-                )
+                let (clean, valid) = encode_clean(vae, ink);
+                let point_counts = ink.select(-1, 3)
+                    .sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                dit_loss(net, vae, &clean, &valid, tree, count, &point_counts, train, dit_symbol_weight)
             }
         }
     }
+
+    fn cached_loss(&self, batch: &LatentBatch, train: bool, frozen: &FrozenVae, weight: f64) -> Loss {
+        let Self::Dit(net) = self else { unreachable!("cache is only for DiT") };
+        dit_loss(net, frozen, &batch.clean, &batch.valid, &batch.tree, &batch.count, &batch.points, train, weight)
+    }
+}
+
+fn encode_clean(vae: &FrozenVae, ink: &Tensor) -> (Tensor, Tensor) {
+    no_grad(|| {
+        runtime::autocast(false, || {
+            let (mean, _, valid) = vae.model.encode(ink);
+            let clean = (&mean - &vae.mean) / &vae.std;
+            (clean * valid.unsqueeze(-1).to_kind(Kind::Float), valid)
+        })
+    })
+}
+
+fn dit_loss(
+    net: &MathDit, vae: &FrozenVae, clean: &Tensor, valid: &Tensor, tree: &Tensor,
+    count: &Tensor, point_counts: &Tensor, train: bool, dit_symbol_weight: f64,
+) -> Loss {
+    let symbol_loss = (dit_symbol_weight > 0.).then_some(
+        |prediction: &Tensor, conditioned: &Tensor| {
+            let latent = prediction * &vae.std + &vae.mean;
+            let targets = tree.select(-1, 0);
+            let targets = match &vae.symbol_ids {
+                Some(ids) => ids.index_select(0, &targets.flatten(0, -1)).view_as(&targets),
+                None => targets,
+            };
+            let loss = vae.model.symbol_loss(&latent, valid, &targets, conditioned);
+            (dit_symbol_weight, loss)
+        },
+    );
+    net.loss(clean, valid, tree, count, point_counts, train, symbol_loss)
+}
+
+fn cache_key(manifest: &Manifest, vae: &FrozenVae, cfg: &Config, compute: &Compute) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(&manifest.corpus, &manifest.tokens, &manifest.vae, &manifest.model))?);
+    digest.update(format!("{}:{:?}:{}", compute.description, compute.device, cfg.runtime.fast_fp32_matmul));
+    let mut tensors: Vec<_> = vae.weights.variables().into_iter().collect();
+    tensors.push(("latent.mean".into(), vae.mean.shallow_clone()));
+    tensors.push(("latent.std".into(), vae.std.shallow_clone()));
+    tensors.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, tensor) in tensors {
+        digest.update(name.as_bytes());
+        digest.update(serde_json::to_vec(&tensor.size())?);
+        for x in Vec::<f32>::try_from(&tensor.to_device(Device::Cpu).to_kind(Kind::Float).flatten(0, -1))? {
+            digest.update(x.to_le_bytes());
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn verify_cache(source: &mut BatchSource, cache: &LatentCache, vae: &FrozenVae, device: Device) -> Result<()> {
+    // Compare both unshuffled and differently padded shuffled batches.
+    for shuffled in [false, true] {
+        let size = source.batches().min(8);
+        for i in 0..size {
+            let index = i * source.batches() / size;
+            let ids = source.batch_ids(index, shuffled);
+            let cached = cache.batch(&ids)?.to_device(device);
+            let (ink, tree, count) = source.batch(index, device, shuffled)?;
+            let (clean, valid) = encode_clean(vae, &ink);
+            let points = ink.select(-1, 3).sum_dim_intlist([1].as_slice(), false, Kind::Float);
+            ensure!(cached.valid.equal(&valid) && cached.tree.equal(&tree) &&
+                cached.count.equal(&count) && cached.points.equal(&points),
+                "latent cache batch layout differs from original");
+            ensure!(cached.clean.allclose(&clean, 1e-4, 1e-4, false),
+                "cached VAE latents differ from live encoding; disable training.cache_latents");
+        }
+    }
+    Ok(())
 }
 
 fn frozen_from(
@@ -388,16 +432,21 @@ impl Compute {
         limit: usize,
         step: usize,
         eval_seed: u64,
+        cache: Option<&LatentCache>,
     ) -> Result<String> {
         let size = source.batches().min(limit);
         let mut totals = BTreeMap::<_, Tensor>::new();
         seed(eval_seed, 0);
         no_grad(|| {
             for i in 0..size {
-                let batch = source.batch(i * source.batches() / size, self.device, false)?;
-                let out = runtime::autocast(self.bf16, || {
-                    net.loss(&batch, step, false, frozen, self.dit_symbol_weight)
-                });
+                let index = i * source.batches() / size;
+                let out = if let Some(cache) = cache {
+                    let batch = cache.batch(&source.batch_ids(index, false))?.to_device(self.device);
+                    runtime::autocast(self.bf16, || net.cached_loss(&batch, false, frozen.expect("cached VAE"), self.dit_symbol_weight))
+                } else {
+                    let batch = source.batch(index, self.device, false)?;
+                    runtime::autocast(self.bf16, || net.loss(&batch, step, false, frozen, self.dit_symbol_weight))
+                };
                 for (name, value) in values(&out) {
                     totals
                         .entry(name)
@@ -632,6 +681,38 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         );
     }
     catch_interrupts()?;
+    let mut train_cache = None;
+    let mut valid_cache = None;
+    let mut prefetch = None;
+    if training.cache_latents && stage == Stage::Dit {
+        let vae = frozen.as_ref().expect("DiT frozen VAE");
+        let key = cache_key(&manifest, vae, cfg, &compute)?;
+        let channels = manifest.model.latent as usize;
+        let prepare = |source: &mut BatchSource| LatentCache::prepare(
+            run, &key, source, compute.device, channels,
+            |ink| encode_clean(vae, ink), || STOP.load(Ordering::Relaxed),
+        );
+        let path = prepare(&mut source)?;
+        let cache = LatentCache::open(&path, channels)?;
+        verify_cache(&mut source, &cache, vae, compute.device)?;
+        if let Some(valid) = &mut validation {
+            let path = prepare(valid)?;
+            let cache = LatentCache::open(&path, channels)?;
+            verify_cache(valid, &cache, vae, compute.device)?;
+            valid_cache = Some(cache);
+        }
+        if training.prefetch_batches > 0 {
+            let worker_source = BatchSource::new(
+                &data.database, &manifest.selection.splits, training.batch_size,
+                training.seed, &manifest.tokens, data.train_fraction, data.train_max_examples,
+            )?;
+            let first = manifest.step.checked_mul(accumulation_steps).context("prefetch index overflow")?;
+            prefetch = Some(Prefetch::new(worker_source, cache, first, training.prefetch_batches));
+        } else {
+            train_cache = Some(cache);
+        }
+        eprintln!("FP32 latent cache verified; resuming original batch plan.");
+    }
     let mut saved_step = manifest.step;
     let mut start = Instant::now();
     let mut examples = 0;
@@ -659,16 +740,22 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         // Keep cached BF16 parameter copies until the optimizer changes the weights.
         runtime::autocast(compute.bf16, || -> Result<()> {
             for index in microbatches {
-                let batch = source.batch(index, compute.device, true)?;
-                seed(training.seed, index + 1);
-                let out = net.loss(
-                    &batch,
-                    step,
-                    true,
-                    frozen.as_ref(),
-                    compute.dit_symbol_weight,
-                );
-                let weight = batch.0.size()[0] as f64 / total_rows as f64;
+                let (out, rows) = if prefetch.is_some() || train_cache.is_some() {
+                    let batch = if let Some(prefetch) = &prefetch {
+                        prefetch.next(index)?
+                    } else {
+                        train_cache.as_ref().expect("cache").batch(&source.batch_ids(index, true))?
+                    }.to_device(compute.device);
+                    seed(training.seed, index + 1);
+                    let out = net.cached_loss(&batch, true, frozen.as_ref().expect("cached VAE"), compute.dit_symbol_weight);
+                    (out, batch.clean.size()[0])
+                } else {
+                    let batch = source.batch(index, compute.device, true)?;
+                    seed(training.seed, index + 1);
+                    let out = net.loss(&batch, step, true, frozen.as_ref(), compute.dit_symbol_weight);
+                    (out, batch.0.size()[0])
+                };
+                let weight = rows as f64 / total_rows as f64;
                 runtime::autocast(false, || {
                     if accumulation_steps == 1 {
                         out.total.f_backward()
@@ -736,6 +823,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 training.validation_batches,
                 manifest.step,
                 cfg.evaluation.seed,
+                valid_cache.as_ref(),
             )?;
             if !training.quiet {
                 eprintln!("valid {:>7}  {metrics}", manifest.step);
@@ -796,7 +884,7 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
     )?;
     let limit = eval.max_batches.unwrap_or_else(|| source.batches());
     let step = cp.manifest.step;
-    let metrics = compute.validate(&net, frozen.as_ref(), &mut source, limit, step, eval.seed)?;
+    let metrics = compute.validate(&net, frozen.as_ref(), &mut source, limit, step, eval.seed, None)?;
     println!("{}  step {}  {metrics}", eval.split, step);
     Ok(())
 }

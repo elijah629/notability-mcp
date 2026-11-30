@@ -504,6 +504,15 @@ impl BatchSource {
         offset..(offset + self.batch_size).min(self.plan.len())
     }
 
+    pub fn batch_ids(&mut self, step: usize, shuffled: bool) -> Vec<i64> {
+        let range = self.batch_range(step, shuffled);
+        self.plan[range].to_vec()
+    }
+
+    pub fn selection_ids(&self) -> &[i64] {
+        &self.ids
+    }
+
     pub fn batch_len(&mut self, step: usize, shuffled: bool) -> usize {
         self.batch_range(step, shuffled).len()
     }

@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod corpus;
 mod model;

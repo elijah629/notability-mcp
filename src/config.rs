@@ -176,6 +176,8 @@ pub struct Training {
     pub dit_steps: usize,
     pub dit_accumulation_steps: usize,
     pub dit_symbol_weight: f64,
+    pub cache_latents: bool,
+    pub prefetch_batches: usize,
     pub batch_size: usize,
     pub seed: u64,
     pub log_every: usize,
@@ -199,6 +201,8 @@ impl Default for Training {
             dit_steps: 0,
             dit_accumulation_steps: 1,
             dit_symbol_weight: 0.05,
+            cache_latents: false,
+            prefetch_batches: 2,
             batch_size: 32,
             seed: 42,
             log_every: 25,
@@ -229,6 +233,7 @@ impl Training {
             "training.dit_symbol_weight must be finite and nonnegative"
         );
         ensure!(self.steps != Some(0), "training.steps must be positive");
+        ensure!(self.prefetch_batches <= 32, "training.prefetch_batches must be at most 32");
         ensure!(
             self.dit_accumulation_steps > 0
                 && self
