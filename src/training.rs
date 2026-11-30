@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tch::{Device, Kind, Tensor, nn, no_grad};
 
 use crate::{
-    config::{Config, Stage},
+    config::{Config, Stage, Training},
     corpus::{self, BatchSource},
     model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
     optim::{Optimizer, OptimizerConfig},
@@ -29,6 +29,12 @@ struct DataSelection {
     seed: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct VaeMetadata {
+    model: ModelConfig,
+    tokens: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: usize,
@@ -42,6 +48,8 @@ struct Manifest {
     optimizer: OptimizerConfig,
     #[serde(default)]
     dit_adamw: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vae: Option<VaeMetadata>,
     selection: DataSelection,
     batch_size: usize,
 }
@@ -148,6 +156,7 @@ struct FrozenVae {
     model: MathVae,
     mean: Tensor,
     std: Tensor,
+    symbol_ids: Option<Tensor>,
 }
 
 enum Net {
@@ -190,7 +199,16 @@ impl Net {
                 let symbol_loss = (dit_symbol_weight > 0.).then_some(
                     |prediction: &Tensor, conditioned: &Tensor| {
                         let latent = prediction * &vae.std + &vae.mean;
-                        let loss = vae.model.symbol_loss(&latent, &valid, tree, conditioned);
+                        let targets = tree.select(-1, 0);
+                        let targets = match &vae.symbol_ids {
+                            Some(ids) => ids
+                                .index_select(0, &targets.flatten(0, -1))
+                                .view_as(&targets),
+                            None => targets,
+                        };
+                        let loss = vae
+                            .model
+                            .symbol_loss(&latent, &valid, &targets, conditioned);
                         (dit_symbol_weight, loss)
                     },
                 );
@@ -211,15 +229,24 @@ impl Net {
 fn frozen_from(
     checkpoint: &mut Checkpoint,
     device: Device,
-    training_data: Option<(&mut BatchSource, usize, f64)>,
+    training_data: Option<(&mut BatchSource, &Training, &[String])>,
 ) -> Result<FrozenVae> {
     let mut weights = nn::VarStore::new(device);
     let manifest = &checkpoint.manifest;
-    let model = MathVae::new(
-        &weights.root(),
-        &manifest.model,
-        manifest.tokens.len() as i64,
+    let (vae_config, vae_tokens) = match &manifest.vae {
+        Some(vae) => (&vae.model, vae.tokens.as_slice()),
+        None => (&manifest.model, manifest.tokens.as_slice()),
+    };
+    let dit_tokens = match &training_data {
+        Some((_, _, tokens)) => *tokens,
+        None => &manifest.tokens,
+    };
+    vae_config.validate()?;
+    ensure!(
+        vae_config.latent == manifest.model.latent,
+        "checkpoint VAE and DiT latent dimensions differ"
     );
+    let model = MathVae::new(&weights.root(), vae_config, vae_tokens.len() as i64);
     let prefix = if manifest.stage == Stage::Vae {
         "model"
     } else {
@@ -228,9 +255,13 @@ fn frozen_from(
     restore(&weights, &mut checkpoint.tensors, prefix)?;
     weights.freeze();
     let (mean, std) = match training_data {
-        Some((source, batch_limit, std_floor)) => {
-            latent_stats(&model, source, device, batch_limit, std_floor)?
-        }
+        Some((source, training, _)) => latent_stats(
+            &model,
+            source,
+            device,
+            training.latent_stats_batches,
+            training.latent_std_floor,
+        )?,
         None => {
             let mean = checkpoint
                 .tensors
@@ -247,11 +278,20 @@ fn frozen_from(
             (mean, std)
         }
     };
+    let symbol_ids = (dit_tokens != vae_tokens).then(|| {
+        let vocab: HashMap<_, _> = vae_tokens.iter().map(String::as_str).zip(0_i64..).collect();
+        let ids: Vec<_> = dit_tokens
+            .iter()
+            .map(|token| vocab.get(token.as_str()).copied().unwrap_or(1))
+            .collect();
+        Tensor::from_slice(&ids).to_device(device)
+    });
     Ok(FrozenVae {
         weights,
         model,
         mean,
         std,
+        symbol_ids,
     })
 }
 
@@ -403,6 +443,10 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     cfg.model.validate()?;
     let compute = Compute::new(cfg)?;
     runtime::configure_training(&cfg.runtime);
+    train_on(cfg, stage, compute)
+}
+
+fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
     let training = &cfg.training;
     let step_limit = training.step_limit(stage);
     let data = &cfg.data;
@@ -443,12 +487,17 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         model: cfg.model.clone(),
         optimizer: cfg.optimizer.clone(),
         dit_adamw: stage == Stage::Dit,
+        vae: None,
         selection,
         batch_size: training.batch_size,
     };
     let mut previous = if training.resume {
         let cp = load(&latest, compute.device)?;
         let saved = &cp.manifest;
+        if let Some(vae) = &saved.vae {
+            manifest.model.latent = vae.model.latent;
+            manifest.vae = Some(vae.clone());
+        }
         ensure!(
             saved.stage == stage
                 && saved.corpus == manifest.corpus
@@ -472,6 +521,34 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         }
         return Ok(());
     }
+
+    let mut pretrained = if stage == Stage::Dit && previous.is_none() {
+        let path = training
+            .vae_checkpoint
+            .as_deref()
+            .unwrap_or(&training.vae_run);
+        let cp = load(path, compute.device)?;
+        let vae = &cp.manifest;
+        ensure!(
+            vae.stage == Stage::Vae && vae.step > 0,
+            "training.vae_checkpoint must be a trained VAE"
+        );
+        manifest.model.latent = vae.model.latent;
+        manifest.vae = Some(VaeMetadata {
+            model: vae.model.clone(),
+            tokens: vae.tokens.clone(),
+        });
+        if !training.quiet {
+            eprintln!(
+                "Using VAE {} ({} latent channels)",
+                path.display(),
+                vae.model.latent
+            );
+        }
+        Some(cp)
+    } else {
+        None
+    };
 
     let mut source = BatchSource::new(
         &data.database,
@@ -498,7 +575,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
 
     seed(training.seed, 0);
     let vs = nn::VarStore::new(compute.device);
-    let net = Net::new(stage, &vs, &cfg.model, manifest.tokens.len());
+    let net = Net::new(stage, &vs, &manifest.model, manifest.tokens.len());
     let mut optimizer = Optimizer::new(&vs, cfg.optimizer.clone(), manifest.dit_adamw, |name| {
         is_auxiliary(name) || (manifest.dit_adamw && name == "input.weight")
     })?;
@@ -511,38 +588,18 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         (Stage::Vae, _) => None,
         (Stage::Dit, Some(cp)) => Some(frozen_from(cp, compute.device, None)?),
         (Stage::Dit, None) => {
-            let path = training
-                .vae_checkpoint
-                .as_deref()
-                .unwrap_or(&training.vae_run);
-            let mut cp = load(path, compute.device)?;
-            let vae = &cp.manifest;
-            ensure!(
-                vae.stage == Stage::Vae && vae.step > 0,
-                "training.vae_checkpoint must be a trained VAE"
-            );
-            ensure!(
-                vae.corpus == manifest.corpus
-                    && vae.tokens == manifest.tokens
-                    && vae.model == manifest.model
-                    && vae.selection == manifest.selection,
-                "VAE and DiT require matching corpus, selection, seed, vocabulary, and [model] settings"
-            );
             if !training.quiet {
                 eprintln!("Measuring latent normalization on selected training data.");
             }
             Some(frozen_from(
-                &mut cp,
+                pretrained.as_mut().context("missing pretrained VAE")?,
                 compute.device,
-                Some((
-                    &mut source,
-                    training.latent_stats_batches,
-                    training.latent_std_floor,
-                )),
+                Some((&mut source, training, &manifest.tokens)),
             )?)
         }
     };
     drop(previous);
+    drop(pretrained);
 
     if !training.quiet {
         eprintln!(
@@ -796,4 +853,107 @@ pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
         options.seed as u64
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dit_trains_and_resumes_with_an_independent_vae() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let archive = root.join("ink.tgz");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            File::create(&archive)?,
+            flate2::Compression::fast(),
+        ));
+        for (split, count, latex) in [("synthetic", 2, "x"), ("train", 33, "y+x")] {
+            for i in 0..count {
+                let xml = format!(
+                    r#"<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">{latex}</annotation><trace>0 0, 2 1, 3 3</trace></ink>"#
+                );
+                let mut header = tar::Header::new_gnu();
+                header.set_size(xml.len() as u64);
+                tar.append_data(&mut header, format!("{split}/{i}.inkml"), xml.as_bytes())?;
+            }
+        }
+        tar.into_inner()?.finish()?;
+
+        let mut cfg: Config = toml_edit::de::from_str("")?;
+        cfg.model.width = 16;
+        cfg.model.heads = 2;
+        cfg.model.latent = 4;
+        cfg.model.layers = 1;
+        cfg.optimizer.muon_bf16 = false;
+        cfg.training.vae_run = root.join("vae");
+        cfg.training.dit_run = root.join("dit");
+        cfg.training.vae_steps = 1;
+        cfg.training.dit_steps = 1;
+        cfg.training.quiet = true;
+        cfg.training.validate_every = 0;
+        let compute = || Compute {
+            device: Device::Cpu,
+            bf16: false,
+            description: "synthetic fixture".into(),
+            dit_symbol_weight: 0.05,
+        };
+
+        cfg.data.database = root.join("vae.sqlite");
+        cfg.data.train_splits = vec!["synthetic".into()];
+        let vae_data = corpus::prepare(
+            &archive,
+            &cfg.data.database,
+            &cfg.data.train_splits,
+            None,
+            32,
+            16,
+            0.2,
+        )?;
+        train_on(&cfg, Stage::Vae, compute())?;
+
+        cfg.data.database = root.join("dit.sqlite");
+        cfg.data.train_splits = vec!["train".into()];
+        cfg.data.train_max_examples = Some(32);
+        cfg.training.seed += 1;
+        cfg.model.width = 32;
+        cfg.model.heads = 4;
+        cfg.model.latent = 8;
+        let dit_data = corpus::prepare(
+            &archive,
+            &cfg.data.database,
+            &cfg.data.train_splits,
+            None,
+            32,
+            16,
+            0.2,
+        )?;
+        assert_eq!(dit_data.accepted["train"], 33);
+        assert_ne!(vae_data.fingerprint, dit_data.fingerprint);
+        train_on(&cfg, Stage::Dit, compute())?;
+
+        cfg.training.resume = true;
+        cfg.training.dit_steps = 2;
+        cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
+        train_on(&cfg, Stage::Dit, compute())?;
+        let mut saved = load(&cfg.training.dit_run, Device::Cpu)?;
+        assert_eq!(saved.manifest.step, 2);
+        assert_eq!(saved.manifest.selection.max_examples, Some(32));
+        assert_eq!(saved.manifest.model.width, 32);
+        assert_eq!(saved.manifest.model.latent, 4);
+        assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
+        let frozen = frozen_from(&mut saved, Device::Cpu, None)?;
+        let token_ids = Vec::<i64>::try_from(frozen.symbol_ids.unwrap())?;
+        for (token, id) in saved.manifest.tokens.iter().zip(token_ids) {
+            assert_eq!(
+                id,
+                match token.as_str() {
+                    "<pad>" => 0,
+                    "x" => 2,
+                    _ => 1,
+                }
+            );
+        }
+        Ok(())
+    }
 }

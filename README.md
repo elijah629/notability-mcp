@@ -25,7 +25,7 @@ Run these commands from the repository root. The action comes after `--`. All se
    ```sh
    nix run .#pipeline -- train_vae
    ```
-5. Train the DiT using the frozen VAE checkpoint. The default runs until you press Ctrl+C. Keep the same model, data selection, and seed across stages.
+5. Train the DiT using a frozen VAE checkpoint. The default runs until you press Ctrl+C. Use `training.vae_checkpoint` to select a trained Rust VAE checkpoint. The DiT uses that VAE's latent channel count and can have its own width, heads, data selection, and seed. It measures latent normalization on the DiT training examples. Checkpoints embed the VAE, so resuming and sampling need only the DiT checkpoint.
    ```sh
    nix run .#pipeline -- train_dit
    ```
@@ -46,7 +46,12 @@ The default archive is `data/mathwriting-2024.tgz`. The default training selecti
 
 Set `data.train_fraction` to use a fraction of the prepared training records. Optionally also set `data.train_max_examples` to cap the result. Those two settings work against an existing database. The preprocessing limits and point spacing are applied when you prepare a database. Each expression is normalized with a single isotropic transform and resampled by stroke arc length.
 
-The defaults use model width 192, six attention heads, eight DiT blocks, and 32 latent channels. Adjust `model.width`, `model.heads`, `model.layers`, and `model.latent` before starting the VAE. Reduce `training.batch_size` to lower GPU memory use.
+The defaults use model width 192, six attention heads, eight DiT blocks, and 32 VAE latent channels. Reduce `training.batch_size` to lower GPU memory use.
+
+For a 32-example DiT memorization run, set `data.train_fraction = 1.0` and
+`data.train_max_examples = 32`. Point `training.vae_checkpoint` at your
+trained VAE. Set `training.dit_run` to a fresh directory and
+`training.resume = false`, then run `nix run .#pipeline -- train_dit`.
 
 ## Retrain DiT with direct structural conditioning
 
@@ -58,7 +63,7 @@ gradients are isolated from the shared structural encoder.
 
 The DiT input projection and count modulation have changed, so old DiT
 checkpoints are not compatible. The VAE architecture and weights are unchanged.
-Keep the original model and data settings and use a new run directory:
+Use a new DiT run directory:
 
 ```toml
 [training]
@@ -90,7 +95,7 @@ a checkpoint with RMSprop moments.
 
 ## Fine-tune DiT symbol legibility
 
-DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
+DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. When the vocabularies differ, the loss uses the VAE's symbol IDs and skips symbols absent from its vocabulary. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
 
 ## Evaluate and sample
 

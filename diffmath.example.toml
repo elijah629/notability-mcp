@@ -67,7 +67,7 @@ min_lr_factor = 0.1
 [training]
 vae_run = "runs/vae"
 dit_run = "runs/dit"
-# vae_checkpoint = "runs/vae/latest.ot" # Defaults to the latest checkpoint in vae_run.
+# vae_checkpoint = "runs/vae/latest.ot" # Fresh DiT inherits this VAE's latent size. Defaults to vae_run.
 resume = true
 vae_steps = 25000 # Total updates, including resumed updates. Zero runs until Ctrl+C.
 dit_steps = 0

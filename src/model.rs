@@ -408,14 +408,13 @@ impl MathVae {
         &self,
         latent: &Tensor,
         valid: &Tensor,
-        tree: &Tensor,
+        targets: &Tensor,
         conditioned: &Tensor,
     ) -> Tensor {
-        let (symbols, _, _) = self.recognize(latent, valid, tree.size()[1]);
-        let targets = tree.select(-1, 0);
+        let (symbols, _, _) = self.recognize(latent, valid, targets.size()[1]);
         classification(
             &symbols,
-            &targets,
+            targets,
             &targets.gt(1).logical_and(&conditioned.unsqueeze(1)),
         )
     }
