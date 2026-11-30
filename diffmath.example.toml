@@ -71,6 +71,7 @@ dit_run = "runs/dit"
 resume = true
 vae_steps = 25000 # Total updates, including resumed updates. Zero runs until Ctrl+C.
 dit_steps = 0
+dit_accumulation_steps = 1 # Microbatches per DiT optimizer update.
 dit_symbol_weight = 0.05 # Symbol loss through the frozen VAE recognizer. Zero disables it.
 batch_size = 32 # Starting point for the 16 GiB RX 9070 XT.
 seed = 42

@@ -52,6 +52,12 @@ struct Manifest {
     vae: Option<VaeMetadata>,
     selection: DataSelection,
     batch_size: usize,
+    #[serde(default = "single_batch")]
+    accumulation_steps: usize,
+}
+
+fn single_batch() -> usize {
+    1
 }
 
 struct Checkpoint {
@@ -335,7 +341,7 @@ fn latent_stats(
     })
 }
 
-// Per-step seeds allow exact RNG continuation without owning LibTorch's global state.
+// Training seeds each microbatch independently so the random stream can resume at any update.
 fn seed(base: u64, step: usize) {
     let mut value = base.wrapping_add((step as u64).wrapping_mul(0x9e3779b97f4a7c15));
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -449,6 +455,10 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
 fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
     let training = &cfg.training;
     let step_limit = training.step_limit(stage);
+    let accumulation_steps = match stage {
+        Stage::Vae => 1,
+        Stage::Dit => training.dit_accumulation_steps,
+    };
     let data = &cfg.data;
     let run = match stage {
         Stage::Vae => &training.vae_run,
@@ -490,6 +500,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         vae: None,
         selection,
         batch_size: training.batch_size,
+        accumulation_steps,
     };
     let mut previous = if training.resume {
         let cp = load(&latest, compute.device)?;
@@ -505,9 +516,10 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 && saved.selection == manifest.selection
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
+                && saved.accumulation_steps == manifest.accumulation_steps
                 && saved.optimizer == manifest.optimizer
                 && saved.dit_adamw == manifest.dit_adamw,
-            "resume requires the original corpus, data selection, model, batch size, seed, and optimizer settings"
+            "resume requires the original corpus, data selection, model, batch size, accumulation, seed, and optimizer settings"
         );
         manifest.step = saved.step;
         Some(cp)
@@ -603,13 +615,18 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
 
     if !training.quiet {
         eprintln!(
-            "{}  {}  {} expressions  batch {}  step {}  Muon + {}",
+            "{}  {}  {} expressions  batch {} × {}  step {}  Muon + {}",
             stage.name(),
             compute.description,
             source.len(),
             training.batch_size,
+            accumulation_steps,
             manifest.step,
-            if manifest.dit_adamw { "AdamW" } else { "RMSprop" }
+            if manifest.dit_adamw {
+                "AdamW"
+            } else {
+                "RMSprop"
+            }
         );
     }
     catch_interrupts()?;
@@ -618,32 +635,60 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && step_limit.is_none_or(|limit| manifest.step < limit) {
         let step = manifest.step;
-        let batch = source.batch(step, compute.device, true)?;
-        seed(training.seed, step + 1);
+        let update = step
+            .checked_add(1)
+            .context("training update index overflow")?;
+        let end = update
+            .checked_mul(accumulation_steps)
+            .context("training batch index overflow")?;
+        let microbatches = end - accumulation_steps..end;
+        let total_rows = if source.len().is_multiple_of(training.batch_size) {
+            training.batch_size * accumulation_steps
+        } else {
+            microbatches
+                .clone()
+                .map(|i| source.batch_len(i, true))
+                .sum()
+        };
+        let report = !training.quiet && (update == 1 || update.is_multiple_of(training.log_every));
+        let mut metrics = Vec::new();
         optimizer.zero_grad()?;
-        let out = runtime::autocast(compute.bf16, || {
-            net.loss(
-                &batch,
-                step,
-                true,
-                frozen.as_ref(),
-                compute.dit_symbol_weight,
-            )
-        });
-        out.total
-            .f_backward()
-            .context("backpropagate training loss")?;
+        for index in microbatches {
+            let batch = source.batch(index, compute.device, true)?;
+            seed(training.seed, index + 1);
+            let out = runtime::autocast(compute.bf16, || {
+                net.loss(
+                    &batch,
+                    step,
+                    true,
+                    frozen.as_ref(),
+                    compute.dit_symbol_weight,
+                )
+            });
+            let weight = batch.0.size()[0] as f64 / total_rows as f64;
+            let backward = if accumulation_steps == 1 {
+                out.total.f_backward()
+            } else {
+                (&out.total * weight).f_backward()
+            };
+            backward.context("backpropagate training loss")?;
+            if report {
+                if metrics.is_empty() {
+                    metrics.extend(
+                        values(&out).map(|(name, value)| (name, value.double_value(&[]) * weight)),
+                    );
+                } else {
+                    for ((_, sum), (_, value)) in metrics.iter_mut().zip(values(&out)) {
+                        *sum += value.double_value(&[]) * weight;
+                    }
+                }
+            }
+        }
         let norm = optimizer.step(step)?;
-        manifest.step += 1;
-        examples += batch.0.size()[0];
-        if !training.quiet
-            && (manifest.step == 1 || manifest.step.is_multiple_of(training.log_every))
-        {
-            let report = metrics_text(
-                values(&out)
-                    .map(|(name, value)| (name, value.double_value(&[])))
-                    .chain(std::iter::once(("grad", norm))),
-            );
+        manifest.step = update;
+        examples += total_rows;
+        if report {
+            let report = metrics_text(metrics.into_iter().chain(std::iter::once(("grad", norm))));
             eprintln!(
                 "step {:>8}  {:>7.1} expr/s  {report}",
                 manifest.step,
@@ -916,6 +961,8 @@ mod tests {
         cfg.data.train_splits = vec!["train".into()];
         cfg.data.train_max_examples = Some(32);
         cfg.training.seed += 1;
+        cfg.training.batch_size = 12;
+        cfg.training.dit_accumulation_steps = 2;
         cfg.model.width = 32;
         cfg.model.heads = 4;
         cfg.model.latent = 8;
@@ -935,13 +982,31 @@ mod tests {
         cfg.training.resume = true;
         cfg.training.dit_steps = 2;
         cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
+        cfg.training.dit_accumulation_steps = 1;
+        let error = train_on(&cfg, Stage::Dit, compute()).unwrap_err();
+        assert!(error.to_string().contains("accumulation"));
+        cfg.training.dit_accumulation_steps = 2;
         train_on(&cfg, Stage::Dit, compute())?;
         let mut saved = load(&cfg.training.dit_run, Device::Cpu)?;
         assert_eq!(saved.manifest.step, 2);
+        assert_eq!(saved.manifest.accumulation_steps, 2);
         assert_eq!(saved.manifest.selection.max_examples, Some(32));
         assert_eq!(saved.manifest.model.width, 32);
         assert_eq!(saved.manifest.model.latent, 4);
         assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
+
+        cfg.training.resume = false;
+        cfg.training.vae_checkpoint = None;
+        cfg.training.dit_run = root.join("dit-uninterrupted");
+        train_on(&cfg, Stage::Dit, compute())?;
+        let uninterrupted = load(&cfg.training.dit_run, Device::Cpu)?;
+        for (name, tensor) in &saved.tensors {
+            assert!(
+                tensor.equal(&uninterrupted.tensors[name]),
+                "{name} differs after resume"
+            );
+        }
+
         let frozen = frozen_from(&mut saved, Device::Cpu, None)?;
         let token_ids = Vec::<i64>::try_from(frozen.symbol_ids.unwrap())?;
         for (token, id) in saved.manifest.tokens.iter().zip(token_ids) {

@@ -497,16 +497,25 @@ impl BatchSource {
         self.epoch = Some((epoch, shuffle));
     }
 
+    fn batch_range(&mut self, step: usize, shuffled: bool) -> std::ops::Range<usize> {
+        let batches = self.batches();
+        self.plan(step / batches, shuffled);
+        let offset = self.batch_order[step % batches] * self.batch_size;
+        offset..(offset + self.batch_size).min(self.plan.len())
+    }
+
+    pub fn batch_len(&mut self, step: usize, shuffled: bool) -> usize {
+        self.batch_range(step, shuffled).len()
+    }
+
     pub fn batch(
         &mut self,
         step: usize,
         device: Device,
         shuffled: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
-        let batches = self.batches();
-        self.plan(step / batches, shuffled);
-        let offset = self.batch_order[step % batches] * self.batch_size;
-        let group = &self.plan[offset..(offset + self.batch_size).min(self.plan.len())];
+        let range = self.batch_range(step, shuffled);
+        let group = &self.plan[range];
         let query = format!(
             "SELECT id, points, xy, graph, symbols FROM ink WHERE id IN ({})",
             placeholders(group.len())

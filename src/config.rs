@@ -174,6 +174,7 @@ pub struct Training {
     pub steps: Option<usize>,
     pub vae_steps: usize,
     pub dit_steps: usize,
+    pub dit_accumulation_steps: usize,
     pub dit_symbol_weight: f64,
     pub batch_size: usize,
     pub seed: u64,
@@ -196,6 +197,7 @@ impl Default for Training {
             steps: None,
             vae_steps: 25_000,
             dit_steps: 0,
+            dit_accumulation_steps: 1,
             dit_symbol_weight: 0.05,
             batch_size: 32,
             seed: 42,
@@ -227,6 +229,14 @@ impl Training {
             "training.dit_symbol_weight must be finite and nonnegative"
         );
         ensure!(self.steps != Some(0), "training.steps must be positive");
+        ensure!(
+            self.dit_accumulation_steps > 0
+                && self
+                    .batch_size
+                    .checked_mul(self.dit_accumulation_steps)
+                    .is_some(),
+            "training.dit_accumulation_steps must be positive and fit with training.batch_size"
+        );
         ensure!(
             [
                 self.batch_size,

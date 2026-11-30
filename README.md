@@ -34,6 +34,8 @@ Ctrl+C saves the last completed update. To continue a run, set `training.resume 
 
 Set `quiet = true` under `[training]` to hide routine training output. Checkpointing and validation continue, and errors still appear.
 
+To train the DiT with a larger effective batch, set `training.dit_accumulation_steps`. For example, `training.batch_size = 16` and `training.dit_accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
+
 The example uses BF16 autocast, BF16 Muon iterations, and batches of 32 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. Batch size 32 is a starting point for a card that also drives the desktop. If training reports a GPU memory error, try `training.batch_size = 16` in a fresh run. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
 Keep `runtime.memory_efficient_attention = false` with ROCm 7.2 on the RX 9070 XT. LibTorch can use its other scaled dot-product attention backends with BF16 still enabled.
