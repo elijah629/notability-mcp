@@ -1,0 +1,813 @@
+//! Graph-conditioned diffusion and a structure-preserving stroke autoencoder.
+
+use crate::relast::RELATIONS;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use tch::{Kind, Reduction, Tensor, nn, nn::Module};
+
+const MAX_DEPTH: i64 = 48;
+pub const STRIDE: i64 = 4;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    pub width: i64,
+    pub latent: i64,
+    pub heads: i64,
+    pub layers: usize,
+    pub coord_beta: f64,
+    pub tangent_beta: f64,
+    pub tangent_weight: f64,
+    pub pen_weight: f64,
+    pub pen_positive_weight: f64,
+    pub pen_focal_gamma: f64,
+    pub kl_weight: f64,
+    pub kl_warmup: u64,
+    pub symbol_weight: f64,
+    pub relation_weight: f64,
+    pub depth_weight: f64,
+    pub diffusion_timesteps: i64,
+    pub condition_dropout: f64,
+    pub length_weight: f64,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            width: 192,
+            latent: 32,
+            heads: 6,
+            layers: 8,
+            coord_beta: 0.06,
+            tangent_beta: 0.02,
+            tangent_weight: 0.5,
+            pen_weight: 0.25,
+            pen_positive_weight: 3.0,
+            pen_focal_gamma: 2.0,
+            kl_weight: 1e-4,
+            kl_warmup: 1000,
+            symbol_weight: 0.05,
+            relation_weight: 0.04,
+            depth_weight: 0.01,
+            diffusion_timesteps: 1000,
+            condition_dropout: 0.1,
+            length_weight: 0.05,
+        }
+    }
+}
+
+impl ModelConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.width >= 16
+                && self.width % 2 == 0
+                && self.heads > 0
+                && self.width % self.heads == 0,
+            "model.width must be even, at least 16, and divisible by model.heads"
+        );
+        ensure!(
+            self.latent > 0 && self.layers > 0 && (1..i64::MAX).contains(&self.diffusion_timesteps),
+            "model.latent, model.layers, and model.diffusion_timesteps must be positive"
+        );
+        for (name, value) in [
+            ("coord_beta", self.coord_beta),
+            ("tangent_beta", self.tangent_beta),
+            ("tangent_weight", self.tangent_weight),
+            ("pen_weight", self.pen_weight),
+            ("pen_positive_weight", self.pen_positive_weight),
+            ("pen_focal_gamma", self.pen_focal_gamma),
+            ("kl_weight", self.kl_weight),
+            ("symbol_weight", self.symbol_weight),
+            ("relation_weight", self.relation_weight),
+            ("depth_weight", self.depth_weight),
+            ("length_weight", self.length_weight),
+        ] {
+            ensure!(
+                value.is_finite() && value >= 0.,
+                "model.{name} must be finite and nonnegative"
+            );
+        }
+        ensure!(
+            (0. ..1.).contains(&self.condition_dropout),
+            "model.condition_dropout must be in [0, 1)"
+        );
+        Ok(())
+    }
+}
+
+pub struct Loss {
+    pub total: Tensor,
+    pub metrics: Vec<(&'static str, Tensor)>,
+}
+
+pub struct SampleOptions {
+    pub max_points: i64,
+    pub steps: i64,
+    pub seed: i64,
+    pub points: Option<i64>,
+    pub guidance: f64,
+    pub length_variation: f64,
+}
+
+/// Matrix parameters belonging to embeddings and prediction heads use RMSprop.
+pub fn is_auxiliary(name: &str) -> bool {
+    [
+        "posterior.weight",
+        "trajectory.weight",
+        "symbol.weight",
+        "relation.weight",
+        "depth.weight",
+        "output.weight",
+        "length_head.last.weight",
+    ]
+    .iter()
+    .any(|suffix| name == *suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
+}
+
+fn positions(index: &Tensor, width: i64) -> Tensor {
+    let frequencies = (Tensor::arange(width / 2, (Kind::Float, index.device()))
+        * (-10_000_f64.ln() / (width / 2 - 1) as f64))
+        .exp();
+    let phase = index.to_kind(Kind::Float).unsqueeze(-1) * frequencies;
+    Tensor::cat(&[phase.sin(), phase.cos()], -1)
+}
+
+pub fn mask_values(tensor: &Tensor, mask: &Tensor) -> Tensor {
+    tensor * mask.unsqueeze(-1).to_kind(tensor.kind())
+}
+
+fn masked_mean(loss: &Tensor, mask: &Tensor) -> Tensor {
+    let mut weight = mask.shallow_clone();
+    for _ in mask.dim()..loss.dim() {
+        weight = weight.unsqueeze(-1);
+    }
+    let weight = weight.expand_as(loss);
+    (loss * &weight).sum(Kind::Float) / weight.sum(Kind::Float).clamp_min(1.)
+}
+
+fn classification(logits: &Tensor, target: &Tensor, mask: &Tensor) -> Tensor {
+    let loss = logits
+        .transpose(1, 2)
+        .to_kind(Kind::Float)
+        .cross_entropy_loss(target, None::<&Tensor>, Reduction::None, -100, 0.);
+    masked_mean(&loss, mask)
+}
+
+fn uniform_init(fan_in: i64) -> nn::Init {
+    let bound = 1. / (fan_in as f64).sqrt();
+    nn::Init::Uniform {
+        lo: -bound,
+        up: bound,
+    }
+}
+
+fn linear(p: nn::Path, input: i64, output: i64, bias: bool) -> nn::Linear {
+    nn::linear(
+        p,
+        input,
+        output,
+        nn::LinearConfig {
+            ws_init: uniform_init(input),
+            bias,
+            bs_init: None,
+        },
+    )
+}
+
+fn linear_zero(p: nn::Path, input: i64, output: i64) -> nn::Linear {
+    nn::linear(
+        p,
+        input,
+        output,
+        nn::LinearConfig {
+            ws_init: nn::Init::Const(0.),
+            bs_init: Some(nn::Init::Const(0.)),
+            bias: true,
+        },
+    )
+}
+
+fn norm(p: nn::Path, width: i64, affine: bool) -> nn::LayerNorm {
+    nn::layer_norm(
+        p,
+        vec![width],
+        nn::LayerNormConfig {
+            elementwise_affine: affine,
+            ..Default::default()
+        },
+    )
+}
+
+fn feed_forward(
+    p: nn::Path,
+    input: i64,
+    hidden: i64,
+    output: i64,
+    activate: fn(&Tensor) -> Tensor,
+) -> nn::Sequential {
+    nn::seq()
+        .add(linear(&p / "first", input, hidden, true))
+        .add_fn(activate)
+        .add(linear(&p / "last", hidden, output, true))
+}
+
+/// A two-dimensional parameter keeps each convolution kernel in Muon's matrix group.
+struct Convolution {
+    w: Tensor,
+    b: Tensor,
+    shape: [i64; 3],
+    stride: i64,
+    padding: i64,
+    up: bool,
+}
+
+impl Convolution {
+    fn new(p: nn::Path, width: i64, kernel: i64, stride: i64, padding: i64, up: bool) -> Self {
+        Self {
+            w: p.var(
+                "weight",
+                &[width, width * kernel],
+                uniform_init(width * kernel),
+            ),
+            b: p.zeros("bias", &[width]),
+            shape: [width, width, kernel],
+            stride,
+            padding,
+            up,
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let x = x.transpose(1, 2);
+        let w = self.w.view(self.shape);
+        let y = if self.up {
+            x.conv_transpose1d(
+                &w,
+                Some(&self.b),
+                [self.stride],
+                [self.padding],
+                [0],
+                1,
+                [1],
+            )
+        } else {
+            x.conv1d(&w, Some(&self.b), [self.stride], [self.padding], [1], 1)
+        };
+        y.transpose(1, 2)
+    }
+}
+
+struct LocalBlock {
+    norm: nn::LayerNorm,
+    mix: Convolution,
+    ff: nn::Sequential,
+}
+
+impl LocalBlock {
+    fn new(p: nn::Path, width: i64) -> Self {
+        Self {
+            norm: norm(&p / "norm", width, true),
+            mix: Convolution::new(&p / "mix", width, 3, 1, 1, false),
+            ff: feed_forward(&p / "ff", width, width * 2, width, Tensor::silu),
+        }
+    }
+
+    fn forward(&self, x: &Tensor, mask: &Tensor) -> Tensor {
+        let feature = self.mix.forward(&mask_values(&self.norm.forward(x), mask));
+        mask_values(&(x + self.ff.forward(&feature)), mask)
+    }
+}
+
+struct Attention {
+    heads: i64,
+    q: nn::Linear,
+    kv: nn::Linear,
+    out: nn::Linear,
+}
+
+impl Attention {
+    fn new(p: nn::Path, width: i64, heads: i64) -> Self {
+        Self {
+            heads,
+            q: linear(&p / "q", width, width, false),
+            kv: linear(&p / "kv", width, width * 2, false),
+            out: linear(&p / "out", width, width, false),
+        }
+    }
+
+    fn split(&self, t: &Tensor) -> Tensor {
+        t.unflatten(-1, [self.heads, -1]).transpose(1, 2)
+    }
+
+    fn forward(&self, query: &Tensor, context: &Tensor, valid: &Tensor) -> Tensor {
+        let q = self.split(&self.q.forward(query));
+        let kv = self.kv.forward(context).chunk(2, -1);
+        let (k, v) = (self.split(&kv[0]), self.split(&kv[1]));
+        let mask = valid.unsqueeze(1).unsqueeze(1);
+        let attended =
+            Tensor::scaled_dot_product_attention(&q, &k, &v, Some(&mask), 0., false, None, false);
+        self.out.forward(&attended.transpose(1, 2).flatten(2, -1))
+    }
+}
+
+pub struct MathVae {
+    config: ModelConfig,
+    input: nn::Linear,
+    encoder: Vec<(Convolution, LocalBlock)>,
+    posterior: nn::Linear,
+    decode_input: nn::Linear,
+    decoder: Vec<(Convolution, LocalBlock)>,
+    trajectory: nn::Linear,
+    ocr_input: nn::Linear,
+    ocr_attn: Attention,
+    ocr_norm: nn::LayerNorm,
+    ocr_ff: nn::Sequential,
+    symbol: nn::Linear,
+    relation: nn::Linear,
+    depth: nn::Linear,
+}
+
+impl MathVae {
+    pub fn new(p: &nn::Path, config: &ModelConfig, vocabulary: i64) -> Self {
+        let w = config.width;
+        let stages = |name, up| {
+            let stage = p / name;
+            (0..2)
+                .map(|i| {
+                    let layer = &stage / i;
+                    (
+                        Convolution::new(&layer / "resample", w, 4, 2, 1, up),
+                        LocalBlock::new(&layer / "local", w),
+                    )
+                })
+                .collect()
+        };
+        Self {
+            config: config.clone(),
+            input: linear(p / "input", 4, w, true),
+            encoder: stages("encoder", false),
+            posterior: linear(p / "posterior", w, config.latent * 2, true),
+            decode_input: linear(p / "decode_input", config.latent, w, true),
+            decoder: stages("decoder", true),
+            trajectory: linear(p / "trajectory", w, 3, true),
+            ocr_input: linear(p / "ocr_input", config.latent, w, true),
+            ocr_attn: Attention::new(p / "ocr_attn", w, config.heads),
+            ocr_norm: norm(p / "ocr_norm", w, true),
+            ocr_ff: feed_forward(p / "ocr_ff", w, w * 2, w, |t| t.gelu("none")),
+            symbol: linear(p / "symbol", w, vocabulary, true),
+            relation: linear(p / "relation", w, RELATIONS.len() as i64, true),
+            depth: linear(p / "depth", w, MAX_DEPTH + 1, true),
+        }
+    }
+
+    pub fn encode(&self, ink: &Tensor) -> (Tensor, Tensor, Tensor) {
+        let mut valid = ink.select(-1, 3).to_kind(Kind::Bool);
+        let mut x = mask_values(&self.input.forward(ink), &valid);
+        for (down, block) in &self.encoder {
+            valid = valid.unflatten(-1, [-1, 2]).any_dim(-1, false);
+            x = block.forward(&down.forward(&x), &valid);
+        }
+        let latent = self.posterior.forward(&x).to_kind(Kind::Float).chunk(2, -1);
+        let mean = mask_values(&latent[0], &valid);
+        let logvar = mask_values(&latent[1].clamp(-10., 4.), &valid);
+        (mean, logvar, valid)
+    }
+
+    pub fn decode(&self, latent: &Tensor, valid: &Tensor) -> Tensor {
+        let mut x = mask_values(&self.decode_input.forward(latent), valid);
+        let mut valid = valid.shallow_clone();
+        for (up, block) in &self.decoder {
+            valid = valid.repeat_interleave_self_int(2, -1, valid.size()[1] * 2);
+            x = block.forward(&up.forward(&x), &valid);
+        }
+        self.trajectory.forward(&x).to_kind(Kind::Float)
+    }
+
+    fn recognize(&self, latent: &Tensor, valid: &Tensor, tokens: i64) -> (Tensor, Tensor, Tensor) {
+        // Slot queries receive only position, keeping label information out of the decoder.
+        let size = latent.size();
+        let w = self.config.width;
+        let device = latent.device();
+        let memory = self.ocr_input.forward(latent)
+            + positions(&Tensor::arange(size[1], (Kind::Float, device)), w);
+        let query = positions(&Tensor::arange(tokens, (Kind::Float, device)), w)
+            .unsqueeze(0)
+            .expand([size[0], -1, -1], true);
+        let attended = self.ocr_attn.forward(&query, &memory, valid);
+        let features = query + attended;
+        let local = self.ocr_ff.forward(&self.ocr_norm.forward(&features));
+        let features = features + local;
+        (
+            self.symbol.forward(&features),
+            self.relation.forward(&features),
+            self.depth.forward(&features),
+        )
+    }
+
+    pub fn loss(&self, ink: &Tensor, tree: &Tensor, stochastic: bool, step: u64) -> Loss {
+        let cfg = &self.config;
+        let valid = ink.select(-1, 3).to_kind(Kind::Bool);
+        let (mean, logvar, zmask) = self.encode(ink);
+        let z = if stochastic {
+            &mean + mean.randn_like() * (&logvar * 0.5).exp()
+        } else {
+            mean.shallow_clone()
+        };
+        let z = mask_values(&z, &zmask);
+        let xy_pen = self.decode(&z, &zmask);
+        let coords = xy_pen.narrow(-1, 0, 2);
+        let truth = ink.narrow(-1, 0, 2);
+        let coord = masked_mean(
+            &coords.smooth_l1_loss(&truth, Reduction::None, cfg.coord_beta),
+            &valid,
+        );
+
+        let pen_target = ink.select(-1, 2);
+        let span = ink.size()[1] - 1;
+        let same_stroke = valid.narrow(1, 1, span).logical_and(
+            &pen_target
+                .narrow(1, 1, span)
+                .to_kind(Kind::Bool)
+                .logical_not(),
+        );
+        let delta = |x: &Tensor| x.narrow(1, 1, span) - x.narrow(1, 0, span);
+        let tangent = masked_mean(
+            &delta(&coords).smooth_l1_loss(&delta(&truth), Reduction::None, cfg.tangent_beta),
+            &same_stroke,
+        );
+        let bce = xy_pen.select(-1, 2).binary_cross_entropy_with_logits(
+            &pen_target,
+            None::<&Tensor>,
+            None::<&Tensor>,
+            Reduction::None,
+        );
+        let p_weight = pen_target * (cfg.pen_positive_weight - 1.) + 1.;
+        let focal = (-(-&bce).expm1()).pow_tensor_scalar(cfg.pen_focal_gamma);
+        let pen = masked_mean(&(p_weight * focal * bce), &valid);
+        let kl = masked_mean(
+            &((&logvar + 1. - mean.square() - logvar.exp()) * -0.5),
+            &zmask,
+        );
+
+        let (symbol, relation, depth) = self.recognize(&z, &zmask, tree.size()[1]);
+        let token_id = tree.select(-1, 0);
+        let known = token_id.gt(1);
+        let tokens = token_id.ne(0);
+        let sym = classification(&symbol, &token_id, &known);
+        let rel = classification(&relation, &tree.select(-1, 1), &tokens);
+        let dep = classification(&depth, &tree.select(-1, 2).clamp_max(MAX_DEPTH), &tokens);
+        let kl_scale =
+            step.saturating_add(1).min(cfg.kl_warmup.max(1)) as f64 / cfg.kl_warmup.max(1) as f64;
+        let total = &coord
+            + &tangent * cfg.tangent_weight
+            + &pen * cfg.pen_weight
+            + &kl * (cfg.kl_weight * kl_scale)
+            + &sym * cfg.symbol_weight
+            + &rel * cfg.relation_weight
+            + &dep * cfg.depth_weight;
+        Loss {
+            total,
+            metrics: vec![
+                ("coord", coord),
+                ("tangent", tangent),
+                ("pen", pen),
+                ("kl", kl),
+                ("symbol", sym),
+                ("relation", rel),
+                ("depth", dep),
+            ],
+        }
+    }
+}
+
+struct Graph {
+    encoded: Tensor,
+    valid: Tensor,
+    location: Tensor,
+    log_scale: Tensor,
+}
+
+struct GraphEncoder {
+    symbol: nn::Embedding,
+    relation: nn::Embedding,
+    depth: nn::Embedding,
+    parent_projection: nn::Linear,
+    local: LocalBlock,
+    norm: nn::LayerNorm,
+    attention: Attention,
+    length_head: nn::Sequential,
+}
+
+impl GraphEncoder {
+    fn new(p: nn::Path, config: &ModelConfig, vocabulary: i64) -> Self {
+        let w = config.width;
+        let symbol = nn::embedding(
+            &p / "symbol",
+            vocabulary,
+            w,
+            nn::EmbeddingConfig {
+                padding_idx: 0,
+                ..Default::default()
+            },
+        );
+        tch::no_grad(|| {
+            let _ = symbol.ws.get(0).zero_();
+        });
+        Self {
+            symbol,
+            relation: nn::embedding(
+                &p / "relation",
+                RELATIONS.len() as i64,
+                w,
+                Default::default(),
+            ),
+            depth: nn::embedding(&p / "depth", MAX_DEPTH + 1, w, Default::default()),
+            parent_projection: linear(&p / "parent_projection", w, w, true),
+            local: LocalBlock::new(&p / "local", w),
+            norm: norm(&p / "norm", w, true),
+            attention: Attention::new(&p / "attention", w, config.heads),
+            length_head: feed_forward(&p / "length_head", w + 1, w, 2, Tensor::silu),
+        }
+    }
+
+    fn forward(&self, tree: &Tensor, counts: &Tensor) -> Graph {
+        let symbols = tree.select(-1, 0);
+        let valid = symbols.ne(0);
+        let symbols = self.symbol.forward(&symbols);
+        let parents = tree.select(-1, 3).unsqueeze(-1).expand_as(&symbols);
+        let parents = symbols
+            .constant_pad_nd([0, 0, 1, 0])
+            .gather(1, &parents, false);
+        let x = self.local.forward(
+            &(symbols
+                + self.relation.forward(&tree.select(-1, 1))
+                + self.depth.forward(&tree.select(-1, 2).clamp_max(MAX_DEPTH))
+                + self.parent_projection.forward(&parents)),
+            &valid,
+        );
+        let pos = positions(
+            &Tensor::arange(x.size()[1], (Kind::Float, x.device())),
+            x.size()[2],
+        );
+        let x = x + pos;
+        let normalized = self.norm.forward(&x);
+        let encoded = mask_values(
+            &(x + self.attention.forward(&normalized, &normalized, &valid)),
+            &valid,
+        );
+        let pooled = encoded.sum_dim_intlist(1, false, Kind::Float)
+            / valid.sum_dim_intlist(1, true, Kind::Float).clamp_min(1.);
+        let length = self
+            .length_head
+            .forward(&Tensor::cat(
+                &[pooled, counts.to_kind(Kind::Float).log1p().unsqueeze(1)],
+                1,
+            ))
+            .to_kind(Kind::Float);
+        Graph {
+            encoded,
+            valid,
+            location: length.select(-1, 0) + 64_f64.ln(),
+            log_scale: length.select(-1, 1).clamp(-2.5, 1.),
+        }
+    }
+}
+
+struct DitBlock {
+    norm: nn::LayerNorm,
+    self_attn: Attention,
+    cross_attn: Attention,
+    ff: nn::Sequential,
+    modulation: nn::Linear,
+}
+
+impl DitBlock {
+    fn new(p: nn::Path, width: i64, heads: i64) -> Self {
+        Self {
+            norm: norm(&p / "norm", width, false),
+            self_attn: Attention::new(&p / "self_attn", width, heads),
+            cross_attn: Attention::new(&p / "cross_attn", width, heads),
+            ff: feed_forward(&p / "ff", width, width * 4, width, |t| t.gelu("tanh")),
+            modulation: linear_zero(&p / "modulation", width, width * 9),
+        }
+    }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        valid: &Tensor,
+        graph: &Tensor,
+        graph_mask: &Tensor,
+        condition: &Tensor,
+    ) -> Tensor {
+        let m = self.modulation.forward(condition).unsqueeze(1).chunk(9, -1);
+        let y = self.norm.forward(x) * (&m[1] + 1.) + &m[0];
+        let x = x + &m[2] * self.self_attn.forward(&y, &y, valid);
+        let y = self.norm.forward(&x) * (&m[4] + 1.) + &m[3];
+        let x = x + &m[5] * self.cross_attn.forward(&y, graph, graph_mask);
+        let y = self.norm.forward(&x) * (&m[7] + 1.) + &m[6];
+        mask_values(&(x + &m[8] * self.ff.forward(&y)), valid)
+    }
+}
+
+pub struct MathDit {
+    config: ModelConfig,
+    graph: GraphEncoder,
+    null_graph: Tensor,
+    input: nn::Linear,
+    condition: nn::Sequential,
+    blocks: Vec<DitBlock>,
+    norm: nn::LayerNorm,
+    output: nn::Linear,
+}
+
+impl MathDit {
+    pub fn new(p: &nn::Path, config: &ModelConfig, vocabulary: i64) -> Self {
+        let w = config.width;
+        let block = p / "blocks";
+        Self {
+            config: config.clone(),
+            graph: GraphEncoder::new(p / "graph", config, vocabulary),
+            null_graph: p.zeros("null_graph", &[w]),
+            input: linear(p / "input", config.latent, w, true),
+            condition: feed_forward(p / "condition", w + 1, w, w, Tensor::silu),
+            blocks: (0..config.layers)
+                .map(|i| DitBlock::new(&block / i, w, config.heads))
+                .collect(),
+            norm: norm(p / "norm", w, false),
+            output: linear_zero(p / "output", w, config.latent),
+        }
+    }
+
+    fn denoise(
+        &self,
+        noisy: &Tensor,
+        valid: &Tensor,
+        time: &Tensor,
+        counts: &Tensor,
+        graph: &Tensor,
+        graph_mask: &Tensor,
+    ) -> Tensor {
+        let w = self.config.width;
+        let condition = self.condition.forward(&Tensor::cat(
+            &[
+                positions(&(time * self.config.diffusion_timesteps as f64), w),
+                counts.to_kind(Kind::Float).log1p().unsqueeze(1),
+            ],
+            1,
+        ));
+        let x = self.input.forward(noisy)
+            + positions(
+                &Tensor::arange(noisy.size()[1], (Kind::Float, noisy.device())),
+                w,
+            );
+        let mut x = mask_values(&x, valid);
+        for block in &self.blocks {
+            x = block.forward(&x, valid, graph, graph_mask, &condition);
+        }
+        mask_values(
+            &self
+                .output
+                .forward(&self.norm.forward(&x))
+                .to_kind(Kind::Float),
+            valid,
+        )
+    }
+
+    fn drop_condition(
+        &self,
+        graph: &Graph,
+        counts: &Tensor,
+        drop: &Tensor,
+    ) -> (Tensor, Tensor, Tensor) {
+        let null = self
+            .null_graph
+            .to_kind(graph.encoded.kind())
+            .view([1, 1, -1]);
+        let first = Tensor::arange(graph.encoded.size()[1], (Kind::Int64, counts.device())).eq(0);
+        (
+            null.where_self(&drop.unsqueeze(1).unsqueeze(1), &graph.encoded),
+            first.where_self(&drop.unsqueeze(1), &graph.valid),
+            counts.masked_fill(drop, 0),
+        )
+    }
+
+    pub fn loss(
+        &self,
+        clean: &Tensor,
+        valid: &Tensor,
+        tree: &Tensor,
+        counts: &Tensor,
+        point_counts: &Tensor,
+        training: bool,
+    ) -> Loss {
+        let graph = self.graph.forward(tree, counts);
+        let (encoding, mask, counts) = if training && self.config.condition_dropout > 0. {
+            let drop = Tensor::rand(counts.size(), (Kind::Float, counts.device()))
+                .lt(self.config.condition_dropout);
+            self.drop_condition(&graph, counts, &drop)
+        } else {
+            (graph.encoded, graph.valid, counts.shallow_clone())
+        };
+        let steps = self.config.diffusion_timesteps;
+        let time = Tensor::randint_low(
+            1,
+            steps + 1,
+            [clean.size()[0]],
+            (Kind::Int64, clean.device()),
+        )
+        .to_kind(Kind::Float)
+            / steps as f64;
+        let (signal, noise_weight) = noise_schedule(&time);
+        let xt = signal * clean + noise_weight * clean.randn_like();
+        let predicted = self.denoise(&xt, valid, &time, &counts, &encoding, &mask);
+        let diffusion = masked_mean(&(predicted - clean).square(), valid);
+        let distance =
+            (point_counts.to_kind(Kind::Float).log() - graph.location) * (-&graph.log_scale).exp();
+        let length = (distance.square() * 0.5 + graph.log_scale).mean(Kind::Float);
+        let total = &diffusion + &length * self.config.length_weight;
+        Loss {
+            total,
+            metrics: vec![("diffusion", diffusion), ("length_nll", length)],
+        }
+    }
+
+    pub fn generate(
+        &self,
+        vae: &MathVae,
+        tree: &Tensor,
+        count: &Tensor,
+        stats: (&Tensor, &Tensor),
+        opts: &SampleOptions,
+    ) -> Tensor {
+        tch::no_grad(|| {
+            tch::manual_seed(opts.seed);
+            let device = tree.device();
+            let graph = self.graph.forward(tree, count);
+            let point_count = opts.points.unwrap_or_else(|| {
+                let noise = Tensor::randn([], (Kind::Float, device));
+                let length =
+                    &graph.location + noise * graph.log_scale.exp() * opts.length_variation;
+                let length = length.clamp(0., (opts.max_points as f64).ln()).exp();
+                (length.double_value(&[0]).round() as i64).clamp(1, opts.max_points)
+            });
+            let length = (point_count + STRIDE - 1) / STRIDE;
+            let mut latent = Tensor::randn([1, length, self.config.latent], (Kind::Float, device));
+            let valid = Tensor::ones([1, length], (Kind::Bool, device));
+
+            // Evaluate both guidance branches in one tensor batch.
+            let guidance = if opts.guidance == 1. {
+                None
+            } else {
+                let drop = Tensor::ones_like(count).to_kind(Kind::Bool);
+                let (encoded, mask, empty_count) = self.drop_condition(&graph, count, &drop);
+                Some((
+                    Tensor::cat(&[&graph.encoded, &encoded], 0),
+                    Tensor::cat(&[&graph.valid, &mask], 0),
+                    Tensor::cat(&[count, &empty_count], 0),
+                    valid.expand([2, length], true),
+                ))
+            };
+
+            let schedule = Tensor::linspace(1., 0., opts.steps + 1, (Kind::Float, device));
+            let (signal, noise) = noise_schedule(&schedule);
+            for step in 0..opts.steps {
+                let time = schedule.narrow(0, step, 1);
+                let estimate = if let Some((encoded, mask, counts, valid)) = &guidance {
+                    let prediction = self.denoise(
+                        &latent.expand([2, -1, -1], true),
+                        valid,
+                        &time.expand([2], true),
+                        counts,
+                        encoded,
+                        mask,
+                    );
+                    let parts = prediction.chunk(2, 0);
+                    &parts[1] + (&parts[0] - &parts[1]) * opts.guidance
+                } else {
+                    self.denoise(&latent, &valid, &time, count, &graph.encoded, &graph.valid)
+                };
+                let epsilon =
+                    (latent - signal.get(step) * &estimate) / noise.get(step).clamp_min(1e-5);
+                latent = signal.get(step + 1) * estimate + noise.get(step + 1) * epsilon;
+            }
+            let (mean, std) = stats;
+            let result = vae
+                .decode(
+                    &(latent * std.to_device(device) + mean.to_device(device)),
+                    &valid,
+                )
+                .get(0)
+                .narrow(0, 0, point_count);
+            Tensor::cat(
+                &[result.narrow(1, 0, 2), result.narrow(1, 2, 1).sigmoid()],
+                1,
+            )
+        })
+    }
+}
+
+fn noise_schedule(time: &Tensor) -> (Tensor, Tensor) {
+    let angle = time.unsqueeze(1).unsqueeze(1) * std::f64::consts::FRAC_PI_2;
+    (angle.cos().clamp_min(0.), angle.sin())
+}

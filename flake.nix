@@ -1,39 +1,50 @@
 {
-  description = "DiffMath handwriting training and sampling";
+  description = "DiffMath handwriting training in Rust with ROCm";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/6510408d147d8c5e6d76043e899e9251756f6a75";
 
-  outputs = { self, nixpkgs }:
+  outputs = { nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      hipPkgs = import nixpkgs {
-        inherit system;
-        config.rocmSupport = true;
+      inherit (pkgs) lib;
+      libtorch = import ./nix/libtorch-rocm.nix { inherit pkgs; };
+      environment = {
+        LIBTORCH = "${libtorch}/torch";
+        LIBTORCH_CXX11_ABI = "1";
+        LD_LIBRARY_PATH = "${libtorch}/torch/lib";
       };
-      hipTorch = hipPkgs.python313Packages.torch.override {
-        gpuTargets = [ "gfx1201" ];
+      dependencies = [ pkgs.sqlite pkgs.zlib ];
+      toolchain = {
+        nativeBuildInputs = [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.pkg-config ];
+        buildInputs = dependencies;
       };
-      hipPython = hipPkgs.python313.withPackages (_: [ hipTorch ]);
-      cpuPython = pkgs.python313.withPackages (ps: [ ps.torch ]);
-      makeApp = python: pkgs.writeShellApplication {
-        name = "diffmath";
-        text = ''
-          export PYTHONPATH=${self}
-          exec ${python}/bin/python -m diffmath "$@"
+      diffmath = pkgs.rustPlatform.buildRustPackage (environment // {
+        pname = "diffmath";
+        version = "0.1.0";
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ];
+        };
+        cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+        buildInputs = dependencies;
+        doCheck = false;
+        postFixup = ''
+          wrapProgram "$out/bin/diffmath" --prefix LD_LIBRARY_PATH : "${environment.LD_LIBRARY_PATH}"
         '';
+        meta.mainProgram = "diffmath";
+      });
+      app = {
+        type = "app";
+        program = "${diffmath}/bin/diffmath";
+        meta.description = "Run the action in diffmath.toml";
       };
-      tools = makeApp pkgs.python313;
-      rocm = makeApp hipPython;
-      cpu = makeApp cpuPython;
-      app = package: { type = "app"; program = "${package}/bin/diffmath"; };
     in {
-      packages.${system} = { default = tools; inherit rocm cpu; };
-      apps.${system} = { default = app tools; rocm = app rocm; cpu = app cpu; };
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [ pkgs.python313 ];
-      };
-      devShells.${system}.rocm = pkgs.mkShell {
-        packages = [ hipPython ];
+      packages.${system} = { default = diffmath; rocm = diffmath; };
+      apps.${system} = { default = app; rocm = app; };
+      devShells.${system} = {
+        default = pkgs.mkShell (toolchain // environment);
+        toolchain = pkgs.mkShell toolchain;
       };
     };
 }

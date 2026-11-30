@@ -1,0 +1,735 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tch::{Device, Kind, Tensor, autocast, nn, no_grad};
+
+use crate::{
+    config::{Config, Stage},
+    corpus::{self, BatchSource},
+    model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
+    optim::{Optimizer, OptimizerConfig},
+    relast, render, runtime,
+};
+
+const VERSION: usize = 1;
+const LATEST: &str = "latest.ot";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct DataSelection {
+    splits: Vec<String>,
+    fraction: f64,
+    max_examples: Option<usize>,
+    seed: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    version: usize,
+    stage: Stage,
+    step: usize,
+    corpus: String,
+    max_points: usize,
+    max_tokens: usize,
+    tokens: Vec<String>,
+    model: ModelConfig,
+    optimizer: OptimizerConfig,
+    selection: DataSelection,
+    batch_size: usize,
+}
+
+struct Checkpoint {
+    manifest: Manifest,
+    tensors: HashMap<String, Tensor>,
+}
+
+fn last(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join(LATEST)
+    } else {
+        path.to_owned()
+    }
+}
+
+fn load(path: &Path, device: Device) -> Result<Checkpoint> {
+    let path = last(path);
+    let mut tensors: HashMap<_, _> = Tensor::load_multi_with_device(&path, device)
+        .with_context(|| format!("read Rust checkpoint {}", path.display()))?
+        .into_iter()
+        .collect();
+    let encoded = tensors
+        .remove("manifest")
+        .context("checkpoint has no manifest")?;
+    let bytes = Vec::<u8>::try_from(&encoded.to_device(Device::Cpu))?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).context("read checkpoint manifest")?;
+    ensure!(
+        manifest.version == VERSION,
+        "unsupported Rust checkpoint version"
+    );
+    manifest.model.validate()?;
+    Ok(Checkpoint { manifest, tensors })
+}
+
+fn restore(vs: &nn::VarStore, tensors: &mut HashMap<String, Tensor>, prefix: &str) -> Result<()> {
+    no_grad(|| {
+        for (name, mut dst) in vs.variables() {
+            let key = format!("{prefix}.{name}");
+            let src = tensors
+                .remove(&key)
+                .with_context(|| format!("missing tensor {key}"))?;
+            ensure!(
+                src.size() == dst.size() && src.kind() == dst.kind(),
+                "tensor {key} has a different shape or dtype than the model"
+            );
+            dst.f_copy_(&src)?;
+        }
+        Ok(())
+    })
+}
+
+fn save(
+    path: &Path,
+    manifest: &Manifest,
+    vs: &nn::VarStore,
+    optimizer: &Optimizer,
+    frozen: Option<&FrozenVae>,
+) -> Result<()> {
+    let mut tensors = vec![(
+        "manifest".into(),
+        Tensor::from_slice(&serde_json::to_vec(manifest)?),
+    )];
+    tensors.extend(
+        vs.variables()
+            .into_iter()
+            .map(|(name, tensor)| (format!("model.{name}"), tensor)),
+    );
+    tensors.extend(optimizer.state());
+    if let Some(frozen) = frozen {
+        tensors.extend(
+            frozen
+                .weights
+                .variables()
+                .into_iter()
+                .map(|(name, tensor)| (format!("vae.{name}"), tensor)),
+        );
+        tensors.push(("latent.mean".into(), frozen.mean.shallow_clone()));
+        tensors.push(("latent.std".into(), frozen.std.shallow_clone()));
+    }
+    let directory = path
+        .parent()
+        .context("checkpoint has no parent directory")?;
+    let temporary = tempfile::Builder::new()
+        .prefix("checkpoint-")
+        .suffix(".ot")
+        .tempfile_in(directory)?;
+    Tensor::save_multi(&tensors, temporary.path())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("publish {}", path.display()))?;
+    File::open(directory)?.sync_all()?;
+    eprintln!("Saved step {} to {}", manifest.step, path.display());
+    Ok(())
+}
+
+struct FrozenVae {
+    weights: nn::VarStore,
+    model: MathVae,
+    mean: Tensor,
+    std: Tensor,
+}
+
+enum Net {
+    Vae(MathVae),
+    Dit(MathDit),
+}
+
+impl Net {
+    fn new(stage: Stage, vs: &nn::VarStore, config: &ModelConfig, tokens: usize) -> Self {
+        let root = vs.root();
+        match stage {
+            Stage::Vae => Self::Vae(MathVae::new(&root, config, tokens as i64)),
+            Stage::Dit => Self::Dit(MathDit::new(&root, config, tokens as i64)),
+        }
+    }
+
+    fn loss(
+        &self,
+        batch: &(Tensor, Tensor, Tensor),
+        step: usize,
+        train: bool,
+        frozen: Option<&FrozenVae>,
+    ) -> Loss {
+        let (ink, tree, count) = batch;
+        match self {
+            Self::Vae(net) => net.loss(ink, tree, train, step as u64),
+            Self::Dit(net) => {
+                let vae = frozen.expect("DiT requires a frozen VAE");
+                let (clean, valid) = no_grad(|| {
+                    autocast(false, || {
+                        let (mean, _, valid) = vae.model.encode(ink);
+                        let clean = (&mean - &vae.mean) / &vae.std;
+                        (clean * valid.unsqueeze(-1).to_kind(Kind::Float), valid)
+                    })
+                });
+                let point_counts =
+                    ink.select(-1, 3)
+                        .sum_dim_intlist([1].as_slice(), false, Kind::Float);
+                net.loss(&clean, &valid, tree, count, &point_counts, train)
+            }
+        }
+    }
+}
+
+fn frozen_from(
+    checkpoint: &mut Checkpoint,
+    device: Device,
+    training_data: Option<(&mut BatchSource, usize, f64)>,
+) -> Result<FrozenVae> {
+    let mut weights = nn::VarStore::new(device);
+    let manifest = &checkpoint.manifest;
+    let model = MathVae::new(
+        &weights.root(),
+        &manifest.model,
+        manifest.tokens.len() as i64,
+    );
+    let prefix = if manifest.stage == Stage::Vae {
+        "model"
+    } else {
+        "vae"
+    };
+    restore(&weights, &mut checkpoint.tensors, prefix)?;
+    weights.freeze();
+    let (mean, std) = match training_data {
+        Some((source, batch_limit, std_floor)) => {
+            latent_stats(&model, source, device, batch_limit, std_floor)?
+        }
+        None => {
+            let mean = checkpoint
+                .tensors
+                .remove("latent.mean")
+                .context("missing latent mean")?;
+            let std = checkpoint
+                .tensors
+                .remove("latent.std")
+                .context("missing latent deviation")?;
+            ensure!(
+                mean.size() == [manifest.model.latent] && std.size() == mean.size(),
+                "checkpoint latent statistics have invalid shapes"
+            );
+            (mean, std)
+        }
+    };
+    Ok(FrozenVae {
+        weights,
+        model,
+        mean,
+        std,
+    })
+}
+
+fn latent_stats(
+    model: &MathVae,
+    source: &mut BatchSource,
+    device: Device,
+    limit: usize,
+    std_floor: f64,
+) -> Result<(Tensor, Tensor)> {
+    eprintln!("Measuring latent normalization on selected training data.");
+    let size = source.batches().min(limit);
+    let mut total = None;
+    let mut square = None;
+    let mut count = Tensor::zeros([], (Kind::Float, device));
+    let dims = [0, 1];
+    no_grad(|| {
+        for i in 0..size {
+            let (ink, _, _) = source.batch(i * source.batches() / size, device, false)?;
+            let (mean, _, valid) = model.encode(&ink);
+            let sums = mean.sum_dim_intlist(dims.as_slice(), false, Kind::Float);
+            let squares = mean
+                .square()
+                .sum_dim_intlist(dims.as_slice(), false, Kind::Float);
+            total = Some(
+                total
+                    .take()
+                    .map_or_else(|| sums.shallow_clone(), |acc: Tensor| acc + &sums),
+            );
+            square = Some(
+                square
+                    .take()
+                    .map_or_else(|| squares.shallow_clone(), |acc: Tensor| acc + &squares),
+            );
+            count += valid.sum(Kind::Float);
+        }
+        let mean = total.context("no batches available for latent statistics")? / &count;
+        let std = (square.expect("statistics include squared sums") / count - mean.square())
+            .clamp_min(std_floor * std_floor)
+            .sqrt();
+        Ok((mean, std))
+    })
+}
+
+// Per-step seeds allow exact RNG continuation without owning LibTorch's global state.
+fn seed(base: u64, step: usize) {
+    let mut value = base.wrapping_add((step as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    tch::manual_seed((value ^ (value >> 31)) as i64);
+}
+
+fn values(loss: &Loss) -> impl Iterator<Item = (&'static str, &Tensor)> {
+    std::iter::once(("loss", &loss.total))
+        .chain(loss.metrics.iter().map(|(key, value)| (*key, value)))
+}
+
+fn metrics_text(metrics: impl IntoIterator<Item = (&'static str, f64)>) -> String {
+    metrics
+        .into_iter()
+        .map(|(name, value)| format!("{name} {value:.4}"))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+struct Compute {
+    device: Device,
+    bf16: bool,
+}
+
+impl Compute {
+    fn new(cfg: &Config) -> Result<Self> {
+        let (device, bf16) = runtime::rocm(&cfg.runtime)?;
+        Ok(Self { device, bf16 })
+    }
+
+    fn validate(
+        &self,
+        net: &Net,
+        frozen: Option<&FrozenVae>,
+        source: &mut BatchSource,
+        limit: usize,
+        step: usize,
+        eval_seed: u64,
+    ) -> Result<String> {
+        let size = source.batches().min(limit);
+        let mut totals = BTreeMap::<_, Tensor>::new();
+        seed(eval_seed, 0);
+        no_grad(|| {
+            for i in 0..size {
+                let batch = source.batch(i * source.batches() / size, self.device, false)?;
+                let out = autocast(self.bf16, || net.loss(&batch, step, false, frozen));
+                for (name, value) in values(&out) {
+                    totals
+                        .entry(name)
+                        .and_modify(|sum| *sum += value)
+                        .or_insert_with(|| value.shallow_clone());
+                }
+            }
+            Ok(metrics_text(totals.into_iter().map(|(name, value)| {
+                (name, value.double_value(&[]) / size as f64)
+            })))
+        })
+    }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    if STOP.swap(true, Ordering::Relaxed) {
+        // A second interruption exits promptly. Published checkpoints are atomic.
+        unsafe { libc::_exit(130) };
+    }
+}
+
+fn catch_interrupts() -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let previous = unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
+        if previous == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error()).context("install trainer signal handler");
+        }
+    }
+    Ok(())
+}
+
+fn run_lock(path: &Path) -> Result<File> {
+    fs::create_dir_all(path)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join(".lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("lock run directory {}", path.display()))?;
+    Ok(lock)
+}
+
+pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
+    cfg.data.validate_training()?;
+    cfg.training.validate()?;
+    cfg.model.validate()?;
+    let compute = Compute::new(cfg)?;
+    runtime::configure_training(&cfg.runtime);
+    let training = &cfg.training;
+    let data = &cfg.data;
+    let run = match stage {
+        Stage::Vae => &training.vae_run,
+        Stage::Dit => &training.dit_run,
+    };
+    let _lock = run_lock(run)?;
+    let latest = run.join(LATEST);
+    if latest.exists() != training.resume {
+        if training.resume {
+            bail!(
+                "No checkpoint at {}. Set training.resume = false to start.",
+                latest.display()
+            );
+        }
+        bail!(
+            "{} exists. Set training.resume = true or choose another run directory.",
+            latest.display()
+        );
+    }
+    let corpus = corpus::metadata(&data.database)?;
+    let selection = DataSelection {
+        splits: data.train_splits.clone(),
+        fraction: data.train_fraction,
+        max_examples: data.train_max_examples,
+        seed: training.seed,
+    };
+    let tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
+    let mut manifest = Manifest {
+        version: VERSION,
+        stage,
+        step: 0,
+        corpus: corpus.fingerprint,
+        max_points: corpus.max_points,
+        max_tokens: corpus.max_tokens,
+        tokens,
+        model: cfg.model.clone(),
+        optimizer: cfg.optimizer.clone(),
+        selection,
+        batch_size: training.batch_size,
+    };
+    let mut previous = if training.resume {
+        let cp = load(&latest, compute.device)?;
+        let saved = &cp.manifest;
+        ensure!(
+            saved.stage == stage
+                && saved.corpus == manifest.corpus
+                && saved.tokens == manifest.tokens
+                && saved.selection == manifest.selection
+                && saved.model == manifest.model
+                && saved.batch_size == manifest.batch_size
+                && saved.optimizer == manifest.optimizer,
+            "resume requires the original corpus, data selection, model, batch size, seed, and optimizer settings"
+        );
+        manifest.step = saved.step;
+        Some(cp)
+    } else {
+        None
+    };
+
+    if training.steps.is_some_and(|limit| manifest.step >= limit) {
+        eprintln!("Run already reached step {}.", manifest.step);
+        return Ok(());
+    }
+
+    let mut source = BatchSource::new(
+        &data.database,
+        &manifest.selection.splits,
+        training.batch_size,
+        training.seed,
+        &manifest.tokens,
+        data.train_fraction,
+        data.train_max_examples,
+    )?;
+    let mut validation = if training.validate_every != 0 && corpus.accepted.contains_key("valid") {
+        Some(BatchSource::new(
+            &data.database,
+            &["valid".into()],
+            training.batch_size,
+            training.seed,
+            &manifest.tokens,
+            1.0,
+            None,
+        )?)
+    } else {
+        None
+    };
+
+    seed(training.seed, 0);
+    let vs = nn::VarStore::new(compute.device);
+    let net = Net::new(stage, &vs, &cfg.model, manifest.tokens.len());
+    let mut optimizer = Optimizer::new(&vs, cfg.optimizer.clone(), is_auxiliary)?;
+    if let Some(cp) = &mut previous {
+        restore(&vs, &mut cp.tensors, "model")?;
+        optimizer.restore(&mut cp.tensors)?;
+    }
+
+    let frozen = match (stage, previous.as_mut()) {
+        (Stage::Vae, _) => None,
+        (Stage::Dit, Some(cp)) => Some(frozen_from(cp, compute.device, None)?),
+        (Stage::Dit, None) => {
+            let path = training
+                .vae_checkpoint
+                .as_deref()
+                .unwrap_or(&training.vae_run);
+            let mut cp = load(path, compute.device)?;
+            let vae = &cp.manifest;
+            ensure!(
+                vae.stage == Stage::Vae && vae.step > 0,
+                "training.vae_checkpoint must be a trained VAE"
+            );
+            ensure!(
+                vae.corpus == manifest.corpus
+                    && vae.tokens == manifest.tokens
+                    && vae.model == manifest.model
+                    && vae.selection == manifest.selection,
+                "VAE and DiT require matching corpus, selection, seed, vocabulary, and [model] settings"
+            );
+            Some(frozen_from(
+                &mut cp,
+                compute.device,
+                Some((
+                    &mut source,
+                    training.latent_stats_batches,
+                    training.latent_std_floor,
+                )),
+            )?)
+        }
+    };
+    drop(previous);
+
+    eprintln!(
+        "{}  ROCm device {}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
+        stage.name(),
+        cfg.runtime.gpu_index,
+        if compute.bf16 { "BF16" } else { "FP32" },
+        source.len(),
+        training.batch_size,
+        manifest.step
+    );
+    catch_interrupts()?;
+    let mut saved_step = manifest.step;
+    let mut start = Instant::now();
+    let mut examples = 0;
+    while !STOP.load(Ordering::Relaxed) && training.steps.is_none_or(|limit| manifest.step < limit)
+    {
+        let step = manifest.step;
+        let batch = source.batch(step, compute.device, true)?;
+        seed(training.seed, step + 1);
+        optimizer.zero_grad()?;
+        let out = autocast(compute.bf16, || {
+            net.loss(&batch, step, true, frozen.as_ref())
+        });
+        out.total
+            .f_backward()
+            .context("backpropagate training loss")?;
+        let norm = optimizer.step(step)?;
+        manifest.step += 1;
+        examples += batch.0.size()[0];
+        if manifest.step == 1 || manifest.step.is_multiple_of(training.log_every) {
+            let report = metrics_text(
+                values(&out)
+                    .map(|(name, value)| (name, value.double_value(&[])))
+                    .chain(std::iter::once(("grad", norm))),
+            );
+            eprintln!(
+                "step {:>8}  {:>7.1} expr/s  {report}",
+                manifest.step,
+                examples as f64 / start.elapsed().as_secs_f64().max(0.001)
+            );
+            start = Instant::now();
+            examples = 0;
+        }
+        if manifest.step.is_multiple_of(training.save_every) {
+            save(&latest, &manifest, &vs, &optimizer, frozen.as_ref())?;
+            saved_step = manifest.step;
+        }
+        if let Some(valid) = &mut validation
+            && manifest.step.is_multiple_of(training.validate_every)
+            && !STOP.load(Ordering::Relaxed)
+        {
+            let metrics = compute.validate(
+                &net,
+                frozen.as_ref(),
+                valid,
+                training.validation_batches,
+                manifest.step,
+                cfg.evaluation.seed,
+            )?;
+            eprintln!("valid {:>7}  {metrics}", manifest.step);
+        }
+    }
+    if manifest.step != saved_step {
+        save(&latest, &manifest, &vs, &optimizer, frozen.as_ref())?;
+    }
+    Ok(())
+}
+
+pub fn evaluate(cfg: &Config) -> Result<()> {
+    let eval = &cfg.evaluation;
+    ensure!(
+        ["valid", "test"].contains(&eval.split.as_str()),
+        "evaluation.split must be valid or test"
+    );
+    ensure!(
+        eval.batch_size > 0 && eval.max_batches != Some(0),
+        "evaluation batch limits must be positive"
+    );
+    let compute = Compute::new(cfg)?;
+    let mut cp = load(&eval.checkpoint, compute.device)?;
+    let corpus = corpus::metadata(&cfg.data.database)?;
+    ensure!(
+        corpus.fingerprint == cp.manifest.corpus,
+        "evaluation corpus differs from the checkpoint"
+    );
+    let vs = nn::VarStore::new(compute.device);
+    let net = Net::new(
+        cp.manifest.stage,
+        &vs,
+        &cp.manifest.model,
+        cp.manifest.tokens.len(),
+    );
+    restore(&vs, &mut cp.tensors, "model")?;
+    let frozen = if cp.manifest.stage == Stage::Dit {
+        Some(frozen_from(&mut cp, compute.device, None)?)
+    } else {
+        None
+    };
+    let mut source = BatchSource::new(
+        &cfg.data.database,
+        std::slice::from_ref(&eval.split),
+        eval.batch_size,
+        eval.seed,
+        &cp.manifest.tokens,
+        1.0,
+        None,
+    )?;
+    let limit = eval.max_batches.unwrap_or_else(|| source.batches());
+    let step = cp.manifest.step;
+    let metrics = compute.validate(&net, frozen.as_ref(), &mut source, limit, step, eval.seed)?;
+    println!("{}  step {}  {metrics}", eval.split, step);
+    Ok(())
+}
+
+pub fn sample(cfg: &Config) -> Result<()> {
+    let request = &cfg.sampling;
+    ensure!(request.steps > 0, "sampling.steps must be positive");
+    ensure!(
+        request.guidance.is_finite() && request.guidance > 0.0,
+        "sampling.guidance must be finite and positive"
+    );
+    ensure!(
+        request.length_variation.is_finite() && request.length_variation >= 0.0,
+        "sampling.length_variation must be finite and nonnegative"
+    );
+    ensure!(
+        request.pen_threshold > 0.0 && request.pen_threshold < 1.0,
+        "sampling.pen_threshold must be in (0, 1)"
+    );
+    ensure!(
+        request
+            .svg
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg")),
+        "sampling.svg must name an SVG file"
+    );
+    for path in std::iter::once(&request.svg).chain(request.json.iter()) {
+        ensure!(
+            !path.exists(),
+            "output already exists at {}",
+            path.display()
+        );
+    }
+    ensure!(
+        request.json.as_ref() != Some(&request.svg),
+        "sampling.svg and sampling.json must be different paths"
+    );
+    let rows = relast::parse(&request.latex)?;
+    let compute = Compute::new(cfg)?;
+    let mut cp = load(&request.checkpoint, compute.device)?;
+    let saved = &cp.manifest;
+    ensure!(
+        saved.stage == Stage::Dit && saved.step > 0,
+        "sampling requires a trained DiT checkpoint"
+    );
+    ensure!(
+        rows.len() <= saved.max_tokens,
+        "expression exceeds the {} node limit",
+        saved.max_tokens
+    );
+    ensure!(
+        request
+            .points
+            .is_none_or(|count| count > 0 && count as usize <= saved.max_points),
+        "sampling.points must be between 1 and {}",
+        saved.max_points
+    );
+    let vocab: HashMap<_, _> = saved.tokens.iter().cloned().zip(0_i64..).collect();
+    let mut unknown: Vec<_> = rows
+        .iter()
+        .map(|row| row.0.as_str())
+        .filter(|&name| !vocab.contains_key(name))
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    ensure!(
+        unknown.is_empty(),
+        "symbols outside the training vocabulary: {}",
+        unknown.join(", ")
+    );
+    let tree = Tensor::from_slice(&relast::encode(&rows, &vocab))
+        .view([1, rows.len() as i64, 4])
+        .to_device(compute.device);
+    let count = Tensor::from_slice(&[relast::symbol_count(&rows)]).to_device(compute.device);
+    let vs = nn::VarStore::new(compute.device);
+    let dit = MathDit::new(&vs.root(), &saved.model, saved.tokens.len() as i64);
+    let options = SampleOptions {
+        max_points: saved.max_points as i64,
+        steps: request.steps,
+        seed: request.seed.unwrap_or_else(rand::random) as i64,
+        points: request.points,
+        guidance: request.guidance,
+        length_variation: request.length_variation,
+    };
+    restore(&vs, &mut cp.tensors, "model")?;
+    let frozen = frozen_from(&mut cp, compute.device, None)?;
+    let generated = no_grad(|| {
+        dit.generate(
+            &frozen.model,
+            &tree,
+            &count,
+            (&frozen.mean, &frozen.std),
+            &options,
+        )
+    });
+    let data = Vec::<f32>::try_from(&generated.to_device(Device::Cpu).flatten(0, -1))?;
+    let points: Vec<_> = data
+        .chunks_exact(3)
+        .map(|item| [item[0], item[1], item[2]])
+        .collect();
+    let strokes = render::save_sample(
+        &points,
+        render::Sample {
+            svg: &request.svg,
+            raw: request.json.as_deref(),
+            threshold: request.pen_threshold,
+            seed: options.seed as u64,
+            latex: &request.latex,
+            padding: request.padding,
+            pen_width: request.pen_width,
+        },
+    )?;
+    println!(
+        "Saved {strokes} strokes to {}  seed {}",
+        request.svg.display(),
+        options.seed as u64
+    );
+    Ok(())
+}

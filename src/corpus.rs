@@ -1,0 +1,569 @@
+//! Streaming MathWriting preparation and deterministic length-bucketed batching.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use flate2::bufread::MultiGzDecoder;
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tch::{Device, Tensor};
+
+use crate::relast::{Row, encode, parse, symbol_count};
+
+const SCHEMA: u32 = 2;
+const INKML: &str = "http://www.w3.org/2003/InkML";
+pub const SPLITS: &[&str] = &["train", "valid", "test", "synthetic", "symbols"];
+pub const TRAIN_SPLITS: &[&str] = &["train", "synthetic", "symbols"];
+
+type Point = [f64; 2];
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Metadata {
+    pub schema: u32,
+    pub fingerprint: String,
+    pub archive: String,
+    pub max_points: usize,
+    pub max_tokens: usize,
+    pub limit: Option<usize>,
+    pub frequencies: BTreeMap<String, BTreeMap<String, usize>>,
+    pub seen: BTreeMap<String, usize>,
+    pub accepted: BTreeMap<String, usize>,
+    pub rejected: BTreeMap<String, usize>,
+    pub rejection_examples: BTreeMap<String, String>,
+}
+
+fn read_ink(xml: &str, label_kind: &str) -> Result<(String, Vec<Vec<Point>>)> {
+    let ink = roxmltree::Document::parse(xml)?;
+    let label = ink
+        .descendants()
+        .find_map(|element| {
+            (element.has_tag_name((INKML, "annotation"))
+                && element.attribute("type") == Some(label_kind))
+            .then(|| element.text())
+            .flatten()
+            .filter(|label| !label.is_empty())
+        })
+        .with_context(|| format!("missing {label_kind}"))?;
+    let mut strokes = Vec::new();
+    for trace in ink
+        .descendants()
+        .filter(|element| element.has_tag_name((INKML, "trace")))
+    {
+        let mut stroke = Vec::new();
+        for sample in trace.text().unwrap_or_default().split(',') {
+            let mut fields = sample.split_whitespace();
+            let Some(x) = fields.next() else { continue };
+            let y = fields
+                .next()
+                .context("trace point is missing a coordinate")?;
+            let point = [x.parse::<f64>()?, y.parse::<f64>()?];
+            ensure!(
+                point.iter().all(|value| value.is_finite()),
+                "nonfinite coordinate"
+            );
+            if stroke.last() != Some(&point) {
+                stroke.push(point);
+            }
+        }
+        if !stroke.is_empty() {
+            strokes.push(stroke);
+        }
+    }
+    ensure!(!strokes.is_empty(), "empty ink");
+    Ok((label.to_owned(), strokes))
+}
+
+fn pack_ink(strokes: &[Vec<Point>], budget: usize, spacing: f64) -> Result<(usize, Vec<u8>)> {
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for &[x, y] in strokes.iter().flatten() {
+        min = [min[0].min(x), min[1].min(y)];
+        max = [max[0].max(x), max[1].max(y)];
+    }
+    let center = [(min[0] + max[0]) / 2., (min[1] + max[1]) / 2.];
+    let scale = (max[0] - min[0]).max(max[1] - min[1]).max(1e-6) / 2.;
+    let arcs: Vec<_> = strokes
+        .iter()
+        .map(|stroke| {
+            let mut path = Vec::with_capacity(stroke.len());
+            path.push(0.0);
+            let mut distance = 0.0;
+            for pair in stroke.windows(2) {
+                distance += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                path.push(distance);
+            }
+            (path, distance)
+        })
+        .collect();
+    let minimum = arcs
+        .iter()
+        .map(|(_, length)| 1 + usize::from(*length > 0.))
+        .sum::<usize>();
+    ensure!(
+        minimum <= budget,
+        "point budget cannot preserve all stroke endpoints"
+    );
+    let desired: Vec<_> = arcs
+        .iter()
+        .map(|(_, length)| ((length / scale / spacing).ceil() - 1.).clamp(0., 63.) as usize)
+        .collect();
+    let density = ((budget - minimum) as f64 / desired.iter().sum::<usize>().max(1) as f64).min(1.);
+    let mut packed = Vec::with_capacity((minimum + desired.iter().sum::<usize>()).min(budget) * 12);
+    for ((stroke, (path, length)), extra) in strokes.iter().zip(arcs).zip(desired) {
+        let intervals = if length == 0. {
+            0
+        } else {
+            1 + (extra as f64 * density) as usize
+        };
+        let mut segment = 0;
+        for index in 0..=intervals {
+            let [x, y] = if intervals == 0 {
+                stroke[0]
+            } else {
+                let distance = length * index as f64 / intervals as f64;
+                while segment + 2 < path.len() && path[segment + 1] < distance {
+                    segment += 1;
+                }
+                let width = path[segment + 1] - path[segment];
+                let fraction = if width > 0. {
+                    (distance - path[segment]) / width
+                } else {
+                    0.
+                };
+                let a = stroke[segment];
+                let b = stroke[segment + 1];
+                [
+                    a[0] + fraction * (b[0] - a[0]),
+                    a[1] + fraction * (b[1] - a[1]),
+                ]
+            };
+            let x = ((x - center[0]) / scale) as f32;
+            let y = ((y - center[1]) / scale) as f32;
+            ensure!(
+                x.is_finite() && y.is_finite(),
+                "nonfinite normalized coordinate"
+            );
+            for value in [x, y, if index == 0 { 1.0 } else { 0.0 }] {
+                packed.extend(value.to_le_bytes());
+            }
+        }
+    }
+    Ok((packed.len() / 12, packed))
+}
+
+pub fn prepare(
+    archive: &Path,
+    output: &Path,
+    splits: &[String],
+    limit: Option<usize>,
+    max_points: usize,
+    max_tokens: usize,
+    spacing: f64,
+) -> Result<Metadata> {
+    ensure!(
+        !output.exists(),
+        "output already exists: {}",
+        output.display()
+    );
+    ensure!(
+        max_points >= 4 && max_points.is_multiple_of(4),
+        "max_points must be divisible by four"
+    );
+    ensure!(
+        max_tokens > 0 && limit != Some(0),
+        "invalid corpus size limit"
+    );
+    ensure!(
+        spacing.is_finite() && spacing > 0.,
+        "stroke spacing must be positive and finite"
+    );
+    ensure!(
+        splits
+            .iter()
+            .any(|split| TRAIN_SPLITS.contains(&split.as_str())),
+        "prepare at least one training split"
+    );
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".mathwriting-")
+        .tempdir_in(parent)?;
+    let db_path = temporary.path().join("corpus.sqlite");
+    let mut db = Connection::open(&db_path)?;
+    db.execute_batch(
+        "PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = OFF;
+         CREATE TABLE ink (
+            id INTEGER PRIMARY KEY, sample TEXT NOT NULL, split TEXT NOT NULL,
+            latex TEXT NOT NULL, points INTEGER NOT NULL, xy BLOB NOT NULL,
+            graph TEXT NOT NULL, symbols INTEGER NOT NULL, UNIQUE(split, sample)
+         );
+         CREATE TABLE metadata (document TEXT NOT NULL);",
+    )?;
+    let mut summary = Metadata {
+        schema: SCHEMA,
+        fingerprint: String::new(),
+        archive: archive
+            .file_name()
+            .context("archive must have a file name")?
+            .to_string_lossy()
+            .into_owned(),
+        max_points,
+        max_tokens,
+        limit,
+        frequencies: BTreeMap::new(),
+        seen: BTreeMap::new(),
+        accepted: BTreeMap::new(),
+        rejected: BTreeMap::new(),
+        rejection_examples: BTreeMap::new(),
+    };
+    let transaction = db.transaction()?;
+    let file = File::open(archive)
+        .with_context(|| format!("open MathWriting archive {}", archive.display()))?;
+    let compressed = MultiGzDecoder::new(BufReader::with_capacity(1024 * 1024, file));
+    let mut tar = tar::Archive::new(compressed);
+    let mut digest = Sha256::new();
+    let mut total = 0;
+    let mut xml = String::new();
+    {
+        let mut insert =
+            transaction.prepare("INSERT INTO ink VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)")?;
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?.into_owned();
+            let Some(split) = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+            else {
+                continue;
+            };
+            if path.extension().and_then(|name| name.to_str()) != Some("inkml")
+                || !splits.iter().any(|name| name == split)
+                || limit
+                    .is_some_and(|limit| summary.accepted.get(split).copied().unwrap_or(0) >= limit)
+            {
+                continue;
+            }
+            *summary.seen.entry(split.to_owned()).or_default() += 1;
+            let sample = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .context("invalid sample path")?;
+            xml.clear();
+            entry.read_to_string(&mut xml)?;
+            let record = (|| {
+                let label_kind = if split == "symbols" {
+                    "label"
+                } else {
+                    "normalizedLabel"
+                };
+                let (latex, strokes) = read_ink(&xml, label_kind)?;
+                let graph = parse(&latex)?;
+                ensure!(graph.len() <= max_tokens, "graph exceeds token budget");
+                let (points, xy) = pack_ink(&strokes, max_points, spacing)?;
+                Ok::<_, anyhow::Error>((latex, graph, points, xy))
+            })();
+            let (latex, graph, points, xy) = match record {
+                Ok(record) => record,
+                Err(error) => {
+                    *summary.rejected.entry(split.to_owned()).or_default() += 1;
+                    if summary.rejection_examples.len() < 16 {
+                        summary
+                            .rejection_examples
+                            .entry(error.to_string())
+                            .or_insert_with(|| path.display().to_string());
+                    }
+                    continue;
+                }
+            };
+            let count = symbol_count(&graph);
+            let graph_json = serde_json::to_string(&graph)?;
+            insert.execute(params![sample, split, latex, points, xy, graph_json, count])?;
+            let header = serde_json::to_vec(&(sample, split, &latex, points, &graph_json))?;
+            digest.update(header);
+            digest.update(xy);
+            *summary.accepted.entry(split.to_owned()).or_default() += 1;
+            if TRAIN_SPLITS.contains(&split) {
+                let vocabulary = summary.frequencies.entry(split.to_owned()).or_default();
+                for Row(symbol, ..) in graph {
+                    *vocabulary.entry(symbol).or_default() += 1;
+                }
+            }
+            total += 1usize;
+            if total.is_multiple_of(10_000) {
+                eprintln!(
+                    "Prepared {:?}  skipped {:?}",
+                    summary.accepted, summary.rejected
+                );
+            }
+            if limit.is_some_and(|limit| {
+                splits.iter().all(|split| {
+                    summary
+                        .accepted
+                        .get(split)
+                        .is_some_and(|count| *count >= limit)
+                })
+            }) {
+                break;
+            }
+        }
+    }
+    ensure!(
+        !summary.frequencies.is_empty()
+            && splits
+                .iter()
+                .all(|split| summary.accepted.contains_key(split)),
+        "missing requested MathWriting rows or training vocabulary: {:?}",
+        summary.accepted
+    );
+    summary.fingerprint = format!("{:x}", digest.finalize());
+    transaction.execute("CREATE INDEX ink_split ON ink(split, points, id)", [])?;
+    transaction.execute(
+        "INSERT INTO metadata VALUES (?)",
+        [serde_json::to_string(&summary)?],
+    )?;
+    transaction.commit()?;
+    db.close().map_err(|(_, error)| error)?;
+    File::open(&db_path)?.sync_all()?;
+    fs::hard_link(&db_path, output)
+        .with_context(|| format!("publish corpus to {}", output.display()))?;
+    Ok(summary)
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open prepared MathWriting corpus {}", path.display()))?;
+    connection.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
+    Ok(connection)
+}
+
+pub fn metadata(path: &Path) -> Result<Metadata> {
+    let db = connect(path)?;
+    let document: String = db.query_row("SELECT document FROM metadata", [], |row| row.get(0))?;
+    let result: Metadata = serde_json::from_str(&document)?;
+    ensure!(
+        result.schema == SCHEMA,
+        "corpus schema differs; prepare a new database"
+    );
+    Ok(result)
+}
+
+pub fn fit_vocabulary(data: &Metadata, splits: &[String]) -> Result<Vec<String>> {
+    let mut frequencies = HashMap::new();
+    for split in splits {
+        let counts = data
+            .frequencies
+            .get(split)
+            .with_context(|| format!("prepare training split {split} first"))?;
+        for (symbol, count) in counts {
+            *frequencies.entry(symbol.as_str()).or_insert(0usize) += count;
+        }
+    }
+    ensure!(!frequencies.is_empty(), "no training vocabulary found");
+    let mut symbols: Vec<_> = frequencies.into_iter().collect();
+    symbols.sort_unstable_by(|(left, left_count), (right, right_count)| {
+        right_count.cmp(left_count).then_with(|| left.cmp(right))
+    });
+    let mut tokens = vec!["<pad>".to_owned(), "<unk>".to_owned()];
+    tokens.extend(symbols.into_iter().map(|(symbol, _)| symbol.to_owned()));
+    Ok(tokens)
+}
+
+pub struct BatchSource {
+    db: Connection,
+    ids: Vec<i64>,
+    plan: Vec<i64>,
+    batch_order: Vec<usize>,
+    vocabulary: HashMap<String, i64>,
+    batch_size: usize,
+    seed: u64,
+    epoch: Option<(usize, bool)>,
+    ink: Vec<f32>,
+    tree: Vec<i64>,
+    counts: Vec<i64>,
+}
+
+type EncodedRow = (usize, Vec<u8>, Vec<i64>, i64);
+
+impl BatchSource {
+    pub fn new(
+        path: &Path,
+        splits: &[String],
+        batch_size: usize,
+        seed: u64,
+        vocabulary: &[String],
+        fraction: f64,
+        max_examples: Option<usize>,
+    ) -> Result<Self> {
+        ensure!(!splits.is_empty(), "select at least one split");
+        ensure!(
+            (1..=32766).contains(&batch_size),
+            "batch size must be in 1..=32766"
+        );
+        ensure!(
+            fraction > 0. && fraction <= 1.,
+            "dataset fraction must be in (0, 1]"
+        );
+        ensure!(max_examples != Some(0), "max_examples must be positive");
+
+        let db = connect(path)?;
+        let mut sorted = {
+            let sql = format!(
+                "SELECT id, points FROM ink WHERE split IN ({}) ORDER BY points, id",
+                placeholders(splits.len()),
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(splits))?;
+            let mut sorted = Vec::new();
+            while let Some(row) = rows.next()? {
+                sorted.push((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?));
+            }
+            sorted
+        };
+        ensure!(
+            !sorted.is_empty(),
+            "no prepared rows for {}",
+            splits.join(", ")
+        );
+        let size = (((sorted.len() as f64 * fraction).ceil() as usize).max(1))
+            .min(max_examples.unwrap_or(usize::MAX));
+        if size < sorted.len() {
+            // Subset before bucketing so size controls retain a mix of expression lengths.
+            let (selected, _) = sorted.partial_shuffle(&mut StdRng::seed_from_u64(seed), size);
+            selected.sort_unstable_by_key(|&(id, points)| (points, id));
+        }
+        let ids = sorted
+            .iter()
+            .rev()
+            .take(size)
+            .rev()
+            .map(|&(id, _)| id)
+            .collect();
+        let vocabulary = vocabulary
+            .iter()
+            .enumerate()
+            .map(|(index, token)| (token.clone(), index as i64))
+            .collect();
+        Ok(Self {
+            db,
+            ids,
+            vocabulary,
+            batch_size,
+            seed,
+            epoch: None,
+            plan: Vec::new(),
+            batch_order: Vec::new(),
+            ink: Vec::new(),
+            tree: Vec::new(),
+            counts: Vec::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn batches(&self) -> usize {
+        self.ids.len().div_ceil(self.batch_size)
+    }
+
+    fn plan(&mut self, epoch: usize, shuffle: bool) {
+        if self.epoch == Some((epoch, shuffle)) {
+            return;
+        }
+        self.plan.clone_from(&self.ids);
+        self.batch_order.clear();
+        let batches = self.batches();
+        self.batch_order.extend(0..batches);
+        if shuffle {
+            let mut rng = StdRng::seed_from_u64(self.seed.wrapping_add(epoch as u64));
+            for bucket in self.plan.chunks_mut(self.batch_size * 32) {
+                bucket.shuffle(&mut rng);
+            }
+            self.batch_order.shuffle(&mut rng);
+        }
+        self.epoch = Some((epoch, shuffle));
+    }
+
+    pub fn batch(
+        &mut self,
+        step: usize,
+        device: Device,
+        shuffled: bool,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let batches = self.batches();
+        self.plan(step / batches, shuffled);
+        let offset = self.batch_order[step % batches] * self.batch_size;
+        let group = &self.plan[offset..(offset + self.batch_size).min(self.plan.len())];
+        let query = format!(
+            "SELECT id, points, xy, graph, symbols FROM ink WHERE id IN ({})",
+            placeholders(group.len())
+        );
+        let mut stmt = self.db.prepare_cached(&query)?;
+        let mut rows = stmt.query(params_from_iter(group))?;
+        let mut records: HashMap<i64, EncodedRow> = HashMap::with_capacity(group.len());
+        let mut max_points = 0;
+        let mut max_tokens = 0;
+        while let Some(row) = rows.next()? {
+            let points: usize = row.get(1)?;
+            let xy: Vec<u8> = row.get(2)?;
+            let graph: Vec<Row> = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            ensure!(
+                xy.len() == points * 12 && points > 0 && !graph.is_empty(),
+                "invalid cached ink row"
+            );
+            max_points = max_points.max(points);
+            max_tokens = max_tokens.max(graph.len());
+            records.insert(
+                row.get(0)?,
+                (points, xy, encode(&graph, &self.vocabulary), row.get(4)?),
+            );
+        }
+        let points = max_points.next_multiple_of(4);
+        let batch = group.len();
+        self.ink.resize(batch * points * 4, 0.);
+        self.ink.fill(0.);
+        self.tree.resize(batch * max_tokens * 4, 0);
+        self.tree.fill(0);
+        self.counts.clear();
+        for (index, id) in group.iter().enumerate() {
+            let Some((n, xy, graph, count)) = records.remove(id) else {
+                bail!("cached ink row {id} is missing");
+            };
+            let entries = &mut self.ink[index * points * 4..][..n * 4];
+            for (record, ink) in xy.chunks_exact(12).zip(entries.chunks_exact_mut(4)) {
+                for (column, bytes) in ink[..3].iter_mut().zip(record.chunks_exact(4)) {
+                    *column = f32::from_le_bytes(bytes.try_into()?);
+                }
+                ink[3] = 1.;
+            }
+            let start = index * max_tokens * 4;
+            self.tree[start..start + graph.len()].copy_from_slice(&graph);
+            self.counts.push(count);
+        }
+        let ink = Tensor::from_slice(&self.ink)
+            .view([batch as i64, points as i64, 4])
+            .to_device(device);
+        let tree = Tensor::from_slice(&self.tree)
+            .view([batch as i64, max_tokens as i64, 4])
+            .to_device(device);
+        let counts = Tensor::from_slice(&self.counts).to_device(device);
+        Ok((ink, tree, counts))
+    }
+}
+
+fn placeholders(size: usize) -> String {
+    vec!["?"; size].join(",")
+}

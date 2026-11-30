@@ -1,1 +1,0 @@
-"""MathWriting trajectory generation."""

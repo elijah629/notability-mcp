@@ -1,8 +1,6 @@
 .private/
-data/*
-runs/
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-result
+/data/
+/runs/
+/target/
+/diffmath.toml
+/result

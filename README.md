@@ -1,40 +1,38 @@
 # DiffMath
 
-Generate handwritten math as ordered pen trajectories from LaTeX. This implementation follows the RelAST → MathVAE → MathDiT pipeline in the [DiffMath paper](https://arxiv.org/pdf/2606.19939) and uses [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting) as its only data source.
+Generate handwritten math from LaTeX as ordered pen trajectories. The Rust implementation ports the RelAST, MathVAE, and MathDiT pipeline from the original implementation of the [DiffMath paper](https://arxiv.org/pdf/2606.19939). It trains on [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting).
 
 ## Train on the Radeon RX 9070 XT
 
-Run from the repository root. The ROCm flake targets the RX 9070 XT's `gfx1201` architecture on x86-64 Linux. The first ROCm invocation can build PyTorch and its dependencies if they are unavailable from your Nix substituters. The host needs the AMDGPU kernel driver and access to `/dev/kfd` and the DRM render device. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/develop/reference/system-requirements.html)
+From the repository directory, copy the example once and run the selected action.
 
 ```sh
-nix run .#rocm -- device
-nix run . -- prepare
-nix run .#rocm -- train vae --run runs/vae --steps 25000
-nix run .#rocm -- train dit --vae runs/vae --run runs/dit
+cp diffmath.example.toml diffmath.toml
+nix run .
 ```
 
-`device` reports the GPU, target, HIP version, and native BF16 support. Training defaults to ROCm and uses BF16 autocast where supported. `--precision fp32` forces full precision. With a separate HIP-enabled PyTorch installation (2.9 or newer), the same CLI is available as `python -m diffmath`. [AMD PyTorch installation](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html?fam=radeon&gfx=gfx1201&gpu=rx-9070-xt&i=pip&os=linux&pytorch-ver=2.12.0&w=compute)
+All settings live in [diffmath.example.toml](diffmath.example.toml). Edit your local `diffmath.toml` and run `nix run .` after each change. The executable accepts no arguments.
 
-The VAE step count is a starting budget. An omitted `--steps` runs until interrupted. Ctrl+C finishes the current update and saves `latest.pt`. `--resume` restores the model, optimizer states, step, and Torch RNG state. `--steps` on resume is the total target step, and the latest DiT checkpoint includes its frozen VAE.
+1. **Prepare.** Set `action = "prepare"` to stream the archive into the SQLite database. `action = "inspect"` reports accepted and skipped examples by split. Preparation and inspection can run without GPU access.
+2. **Train the VAE.** Set `action = "train_vae"`. For an initial run, set `training.steps = 25000` or choose your own budget.
+3. **Train the diffusion model.** Set `action = "train_dit"` and choose the DiT step budget. This reads `latest.ot` from `training.vae_run` by default and keeps the VAE frozen. Keep the same model, data selection, and seed as the VAE run.
 
-```sh
-nix run .#rocm -- train dit --run runs/dit --resume
-nix run .#rocm -- evaluate --run runs/dit --split valid --batches 32
-nix run .#rocm -- sample --run runs/dit --latex '\frac{x^2+1}{\sqrt{y}}' \
-  --out runs/example.svg --json runs/example.json
-```
+With `training.steps` omitted, training runs until Ctrl+C. A graceful stop saves the last completed update. Set `training.resume = true` to resume the selected run. The step budget counts all updates, including the ones in the checkpoint. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust writes `latest.ot` checkpoints with optimizer state. Start fresh from the prepared data if your previous run used Python `.pt` checkpoints.
 
-`evaluate` reports held-out reconstruction or diffusion losses. Judge unfamiliar formulas with `sample`, whose SVG preserves stroke order and a uniform pen width across the expression. Each call draws a fresh seed unless you set `--seed`. `--guidance`, `--steps`, and `--points` adjust conditioning, denoising, and trajectory length. See `nix run . -- --help` and `nix run . -- train --help` for options.
+Nix packages the Rust executable with ROCm LibTorch for x86-64 Linux. The RX 9070 XT uses the `gfx1201` target. The host needs the AMDGPU driver and permission to access `/dev/kfd` and the DRM render device. Set `action = "device"` to check GPU visibility. Training defaults to BF16 autocast and FP32 model parameters. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/develop/reference/system-requirements.html)
 
-## Data preparation
+The first Nix build downloads the 6.2 GB ROCm wheel and needs additional disk space for the extracted libraries. To reuse an existing ROCm LibTorch installation, enter `nix develop .#toolchain`, export `LIBTORCH` to its root, and set `LD_LIBRARY_PATH` to its library directory. If the headers and libraries are split across outputs, also set `LIBTORCH_INCLUDE` and `LIBTORCH_LIB` to the respective roots. Then run `cargo run --release` from the repository directory.
 
-`prepare` streams the ignored `data/mathwriting-2024.tgz` archive into `data/mathwriting.sqlite`. It resamples strokes by arc length, normalizes each expression with one isotropic transform, and reports accepted and skipped items by split. `nix run . -- inspect` shows those counts. On another checkout, use `--archive /path/to/mathwriting-2024.tgz`.
+## Data and model sizes
 
-The default uses human-written `train` examples and reserves `valid` and `test` for evaluation. To include the archive's optional synthetic expressions, prepare a separate database with `--out data/with-synthetic.sqlite --splits train,valid,test,synthetic`. Pass `--data data/with-synthetic.sqlite --splits train,synthetic` to both training stages. The vocabulary comes from their selected training splits. The parser covers common normalized math, including fractions, roots, scripts, and matrices. Sampling requires symbols seen in the training vocabulary.
+The default archive is `data/mathwriting-2024.tgz`. The default training selection is the human-written `train` split. `valid` and `test` stay available for evaluation. To include synthetic expressions, add `"synthetic"` to both `data.prepare_splits` and `data.train_splits` and choose a new database before preparing. The vocabulary uses the selected training splits.
 
-## Model
+Set `data.train_fraction` to use a fraction of the prepared training records. Optionally also set `data.train_max_examples` to cap the result. Those two settings work against an existing database. The preprocessing limits and point spacing are applied when you prepare a database. Each expression is normalized with a single isotropic transform and resampled by stroke arc length.
 
-- **RelAST** encodes each symbol, relation, structural depth, and parent pointer. One graph represents the whole two-dimensional expression.
-- **MathVAE** compresses position and stroke starts at stride four. It uses coordinate, tangent, pen-start, KL, and auxiliary symbol/relation/depth losses. The coordinate and slot-query recognition heads simplify the paper's mixture-density and CTC heads.
-- **MathDiT** trains on the frozen VAE's normalized latents and uses cross-attention to the graph. It predicts clean latents with a cosine schedule, AdaLN time and symbol-count conditioning, and classifier-free guidance. A learned length distribution supplies an initial sequence length for DDIM sampling.
-- Both stages use PyTorch Muon for hidden matrices, including flattened convolution kernels. RMSprop handles embeddings, scalar and vector parameters, and output heads. Defaults use width 192, eight DiT blocks, 32 latent channels, and length-bucketed batches of 16. [PyTorch Muon](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
+The defaults use model width 192, six attention heads, eight DiT blocks, and 32 latent channels. Adjust `model.width`, `model.heads`, `model.layers`, and `model.latent` before starting the VAE. Reduce `training.batch_size` to lower GPU memory use.
+
+## Evaluate and sample
+
+Set `action = "evaluate"` to measure held-out VAE losses or DiT denoising and length losses, depending on the checkpoint. Set `action = "sample"` with `sampling.latex` and a DiT checkpoint to generate SVG and optional stroke JSON. Each run draws a fresh random seed unless configured. Use a new SVG or JSON filename for each sample. Compare generated formulas separately from held-out losses.
+
+The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses RMSprop for auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
