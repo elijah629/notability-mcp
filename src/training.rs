@@ -40,6 +40,8 @@ struct Manifest {
     tokens: Vec<String>,
     model: ModelConfig,
     optimizer: OptimizerConfig,
+    #[serde(default)]
+    dit_adamw: bool,
     selection: DataSelection,
     batch_size: usize,
 }
@@ -440,6 +442,7 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
         tokens,
         model: cfg.model.clone(),
         optimizer: cfg.optimizer.clone(),
+        dit_adamw: stage == Stage::Dit,
         selection,
         batch_size: training.batch_size,
     };
@@ -453,7 +456,8 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
                 && saved.selection == manifest.selection
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
-                && saved.optimizer == manifest.optimizer,
+                && saved.optimizer == manifest.optimizer
+                && saved.dit_adamw == manifest.dit_adamw,
             "resume requires the original corpus, data selection, model, batch size, seed, and optimizer settings"
         );
         manifest.step = saved.step;
@@ -495,7 +499,9 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     seed(training.seed, 0);
     let vs = nn::VarStore::new(compute.device);
     let net = Net::new(stage, &vs, &cfg.model, manifest.tokens.len());
-    let mut optimizer = Optimizer::new(&vs, cfg.optimizer.clone(), is_auxiliary)?;
+    let mut optimizer = Optimizer::new(&vs, cfg.optimizer.clone(), manifest.dit_adamw, |name| {
+        is_auxiliary(name) || (manifest.dit_adamw && name == "input.weight")
+    })?;
     if let Some(cp) = &mut previous {
         restore(&vs, &mut cp.tensors, "model")?;
         optimizer.restore(&mut cp.tensors)?;
@@ -540,12 +546,13 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
 
     if !training.quiet {
         eprintln!(
-            "{}  {}  {} expressions  batch {}  step {}  Muon + RMSprop",
+            "{}  {}  {} expressions  batch {}  step {}  Muon + {}",
             stage.name(),
             compute.description,
             source.len(),
             training.batch_size,
-            manifest.step
+            manifest.step,
+            if manifest.dit_adamw { "AdamW" } else { "RMSprop" }
         );
     }
     catch_interrupts()?;

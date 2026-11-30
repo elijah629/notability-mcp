@@ -54,6 +54,15 @@ muon_epsilon = 1e-7
 rmsprop_alpha = 0.99
 rmsprop_momentum = 0.9
 rmsprop_epsilon = 1e-8
+# DiT only: AdamW for embeddings, input/output heads, biases and scalars.
+adamw_lr = 0.0003
+adamw_beta1 = 0.9
+adamw_beta2 = 0.95
+adamw_epsilon = 1e-8
+adamw_weight_decay = 0.01
+dit_warmup_steps = 1000
+decay_steps = 150000 # Total updates including warmup; zero disables cosine decay.
+min_lr_factor = 0.1
 
 [training]
 vae_run = "runs/vae"

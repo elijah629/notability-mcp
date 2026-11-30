@@ -109,7 +109,7 @@ pub struct SampleOptions {
     pub length_variation: f64,
 }
 
-/// Matrix parameters belonging to embeddings and prediction heads use RMSprop.
+/// Matrix parameters belonging to embeddings and prediction heads use the auxiliary optimizer.
 pub fn is_auxiliary(name: &str) -> bool {
     [
         "posterior.weight",

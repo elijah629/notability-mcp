@@ -75,6 +75,19 @@ VAE or overwrite the previous DiT checkpoint. Alignment is a normalized-position
 interpolation because symbol-to-stroke durations are not explicitly annotated;
 it is an implementation choice, not an exact reproduction of the paper.
 
+## DiT optimizer
+
+New DiT runs use Muon for hidden matrices and AdamW for auxiliary parameters
+(input projection, embeddings, output heads, biases, norms, and scalars).
+AdamW uses bias-corrected moments, per-parameter update counts in checkpoints,
+and decoupled decay only on matrix weights. Both optimizers share a 1,000-step
+warmup followed by cosine decay to 10% of their peak LR at step 150,000.
+The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
+These settings are optional in existing TOML files; see the example config.
+The VAE retains its original Muon + RMSprop optimizer and schedule, including
+legacy checkpoint compatibility. Start a new DiT run rather than resuming
+a checkpoint with RMSprop moments.
+
 ## Fine-tune DiT symbol legibility
 
 DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
@@ -88,4 +101,4 @@ nix run .#pipeline -- sample '\frac{x^2+1}{\sqrt{y}}'
 
 Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Each successful sample replaces the SVG at `sampling.svg` and draws a fresh random seed unless configured. If `sampling.json` is enabled, use a fresh JSON filename for each run. Compare generated formulas separately from held-out losses.
 
-The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses RMSprop for auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
+The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses AdamW for DiT auxiliary parameters (RMSprop for the legacy VAE). It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
