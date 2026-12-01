@@ -3,10 +3,10 @@ use burn::{
     module::{Param, ParamId},
     nn,
     prelude::*,
-    tensor::activation,
+    tensor::{FloatDType, activation},
 };
 
-use crate::checkpoint::{Init, Parameters};
+use crate::checkpoint::{Init, ModelWeights};
 
 use super::super::{
     ModelConfig,
@@ -25,7 +25,7 @@ struct Block {
 
 impl Block {
     fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         path: &str,
         width: usize,
         heads: usize,
@@ -37,6 +37,7 @@ impl Block {
                 &format!("{path}.self_attn"),
                 width,
                 heads,
+                true,
                 device,
             )?,
             cross_attention: Attention::load(
@@ -44,6 +45,7 @@ impl Block {
                 &format!("{path}.cross_attn"),
                 width,
                 heads,
+                false,
                 device,
             )?,
             feed_forward: FeedForward::load(
@@ -84,12 +86,12 @@ impl Block {
         let x = x + gate
             * self
                 .self_attention
-                .forward(y.clone(), y, context.self_mask, context.rotary);
+                .self_attend(y, context.self_mask, context.rotary);
         let y = affine_norm(x.clone(), context.norm, cross_shift, cross_scale);
         let x = x + cross_gate
             * self
                 .cross_attention
-                .forward(y, context.graph.clone(), context.graph_mask, None);
+                .forward(y, context.graph.clone(), context.graph_mask);
         let y = affine_norm(x.clone(), context.norm, ff_shift, ff_scale);
         x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate)
     }
@@ -101,7 +103,8 @@ fn affine_norm(
     shift: Tensor<3>,
     scale: Tensor<3>,
 ) -> Tensor<3> {
-    shift + norm.forward(x) * (scale + 1.)
+    let dtype = FloatDType::from(shift.dtype());
+    shift + norm.forward(x.cast(FloatDType::F32)).cast(dtype) * (scale + 1.)
 }
 
 fn fixed_norm(width: usize, device: &Device) -> nn::LayerNorm {
@@ -162,7 +165,11 @@ impl Denoiser {
     pub(crate) fn latent(&self) -> usize {
         self.latent
     }
-    pub fn load(archive: &Parameters<'_>, config: &ModelConfig, device: &Device) -> Result<Self> {
+    pub fn load(
+        archive: &ModelWeights<'_, '_>,
+        config: &ModelConfig,
+        device: &Device,
+    ) -> Result<Self> {
         let (width, latent, heads) = (
             config.width as usize,
             config.latent as usize,
@@ -198,7 +205,7 @@ impl Denoiser {
         let alignment = indices(length, device).unsqueeze_dim::<2>(0);
         let (rope, sequence) = if self.positional_convolution.is_some() {
             (
-                Some(nn::RotaryEncodingConfig::new(length, self.width / self.heads).init(device)),
+                Some(Rotary::new(length, self.width / self.heads, device)),
                 None,
             )
         } else {
@@ -206,7 +213,8 @@ impl Denoiser {
                 None,
                 Some(
                     sinusoidal(indices(length, device), self.time_frequencies.clone())
-                        .unsqueeze_dim::<3>(0),
+                        .unsqueeze_dim::<3>(0)
+                        .cast(self.input.dtype()),
                 ),
             )
         };
@@ -226,8 +234,9 @@ impl Denoiser {
             * (input.time.clone().neg() + 1.)
             * input.counts.clone().log1p()
             + 1.;
-        let condition =
-            self.condition.forward(time_features, activation::silu) * scale.unsqueeze_dim::<2>(1);
+        let condition = self.condition.forward(time_features, activation::silu);
+        let dtype = FloatDType::from(condition.dtype());
+        let condition = condition * scale.unsqueeze_dim::<2>(1).cast(dtype);
         let valid = input.valid.clone().float();
         let graph_valid = input.graph_valid.clone().float();
         let aligned = align_content(
@@ -236,24 +245,25 @@ impl Denoiser {
             valid.clone(),
             positions.alignment.clone(),
         );
-        let x = self
-            .input
-            .forward(Tensor::cat(vec![input.noisy.clone(), aligned], 2));
+        let x = self.input.forward(Tensor::cat(
+            vec![input.noisy.clone().cast(dtype), aligned.cast(dtype)],
+            2,
+        ));
+        let valid_values = valid.unsqueeze_dim::<3>(2).cast(dtype);
         let pos = match &self.positional_convolution {
-            Some(conv) => conv.forward(x.clone() * valid.clone().unsqueeze_dim::<3>(2)),
+            Some(conv) => conv.forward(x.clone() * valid_values.clone()),
             None => positions
                 .sequence
                 .as_ref()
                 .expect("expected sequence positions")
                 .clone(),
         };
-        let valid_values = valid.unsqueeze_dim::<3>(2);
-        let mut x = (x + pos) * valid_values.clone();
-        let length = input.noisy.dims()[1];
-        let self_mask = AttentionMask::new(input.valid.clone(), self.heads, length);
-        let graph_mask = AttentionMask::new(input.graph_valid.clone(), self.heads, length);
+        let mut x = (x + pos) * valid_values;
+        let self_mask = AttentionMask::new(input.valid.clone(), dtype);
+        let graph_mask = AttentionMask::new(input.graph_valid.clone(), dtype);
+        let graph = input.graph.clone().cast(dtype);
         let context = BlockContext {
-            graph: &input.graph,
+            graph: &graph,
             self_mask: &self_mask,
             graph_mask: &graph_mask,
             condition: &condition,
@@ -263,7 +273,10 @@ impl Denoiser {
         for block in &self.blocks {
             x = block.forward(x, &context);
         }
-        self.output.forward(self.norm.forward(x)) * valid_values
+        self.output
+            .forward(self.norm.forward(x.cast(FloatDType::F32)))
+            .cast(FloatDType::F32)
+            * input.valid.clone().float().unsqueeze_dim::<3>(2)
     }
 }
 
@@ -293,7 +306,7 @@ fn align_content(
                 .expand([batch, length, width]),
         )
     };
-    let low = gather(left);
-    let high = gather(right);
+    let low = gather(left).cast(FloatDType::F32);
+    let high = gather(right).cast(FloatDType::F32);
     (low.clone() + (high - low) * fraction) * valid.unsqueeze_dim::<3>(2)
 }

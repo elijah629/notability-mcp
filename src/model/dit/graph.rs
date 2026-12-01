@@ -1,11 +1,15 @@
 use anyhow::Result;
-use burn::{nn, prelude::*, tensor::activation};
+use burn::{
+    nn,
+    prelude::*,
+    tensor::{FloatDType, activation},
+};
 
-use crate::checkpoint::{Init, Parameters};
+use crate::checkpoint::{Init, ModelWeights};
 
 use super::super::{
     ModelConfig,
-    layers::{Attention, Convolution, Linear, frequencies, layer_norm, parameter},
+    layers::{Attention, AttentionMask, Convolution, Linear, frequencies, layer_norm, sinusoidal},
 };
 
 const MAX_DEPTH: usize = 48;
@@ -24,7 +28,7 @@ pub(super) struct GraphEncoder {
     attention: Attention,
     length_first: Linear,
     length_last: Linear,
-    pub(super) frequencies: Tensor<2>,
+    frequencies: Tensor<2>,
 }
 
 pub(super) struct Encoding {
@@ -35,38 +39,23 @@ pub(super) struct Encoding {
 }
 
 impl GraphEncoder {
+    pub(super) fn positions(&self, range: Tensor<1>) -> Tensor<3> {
+        sinusoidal(range, self.frequencies.clone())
+            .unsqueeze_dim::<3>(0)
+            .cast(self.parent_projection.dtype())
+    }
+
     pub(super) fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         config: &ModelConfig,
         vocabulary: usize,
         device: &Device,
     ) -> Result<Self> {
         let width = config.width as usize;
         Ok(Self {
-            symbol: nn::Embedding {
-                weight: parameter(
-                    archive,
-                    "model.graph.symbol.weight",
-                    [vocabulary, width],
-                    Init::Normal,
-                )?,
-            },
-            relation: nn::Embedding {
-                weight: parameter(
-                    archive,
-                    "model.graph.relation.weight",
-                    [RELATIONS, width],
-                    Init::Normal,
-                )?,
-            },
-            depth: nn::Embedding {
-                weight: parameter(
-                    archive,
-                    "model.graph.depth.weight",
-                    [MAX_DEPTH + 1, width],
-                    Init::Normal,
-                )?,
-            },
+            symbol: embedding(archive, "model.graph.symbol.weight", vocabulary, width)?,
+            relation: embedding(archive, "model.graph.relation.weight", RELATIONS, width)?,
+            depth: embedding(archive, "model.graph.depth.weight", MAX_DEPTH + 1, width)?,
             parent_projection: Linear::load(
                 archive,
                 "model.graph.parent_projection",
@@ -99,6 +88,7 @@ impl GraphEncoder {
                 "model.graph.attention",
                 width,
                 config.heads as usize,
+                true,
                 device,
             )?,
             length_first: Linear::load(
@@ -128,18 +118,23 @@ impl GraphEncoder {
         positions: Tensor<3>,
     ) -> Encoding {
         let [batch, tokens, _] = tree.dims();
-        let width = self.symbol.weight.val().dims()[1];
+        let weight = self.symbol.weight.val();
+        let width = weight.dims()[1];
+        let dtype = FloatDType::from(weight.dtype());
         let ids = tree.clone().select_dim::<2>(2, 0);
         let valid = ids.clone().not_equal_elem(0);
         let device = tree.device();
-        let symbols = self.symbol.forward(ids) * valid.clone().float().unsqueeze_dim::<3>(2);
+        let symbols = self.symbol.forward(ids) * valid.clone().cast(dtype).unsqueeze_dim::<3>(2);
         let parents = tree
             .clone()
             .select_dim::<2>(2, 3)
             .unsqueeze_dim::<3>(2)
             .expand([batch, tokens, width]);
         let parents = Tensor::cat(
-            vec![Tensor::zeros([batch, 1, width], &device), symbols.clone()],
+            vec![
+                Tensor::zeros([batch, 1, width], (&device, dtype.into())),
+                symbols.clone(),
+            ],
             1,
         )
         .gather(1, parents);
@@ -154,26 +149,39 @@ impl GraphEncoder {
             .unsqueeze_dim::<3>(2)
             .expand([batch, tokens, 2])
             .reshape([batch, tokens * 2]);
-        let mask = valid.clone().float().unsqueeze_dim::<3>(2);
-        let features = self
-            .local_mix
-            .forward(self.local_norm.forward(graph.clone()) * mask.clone());
+        let mask = valid.clone().cast(dtype).unsqueeze_dim::<3>(2);
+        let features = self.local_mix.forward(
+            self.local_norm
+                .forward(graph.clone().cast(FloatDType::F32))
+                .cast(dtype)
+                * mask.clone(),
+        );
         let graph = (graph
             + self
                 .local_last
                 .forward(activation::silu(self.local_first.forward(features))))
             * mask.clone()
             + positions;
-        let normalized = self.norm.forward(graph.clone());
-        let features = (graph + self.attention.self_attend(normalized, valid.clone())) * mask;
-        let pooled = features.clone().sum_dim(1).squeeze_dim::<2>(1)
+        let normalized = self.norm.forward(graph.clone().cast(FloatDType::F32));
+        let attention_mask = AttentionMask::new(valid.clone(), dtype);
+        let features = (graph
+            + self
+                .attention
+                .self_attend(normalized, &attention_mask, None))
+            * mask;
+        let pooled = features
+            .clone()
+            .cast(FloatDType::F32)
+            .sum_dim(1)
+            .squeeze_dim::<2>(1)
             / valid.clone().float().sum_dim(1).clamp_min(1.);
         let length = self
             .length_last
             .forward(activation::silu(self.length_first.forward(Tensor::cat(
                 vec![pooled.detach(), counts.log1p().unsqueeze_dim::<2>(1)],
                 1,
-            ))));
+            ))))
+            .cast(FloatDType::F32);
         Encoding {
             features,
             valid,
@@ -181,4 +189,19 @@ impl GraphEncoder {
             log_scale: length.select_dim::<1>(1, 1).clamp(-2.5, 1.),
         }
     }
+}
+
+fn embedding(
+    archive: &ModelWeights<'_, '_>,
+    name: &str,
+    rows: usize,
+    width: usize,
+) -> Result<nn::Embedding> {
+    let values = archive
+        .raw(name, [rows, width], Init::Normal)?
+        .cast(archive.dtype);
+    let weight = archive.bind(values, [name], |gradient| [gradient.flatten(0, 1)]);
+    Ok(nn::Embedding {
+        weight: burn::module::Param::initialized(burn::module::ParamId::new(), weight),
+    })
 }

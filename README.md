@@ -62,9 +62,11 @@ then run `nix run .#pipeline -- train_dit`.
 
 ## Resume-safe runtime optimizations
 
-Burn and CubeCL compile, fuse, and autotune supported tensor operations on ROCm. The model uses Burn linear, normalization, and rotary layers, and caches position tables by sequence shape. Burn dispatches compatible inference attention to Flash Attention. Training uses Burn's differentiable SDPA path with FP32 attention, weights, and optimizer state, and BF16 for eligible compute. Floating-point rounding and random draws can differ from older builds.
+The Rust and Nix builds target Zen 4 for the Ryzen 7 7700X. ROCm prefers the RX 9070 XT (`gfx1201`) when available and uses the selected GPU's native target for kernel compilation. `runtime.gpu_index` overrides automatic selection. Burn and CubeCL fuse and autotune supported operations and persist compiled kernels and tuning results across runs.
 
-The DiT can cache FP32 VAE latents and RelAST inputs in `latents-<hash>.sqlite` files in the run directory. The cache is built atomically. Prefetch follows the deterministic batch plan and stages data for GPU transfer when `dit.pin_prefetched_batches` is enabled. Set `dit.cache_latents = false` to encode with the VAE during training.
+Mixed-precision training uses BF16 projections, convolutions, attention matmuls, and residuals. Softmax, normalization, loss reductions, master weights, accumulated gradients, and optimizer states use FP32. Burn uses Flash Attention for eligible inference calls. Training uses differentiable Burn operations and reuses compute weights across all microbatches in an optimizer step. DiT training pads nearby shapes into shared buckets while preserving the batch order, random draws, and valid positions. Floating-point rounding can differ from earlier builds.
+
+The DiT can cache FP32 VAE latents and RelAST inputs in `latents-<hash>.sqlite` files in the run directory. The cache is built atomically. The prefetch worker follows the deterministic batch plan and uploads future batches on a separate GPU stream. `dit.pin_prefetched_batches` enables pinned host staging for those uploads. Set `dit.cache_latents = false` to encode with the VAE during training.
 
 Set `profile_every` to a positive update interval to log synchronized batch, forward, backward, and optimizer timings. Checkpoint saves and validation report their wall time separately.
 

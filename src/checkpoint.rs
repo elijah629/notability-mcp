@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use burn::{
     prelude::*,
-    tensor::{DType, Distribution},
+    tensor::{DType, Distribution, FloatDType, Gradients},
 };
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
@@ -156,7 +156,90 @@ pub struct Parameters<'a> {
     archive: Option<&'a SafeTensors<'a>>,
     prefix: &'static str,
     device: Device,
-    trainable: bool,
+}
+
+type Gradient = Box<dyn Fn(&mut Gradients, &mut BTreeMap<String, Tensor<1>>)>;
+
+/// The model holds reusable autodiff leaves for one optimizer update. The
+/// archive and optimizer only see the original FP32 parameter names and shapes.
+pub struct ModelWeights<'p, 'a> {
+    master: &'p Parameters<'a>,
+    bindings: Option<RefCell<Vec<Gradient>>>,
+    pub dtype: FloatDType,
+}
+
+impl<'p, 'a> ModelWeights<'p, 'a> {
+    pub fn new(master: &'p Parameters<'a>, train: bool, bf16: bool) -> Self {
+        Self {
+            master,
+            bindings: train.then(RefCell::default),
+            dtype: if bf16 {
+                FloatDType::BF16
+            } else {
+                FloatDType::F32
+            },
+        }
+    }
+
+    pub fn get<const D: usize>(
+        &self,
+        name: &str,
+        shape: [usize; D],
+        init: Init,
+    ) -> Result<Tensor<D>> {
+        Ok(
+            self.bind(self.master.get(name, shape, init)?, [name], |gradient| {
+                [gradient.flatten(0, -1)]
+            }),
+        )
+    }
+
+    pub fn raw<const D: usize>(
+        &self,
+        name: &str,
+        shape: [usize; D],
+        init: Init,
+    ) -> Result<Tensor<D>> {
+        self.master.get(name, shape, init)
+    }
+
+    pub fn bind<const D: usize, const N: usize>(
+        &self,
+        value: Tensor<D>,
+        names: [&str; N],
+        unpack: impl Fn(Tensor<D>) -> [Tensor<1>; N] + 'static,
+    ) -> Tensor<D> {
+        let Some(bindings) = &self.bindings else {
+            return value;
+        };
+        let value = value.autodiff().require_grad();
+        let leaf = value.clone();
+        let names = names.map(|name| name.strip_prefix("model.").unwrap_or(name).to_owned());
+        bindings.borrow_mut().push(Box::new(move |grads, total| {
+            if let Some(gradient) = leaf.grad_remove(grads) {
+                for (name, gradient) in names.iter().zip(unpack(gradient.cast(FloatDType::F32))) {
+                    let gradient = match total.remove(name) {
+                        Some(previous) => previous + gradient,
+                        None => gradient,
+                    };
+                    total.insert(name.clone(), gradient);
+                }
+            }
+        }));
+        value
+    }
+
+    pub fn accumulate(&self, mut gradients: Gradients, total: &mut BTreeMap<String, Tensor<1>>) {
+        for binding in self
+            .bindings
+            .as_ref()
+            .expect("training weights")
+            .borrow()
+            .iter()
+        {
+            binding(&mut gradients, total);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,19 +260,7 @@ impl<'a> Parameters<'a> {
             values: RefCell::new(BTreeMap::new()),
             archive,
             prefix,
-            device: device.clone(),
-            trainable: device.is_autodiff(),
-        }
-    }
-
-    pub fn frozen(
-        archive: Option<&'a SafeTensors<'a>>,
-        prefix: &'static str,
-        device: &Device,
-    ) -> Self {
-        Self {
-            trainable: false,
-            ..Self::new(archive, prefix, device)
+            device: device.clone().without_autodiff(),
         }
     }
 
@@ -213,7 +284,6 @@ impl<'a> Parameters<'a> {
             archive: None,
             prefix: self.prefix,
             device: self.device.clone().without_autodiff(),
-            trainable: false,
         }
     }
 
@@ -256,11 +326,6 @@ impl<'a> Parameters<'a> {
                     )
                 }
             }
-        };
-        let value = if self.trainable {
-            value.require_grad()
-        } else {
-            value
         };
         let result = value.clone().reshape(shape);
         values.insert(

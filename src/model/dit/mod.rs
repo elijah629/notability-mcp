@@ -2,9 +2,9 @@ mod denoiser;
 mod graph;
 
 use anyhow::Result;
-use burn::prelude::*;
+use burn::{prelude::*, tensor::ops::PadMode};
 
-use crate::checkpoint::{Init, Parameters};
+use crate::checkpoint::{Init, ModelWeights};
 
 use self::{
     denoiser::{Denoiser, DenoiserInput, Positions},
@@ -12,7 +12,7 @@ use self::{
 };
 use super::{
     ModelConfig,
-    layers::{indices, sinusoidal},
+    layers::{compute_vector, indices},
 };
 
 pub struct MathDit {
@@ -31,6 +31,39 @@ pub struct Inputs {
     pub condition_drop: Tensor<1, Bool>,
     pub time: Tensor<1>,
     pub noise: Tensor<3>,
+}
+
+impl Inputs {
+    pub fn bucketed(mut self) -> Self {
+        // Keep the original batch plan and seed shapes. Only pad the DiT
+        // kernel dimensions, and limit padding for short sequences.
+        fn extra(length: usize, tile: usize) -> usize {
+            let extra = (tile - length % tile) % tile;
+            if extra <= length / 8 { extra } else { 0 }
+        }
+
+        let positions = extra(self.clean.dims()[1], 8);
+        let tokens = extra(self.tree.dims()[1], 4);
+        if positions > 0 {
+            let empty = Tensor::full(
+                [self.valid.dims()[0], positions],
+                false,
+                &self.valid.device(),
+            );
+            let zero = PadMode::Constant(0.);
+            self.clean = self
+                .clean
+                .pad([(0, 0), (0, positions), (0, 0)], zero.clone());
+            self.noise = self.noise.pad([(0, 0), (0, positions), (0, 0)], zero);
+            self.valid = Tensor::cat(vec![self.valid, empty], 1);
+        }
+        if tokens > 0 {
+            self.tree = self
+                .tree
+                .pad([(0, 0), (0, tokens), (0, 0)], PadMode::Constant(0.));
+        }
+        self
+    }
 }
 
 pub struct Loss {
@@ -56,7 +89,7 @@ impl MathDit {
     }
 
     pub fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         config: &ModelConfig,
         vocabulary: usize,
         device: &Device,
@@ -64,7 +97,12 @@ impl MathDit {
         Ok(Self {
             denoiser: Denoiser::load(archive, config, device)?,
             graph: GraphEncoder::load(archive, config, vocabulary, device)?,
-            null_graph: archive.get("model.null_graph", [config.width as usize], Init::Zero)?,
+            null_graph: compute_vector(
+                archive,
+                "model.null_graph",
+                config.width as usize,
+                Init::Zero,
+            )?,
             length_weight: config.length_weight,
         })
     }
@@ -75,7 +113,7 @@ impl MathDit {
         let range = indices(length, &device);
         Tables {
             denoiser: self.denoiser.positions(input.clean.dims()[1], &device),
-            graph: sinusoidal(range.clone(), self.graph.frequencies.clone()).unsqueeze_dim::<3>(0),
+            graph: self.graph.positions(range.clone()),
             null_mask: range.equal_elem(0).unsqueeze_dim::<2>(0),
         }
     }
@@ -155,8 +193,7 @@ impl MathDit {
         let keys = tree.dims()[1] * 2;
         let width = self.null_graph.dims()[0];
         let range = indices(keys, &device);
-        let positions =
-            sinusoidal(range.clone(), self.graph.frequencies.clone()).unsqueeze_dim::<3>(0);
+        let positions = self.graph.positions(range.clone());
         let graph = self.graph.forward(tree, count.clone(), positions);
         let points = match opts.points {
             Some(value) => value,

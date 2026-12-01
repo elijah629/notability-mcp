@@ -6,12 +6,12 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use burn::prelude::*;
 use flate2::bufread::MultiGzDecoder;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use burn::prelude::*;
 
 pub type InkBatch = (Tensor<3>, Tensor<3, Int>, Tensor<1>);
 
@@ -392,9 +392,6 @@ pub struct BatchSource {
     batch_size: usize,
     seed: u64,
     epoch: Option<(usize, bool)>,
-    ink: Vec<f32>,
-    tree: Vec<i64>,
-    counts: Vec<i64>,
 }
 
 type EncodedRow = (usize, Vec<u8>, Vec<i64>, i64);
@@ -467,9 +464,6 @@ impl BatchSource {
             epoch: None,
             plan: Vec::new(),
             batch_order: Vec::new(),
-            ink: Vec::new(),
-            tree: Vec::new(),
-            counts: Vec::new(),
         })
     }
 
@@ -520,6 +514,16 @@ impl BatchSource {
     }
 
     pub fn batch(&mut self, step: usize, device: &Device, shuffled: bool) -> Result<InkBatch> {
+        self.batch_with_staging(step, device, shuffled, false)
+    }
+
+    pub fn batch_with_staging(
+        &mut self,
+        step: usize,
+        device: &Device,
+        shuffled: bool,
+        pin: bool,
+    ) -> Result<InkBatch> {
         let range = self.batch_range(step, shuffled);
         let group = &self.plan[range];
         let query = format!(
@@ -548,16 +552,14 @@ impl BatchSource {
         }
         let points = max_points.next_multiple_of(4);
         let batch = group.len();
-        self.ink.resize(batch * points * 4, 0.);
-        self.ink.fill(0.);
-        self.tree.resize(batch * max_tokens * 4, 0);
-        self.tree.fill(0);
-        self.counts.clear();
+        let mut ink = vec![0.; batch * points * 4];
+        let mut tree = vec![0; batch * max_tokens * 4];
+        let mut counts = Vec::with_capacity(batch);
         for (index, id) in group.iter().enumerate() {
             let Some((n, xy, graph, count)) = records.remove(id) else {
                 bail!("cached ink row {id} is missing");
             };
-            let entries = &mut self.ink[index * points * 4..][..n * 4];
+            let entries = &mut ink[index * points * 4..][..n * 4];
             for (record, ink) in xy.chunks_exact(12).zip(entries.chunks_exact_mut(4)) {
                 for (column, bytes) in ink[..3].iter_mut().zip(record.chunks_exact(4)) {
                     *column = f32::from_le_bytes(bytes.try_into()?);
@@ -565,13 +567,23 @@ impl BatchSource {
                 ink[3] = 1.;
             }
             let start = index * max_tokens * 4;
-            self.tree[start..start + graph.len()].copy_from_slice(&graph);
-            self.counts.push(count);
+            tree[start..start + graph.len()].copy_from_slice(&graph);
+            counts.push(count as f32);
         }
-        let ink = Tensor::from_data(TensorData::new(self.ink.clone(), [batch, points, 4]), device);
-        let tree = Tensor::from_data(TensorData::new(self.tree.clone(), [batch, max_tokens, 4]), device);
-        let counts = Tensor::<1, Int>::from_data(TensorData::new(self.counts.clone(), [batch]), device).float();
-        Ok((ink, tree, counts))
+        let mut data = [
+            TensorData::new(ink, [batch, points, 4]),
+            TensorData::new(tree, [batch, max_tokens, 4]),
+            TensorData::new(counts, [batch]),
+        ];
+        if pin {
+            device.staging(data.iter_mut());
+        }
+        let [ink, tree, counts] = data;
+        Ok((
+            Tensor::from_data(ink, device),
+            Tensor::from_data(tree, device),
+            Tensor::from_data(counts, device),
+        ))
     }
 }
 

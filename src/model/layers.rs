@@ -3,16 +3,19 @@ use burn::{
     module::{Param, ParamId},
     nn,
     prelude::*,
-    tensor::{FloatDType, module, ops::AttentionModuleOptions},
+    tensor::{FloatDType, activation, module, ops::AttentionModuleOptions},
 };
 
-use crate::checkpoint::{Init, Parameters};
+use crate::checkpoint::{Init, ModelWeights};
 
-pub(crate) struct Linear(nn::Linear);
+pub(crate) struct Linear {
+    weight: Tensor<2>,
+    bias: Option<Tensor<1>>,
+}
 
 impl Linear {
     pub(crate) fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         path: &str,
         input: usize,
         output: usize,
@@ -24,30 +27,45 @@ impl Linear {
         } else {
             Init::Uniform(input)
         };
-        let weight = archive.get(&format!("{path}.weight"), [output, input], init)?;
+        let name = format!("{path}.weight");
+        let weight = archive.bind(
+            archive
+                .raw(&name, [output, input], init)?
+                .cast(archive.dtype)
+                .transpose(),
+            [name.as_str()],
+            |gradient| [gradient.transpose().flatten(0, 1)],
+        );
         let bias = bias
-            .then(|| parameter(archive, &format!("{path}.bias"), [output], init))
+            .then(|| compute_vector(archive, &format!("{path}.bias"), output, init))
             .transpose()?;
-        Ok(Self(nn::Linear {
-            weight: Param::initialized(ParamId::new(), weight.transpose()),
-            bias,
-        }))
+        Ok(Self { weight, bias })
     }
 
     pub(crate) fn forward<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
-        let input_type = input.dtype();
-        let input = crate::runtime::compute_float(input);
-        if input.dtype() == input_type {
-            return self.0.forward(input);
-        }
-        let weight = crate::runtime::compute_float(self.0.weight.val());
-        let bias = self
-            .0
-            .bias
-            .as_ref()
-            .map(|param| crate::runtime::compute_float(param.val()));
-        module::linear(input, weight, bias).cast(FloatDType::F32)
+        module::linear(
+            input.cast(self.dtype()),
+            self.weight.clone(),
+            self.bias.clone(),
+        )
     }
+
+    pub(crate) fn dtype(&self) -> FloatDType {
+        FloatDType::from(self.weight.dtype())
+    }
+}
+
+pub(super) fn compute_vector(
+    archive: &ModelWeights<'_, '_>,
+    name: &str,
+    width: usize,
+    init: Init,
+) -> Result<Tensor<1>> {
+    Ok(archive.bind(
+        archive.raw(name, [width], init)?.cast(archive.dtype),
+        [name],
+        |gradient| [gradient],
+    ))
 }
 
 pub(super) struct FeedForward {
@@ -57,7 +75,7 @@ pub(super) struct FeedForward {
 
 impl FeedForward {
     pub(super) fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         path: &str,
         width: usize,
         hidden: usize,
@@ -94,30 +112,57 @@ impl FeedForward {
 
 pub(crate) struct Attention {
     heads: usize,
-    query: Linear,
-    key_value: Linear,
+    projection: Projection,
     output: Linear,
+}
+
+enum Projection {
+    SelfAttention(Linear),
+    CrossAttention { query: Linear, key_value: Linear },
 }
 
 impl Attention {
     pub(crate) fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         path: &str,
         width: usize,
         heads: usize,
+        self_attention: bool,
         device: &Device,
     ) -> Result<Self> {
+        let projection = if self_attention {
+            let query = format!("{path}.q.weight");
+            let key_value = format!("{path}.kv.weight");
+            let q = archive.raw(&query, [width, width], Init::Uniform(width))?;
+            let kv = archive.raw(&key_value, [width * 2, width], Init::Uniform(width))?;
+            let weight = archive.bind(
+                Tensor::cat(vec![q, kv], 0).cast(archive.dtype).transpose(),
+                [query.as_str(), key_value.as_str()],
+                move |gradient| {
+                    let gradient = gradient.transpose();
+                    [
+                        gradient.clone().slice_dim(0, 0..width).flatten(0, 1),
+                        gradient.slice_dim(0, width..width * 3).flatten(0, 1),
+                    ]
+                },
+            );
+            Projection::SelfAttention(Linear { weight, bias: None })
+        } else {
+            Projection::CrossAttention {
+                query: Linear::load(archive, &format!("{path}.q"), width, width, false, device)?,
+                key_value: Linear::load(
+                    archive,
+                    &format!("{path}.kv"),
+                    width,
+                    width * 2,
+                    false,
+                    device,
+                )?,
+            }
+        };
         Ok(Self {
             heads,
-            query: Linear::load(archive, &format!("{path}.q"), width, width, false, device)?,
-            key_value: Linear::load(
-                archive,
-                &format!("{path}.kv"),
-                width,
-                width * 2,
-                false,
-                device,
-            )?,
+            projection,
             output: Linear::load(archive, &format!("{path}.out"), width, width, false, device)?,
         })
     }
@@ -134,52 +179,73 @@ impl Attention {
         query: Tensor<3>,
         context: Tensor<3>,
         mask: &AttentionMask,
+    ) -> Tensor<3> {
+        let Projection::CrossAttention {
+            query: q,
+            key_value,
+        } = &self.projection
+        else {
+            unreachable!("cross-attention projection");
+        };
+        let [k, v] = chunks(key_value.forward(context), 2);
+        self.attend(q.forward(query), k, v, mask, None)
+    }
+
+    fn attend(
+        &self,
+        q: Tensor<3>,
+        k: Tensor<3>,
+        v: Tensor<3>,
+        mask: &AttentionMask,
         rotary: Option<&Rotary>,
     ) -> Tensor<3> {
-        let [batch, length, width] = query.dims();
-        let q = self.split(self.query.forward(query));
-        let [k, v] = chunks(self.key_value.forward(context), 2);
-        let (k, v) = (self.split(k), self.split(v));
+        let [batch, length, width] = q.dims();
+        let dtype = FloatDType::from(q.dtype());
+        let (q, k, v) = (self.split(q), self.split(k), self.split(v));
         let (q, k) = match rotary {
-            Some(rotary) => {
-                let interleave = |x: Tensor<4>| {
-                    let [batch, heads, length, width] = x.dims();
-                    x.reshape([batch, heads, length, 2, width / 2])
-                        .swap_dims(3, 4)
-                        .reshape([batch, heads, length, width])
-                };
-                (rotary.forward(interleave(q)), rotary.forward(interleave(k)))
-            }
+            Some(rotary) => (rotary.forward(q).cast(dtype), rotary.forward(k).cast(dtype)),
             None => (q, k),
         };
-        // The nn attention layers own separate K/V projections and do not expose a
-        // rotary hook. Keep packed K/V and dispatch SDPA through Burn's backend.
-        let training = q.is_autodiff();
-        let attention_input = |value| {
-            let value = crate::runtime::compute_float(value);
-            if training {
-                value.cast(FloatDType::F32)
-            } else {
-                value
-            }
+        let [_, heads, queries, head_width] = q.dims();
+        let keys = k.dims()[2];
+        let training = q.is_autodiff() || k.is_autodiff() || v.is_autodiff();
+        let y = if training && dtype == FloatDType::BF16 {
+            // Burn 0.22's Flash Attention has no backward. Use the same
+            // differentiable SDPA with BF16 matmuls and FP32 softmax.
+            let scores =
+                q.matmul(k.transpose()).cast(FloatDType::F32) * (head_width as f64).sqrt().recip();
+            activation::softmax(
+                scores.mask_fill(mask.excluded.clone(), f32::NEG_INFINITY),
+                3,
+            )
+            .cast(dtype)
+            .matmul(v)
+        } else {
+            module::attention(
+                q,
+                k,
+                v,
+                Some(mask.excluded.clone().expand([batch, heads, queries, keys])),
+                None,
+                AttentionModuleOptions::default(),
+            )
         };
-        let y = module::attention(
-            attention_input(q),
-            attention_input(k),
-            attention_input(v),
-            Some(mask.excluded.clone()),
-            None,
-            AttentionModuleOptions::default(),
-        )
-        .cast(FloatDType::F32)
-            * mask.has_keys.clone();
+        let y = y * mask.has_keys.clone();
         self.output
             .forward(y.swap_dims(1, 2).reshape([batch, length, width]))
     }
 
-    pub(crate) fn self_attend(&self, input: Tensor<3>, valid: Tensor<2, Bool>) -> Tensor<3> {
-        let mask = AttentionMask::new(valid, self.heads, input.dims()[1]);
-        self.forward(input.clone(), input, &mask, None)
+    pub(crate) fn self_attend(
+        &self,
+        input: Tensor<3>,
+        mask: &AttentionMask,
+        rotary: Option<&Rotary>,
+    ) -> Tensor<3> {
+        let Projection::SelfAttention(projection) = &self.projection else {
+            unreachable!("self-attention projection");
+        };
+        let [q, k, v] = chunks(projection.forward(input), 2);
+        self.attend(q, k, v, mask, rotary)
     }
 }
 
@@ -189,19 +255,18 @@ pub(crate) struct AttentionMask {
 }
 
 impl AttentionMask {
-    pub(crate) fn new(valid: Tensor<2, Bool>, heads: usize, queries: usize) -> Self {
-        let [batch, keys] = valid.dims();
+    pub(crate) fn new(valid: Tensor<2, Bool>, dtype: FloatDType) -> Self {
+        let [batch, _] = valid.dims();
         let has_keys = valid.clone().any_dim(1);
         // Softmax needs one row of finite logits even when the caller masks every key.
         let excluded = valid
             .bool_not()
             .bool_and(has_keys.clone())
             .unsqueeze_dim::<3>(1)
-            .unsqueeze_dim::<4>(1)
-            .expand([batch, heads, queries, keys]);
+            .unsqueeze_dim::<4>(1);
         Self {
             excluded,
-            has_keys: has_keys.float().reshape([batch, 1, 1, 1]),
+            has_keys: has_keys.cast(dtype).reshape([batch, 1, 1, 1]),
         }
     }
 }
@@ -213,7 +278,34 @@ pub(super) fn chunks<const N: usize>(input: Tensor<3>, axis: usize) -> [Tensor<3
         .unwrap_or_else(|_| unreachable!("invalid model width"))
 }
 
-pub(crate) type Rotary = nn::RotaryEncoding;
+pub(crate) struct Rotary {
+    sin: Tensor<4>,
+    cos: Tensor<4>,
+}
+
+impl Rotary {
+    pub(crate) fn new(length: usize, width: usize, device: &Device) -> Self {
+        let phase = indices(length, device).unsqueeze_dim::<2>(1)
+            * frequencies(width / 2, width / 2, device).unsqueeze_dim::<2>(0);
+        Self {
+            sin: phase.clone().sin().unsqueeze(),
+            cos: phase.cos().unsqueeze(),
+        }
+    }
+
+    fn forward(&self, input: Tensor<4>) -> Tensor<4> {
+        let input = input.cast(FloatDType::F32);
+        let [batch, heads, length, width] = input.dims();
+        let half = width / 2;
+        let real = input.clone().slice_dim(3, 0..half);
+        let imag = input.slice_dim(3, half..width);
+        let first = real.clone() * self.cos.clone() - imag.clone() * self.sin.clone();
+        let second = imag * self.cos.clone() + real * self.sin.clone();
+        // Attention checkpoints use split-half projections and interleaved
+        // rotary outputs. Keep that layout for both query and key.
+        Tensor::stack::<5>(vec![first, second], 4).reshape([batch, heads, length, width])
+    }
+}
 pub(crate) fn indices(length: usize, device: &Device) -> Tensor<1> {
     Tensor::<1, Int>::arange(0..length as i64, device).float()
 }
@@ -228,7 +320,7 @@ pub(crate) fn sinusoidal(index: Tensor<1>, frequencies: Tensor<2>) -> Tensor<2> 
 }
 
 pub(super) fn layer_norm(
-    archive: &Parameters<'_>,
+    archive: &ModelWeights<'_, '_>,
     path: &str,
     width: usize,
     device: &Device,
@@ -245,7 +337,7 @@ pub(super) fn layer_norm(
 }
 
 pub(super) fn parameter<const D: usize>(
-    archive: &Parameters<'_>,
+    archive: &ModelWeights<'_, '_>,
     name: &str,
     dimensions: [usize; D],
     init: Init,
@@ -263,7 +355,7 @@ pub(super) enum Convolution {
 
 impl Convolution {
     pub(super) fn load(
-        archive: &Parameters<'_>,
+        archive: &ModelWeights<'_, '_>,
         path: &str,
         width: usize,
         kernel_size: usize,
@@ -271,19 +363,17 @@ impl Convolution {
         up: bool,
     ) -> Result<Self> {
         let fan_in = width * kernel_size;
-        let weight = archive.get(
-            &format!("{path}.weight"),
-            [width, fan_in],
-            Init::Uniform(fan_in),
-        )?;
-        let weight =
-            Param::initialized(ParamId::new(), weight.reshape([width, width, kernel_size]));
-        let bias = Some(parameter(
-            archive,
-            &format!("{path}.bias"),
-            [width],
-            Init::Zero,
-        )?);
+        let name = format!("{path}.weight");
+        let weight = archive
+            .raw(&name, [width, fan_in], Init::Uniform(fan_in))?
+            .reshape([width, width, kernel_size])
+            .cast(archive.dtype);
+        let weight = archive.bind(weight, [name.as_str()], |gradient| [gradient.flatten(0, 2)]);
+        let weight = Param::initialized(ParamId::new(), weight);
+        let bias = Some(Param::initialized(
+            ParamId::new(),
+            compute_vector(archive, &format!("{path}.bias"), width, Init::Zero)?,
+        ));
         Ok(if up {
             Self::Up(nn::conv::ConvTranspose1d {
                 weight,
@@ -312,8 +402,12 @@ impl Convolution {
     pub(super) fn forward(&self, input: Tensor<3>) -> Tensor<3> {
         let input = input.swap_dims(1, 2);
         let output = match self {
-            Self::Down(layer) => layer.forward(input),
-            Self::Up(layer) => layer.forward(input),
+            Self::Down(layer) => {
+                layer.forward(input.cast(FloatDType::from(layer.weight.val().dtype())))
+            }
+            Self::Up(layer) => {
+                layer.forward(input.cast(FloatDType::from(layer.weight.val().dtype())))
+            }
         };
         output.swap_dims(1, 2)
     }

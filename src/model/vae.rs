@@ -2,10 +2,10 @@ use anyhow::Result;
 use burn::{
     nn,
     prelude::*,
-    tensor::{Distribution, activation},
+    tensor::{Distribution, FloatDType, activation},
 };
 
-use crate::checkpoint::Parameters;
+use crate::checkpoint::ModelWeights;
 
 use super::{
     Loss, ModelConfig,
@@ -23,7 +23,7 @@ struct Stage {
 }
 impl Stage {
     fn load(
-        parameters: &Parameters<'_>,
+        parameters: &ModelWeights<'_, '_>,
         path: &str,
         width: usize,
         up: bool,
@@ -45,7 +45,8 @@ impl Stage {
 
     fn forward(&self, input: Tensor<3>, valid: &Tensor<2, Bool>) -> Tensor<3> {
         let x = self.resample.forward(input);
-        let mixed = self.mix.forward(mask(self.norm.forward(x.clone()), valid));
+        let normalized = self.norm.forward(x.clone().cast(FloatDType::F32));
+        let mixed = self.mix.forward(mask(normalized, valid));
         mask(x + self.ff.forward(mixed, activation::silu), valid)
     }
 }
@@ -62,6 +63,7 @@ pub struct MathVae {
     ocr_attn: Attention,
     ocr_norm: nn::LayerNorm,
     ocr_ff: FeedForward,
+    ocr_frequencies: Tensor<2>,
     symbol: Linear,
     relation: Linear,
     depth: Linear,
@@ -69,7 +71,7 @@ pub struct MathVae {
 
 impl MathVae {
     pub fn load(
-        p: &Parameters<'_>,
+        p: &ModelWeights<'_, '_>,
         cfg: &ModelConfig,
         vocabulary: usize,
         device: &Device,
@@ -90,9 +92,10 @@ impl MathVae {
             decoder: stages("decoder", true)?,
             trajectory: Linear::load(p, "trajectory", w, 3, true, device)?,
             ocr_input: Linear::load(p, "ocr_input", z, w, true, device)?,
-            ocr_attn: Attention::load(p, "ocr_attn", w, cfg.heads as usize, device)?,
+            ocr_attn: Attention::load(p, "ocr_attn", w, cfg.heads as usize, false, device)?,
             ocr_norm: layer_norm(p, "ocr_norm", w, device)?,
             ocr_ff: FeedForward::load(p, "ocr_ff", w, w * 2, device)?,
+            ocr_frequencies: frequencies(w / 2, w / 2 - 1, device).unsqueeze_dim::<2>(0),
             symbol: Linear::load(p, "symbol", w, vocabulary, true, device)?,
             relation: Linear::load(
                 p,
@@ -114,7 +117,12 @@ impl MathVae {
             valid = valid.reshape([b, l / 2, 2]).any_dim(2).squeeze_dim(2);
             x = stage.forward(x, &valid);
         }
-        let mut z = self.posterior.forward(x).chunk(2, 2).into_iter();
+        let mut z = self
+            .posterior
+            .forward(x)
+            .cast(FloatDType::F32)
+            .chunk(2, 2)
+            .into_iter();
         let mean = mask(z.next().unwrap(), &valid);
         let logvar = mask(z.next().unwrap().clamp(-10., 4.), &valid);
         (mean, logvar, valid)
@@ -130,7 +138,7 @@ impl MathVae {
                 .reshape([batch, length * 2]);
             x = stage.forward(x, &valid);
         }
-        self.trajectory.forward(x)
+        self.trajectory.forward(x).cast(FloatDType::F32)
     }
 
     fn recognize(
@@ -142,15 +150,22 @@ impl MathVae {
         let [batch, length, _] = latent.dims();
         let w = self.config.width as usize;
         let device = latent.device();
-        let freq = frequencies(w / 2, w / 2 - 1, &device).unsqueeze_dim::<2>(0);
-        let position = |n| sinusoidal(indices(n, &device), freq.clone()).unsqueeze_dim::<3>(0);
-        let memory = self.ocr_input.forward(latent) + position(length);
+        let memory = self.ocr_input.forward(latent);
+        let dtype = FloatDType::from(memory.dtype());
+        let position = |n| {
+            sinusoidal(indices(n, &device), self.ocr_frequencies.clone())
+                .unsqueeze_dim::<3>(0)
+                .cast(dtype)
+        };
+        let memory = memory + position(length);
         let query = position(tokens).expand([batch, tokens, w]);
-        let attention_mask = AttentionMask::new(valid, self.config.heads as usize, tokens);
-        let features = query.clone() + self.ocr_attn.forward(query, memory, &attention_mask, None);
-        let local = self
-            .ocr_ff
-            .forward(self.ocr_norm.forward(features.clone()), activation::gelu);
+        let attention_mask = AttentionMask::new(valid, dtype);
+        let features = query.clone() + self.ocr_attn.forward(query, memory, &attention_mask);
+        let local = self.ocr_ff.forward(
+            self.ocr_norm
+                .forward(features.clone().cast(FloatDType::F32)),
+            activation::gelu,
+        );
         let features = features + local;
         (
             self.symbol.forward(features.clone()),
@@ -257,7 +272,8 @@ impl MathVae {
 }
 
 fn mask(x: Tensor<3>, valid: &Tensor<2, Bool>) -> Tensor<3> {
-    x * valid.clone().float().unsqueeze_dim::<3>(2)
+    let dtype = FloatDType::from(x.dtype());
+    x * valid.clone().cast(dtype).unsqueeze_dim::<3>(2)
 }
 
 fn smooth(prediction: Tensor<3>, target: Tensor<3>, beta: f64) -> Tensor<3> {
@@ -283,7 +299,7 @@ fn mean_masked<const D: usize>(
 }
 
 fn classification(logits: Tensor<3>, labels: Tensor<2, Int>, valid: Tensor<2, Bool>) -> Tensor<1> {
-    let loss = activation::log_softmax(logits, 2)
+    let loss = activation::log_softmax(logits.cast(FloatDType::F32), 2)
         .gather(2, labels.unsqueeze_dim::<3>(2))
         .neg();
     mean_masked(loss, valid, 1)

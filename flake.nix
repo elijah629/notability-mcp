@@ -30,7 +30,7 @@
       buildLibraries = [ pkgs.sqlite ];
       buildEnvironment = {
         XDG_DATA_HOME = llvmData;
-        RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+        RUSTFLAGS = "-C target-cpu=znver4 -C link-arg=-fuse-ld=lld";
       };
       runtimeLibraries = lib.makeLibraryPath (buildLibraries ++ [ cppRuntime rocm.clr rocm.rocm-runtime ]);
       runtimeEnvironment = {

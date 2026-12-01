@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use burn::{
     prelude::*,
-    tensor::{Distribution, activation},
+    tensor::{Distribution, Transaction, activation},
 };
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
-    checkpoint::{self, Archive, Entry, LATEST, Parameters, last},
+    checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
     config::{Config, Stage},
     corpus::{self, BatchSource, InkBatch},
     model::{
@@ -32,6 +32,10 @@ use crate::{
 };
 
 const VERSION: usize = 1;
+
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DataSelection {
     splits: Vec<String>,
@@ -138,8 +142,13 @@ impl<'a> FrozenVae<'a> {
             "VAE and DiT latent dimensions differ"
         );
         let prefix = if statistics.is_some() { "model" } else { "vae" };
-        let weights = Parameters::frozen(Some(archive), prefix, device);
-        let model = MathVae::load(&weights, &metadata.model, metadata.tokens.len(), device)?;
+        let weights = Parameters::new(Some(archive), prefix, device);
+        let model = MathVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &metadata.model,
+            metadata.tokens.len(),
+            device,
+        )?;
         let channels = metadata.model.latent as usize;
         let (mean, std) = if let Some((source, limit, floor)) = statistics {
             latent_stats(&model, source, channels, device, limit, floor)?
@@ -173,7 +182,7 @@ impl<'a> FrozenVae<'a> {
     }
 
     fn encode(&self, ink: Tensor<3>) -> (Tensor<3>, Tensor<2, Bool>) {
-        let (mean, _, valid) = runtime::with_precision(false, || self.model.encode(ink));
+        let (mean, _, valid) = self.model.encode(ink);
         let clean = (mean - self.mean.clone().unsqueeze::<3>()) / self.std.clone().unsqueeze::<3>();
         (clean * valid.clone().float().unsqueeze_dim::<3>(2), valid)
     }
@@ -181,7 +190,12 @@ impl<'a> FrozenVae<'a> {
     fn inference(&self, manifest: &Manifest, device: &Device) -> Result<FrozenVae<'static>> {
         let weights = self.weights.inference();
         let metadata = manifest.vae.as_ref().context("missing VAE metadata")?;
-        let model = MathVae::load(&weights, &metadata.model, metadata.tokens.len(), device)?;
+        let model = MathVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &metadata.model,
+            metadata.tokens.len(),
+            device,
+        )?;
         Ok(FrozenVae {
             model,
             weights,
@@ -233,7 +247,7 @@ enum Batch {
 }
 
 impl Net {
-    fn load(weights: &Parameters<'_>, manifest: &Manifest, device: &Device) -> Result<Self> {
+    fn load(weights: &ModelWeights<'_, '_>, manifest: &Manifest, device: &Device) -> Result<Self> {
         let (cfg, vocab) = (&manifest.model, manifest.tokens.len());
         Ok(match manifest.stage {
             Stage::Vae => Self::Vae(Box::new(MathVae::load(weights, cfg, vocab, device)?)),
@@ -266,11 +280,11 @@ impl Net {
                 (clean, valid, tree, counts, points)
             }
             Batch::Latent(batch) => (
-                Tensor::from_data(batch.clean, device),
-                Tensor::from_data(batch.valid, device),
-                Tensor::from_data(batch.tree, device),
-                Tensor::from_data(batch.count, device),
-                Tensor::from_data(batch.points, device),
+                batch.clean,
+                batch.valid,
+                batch.tree,
+                batch.count,
+                batch.points,
             ),
         };
         let [rows, length, _] = clean.dims();
@@ -295,16 +309,17 @@ impl Net {
             time,
             noise,
         };
+        let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables
-            .entry((length, tokens))
+            .entry((inputs.clean.dims()[1], inputs.tree.dims()[1]))
             .or_insert_with(|| net.tables(&inputs));
         let out = net.forward(&inputs, table);
         let mut total = out.total;
         let mut metrics = vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)];
         if symbol_weight > 0. {
-            let latent = out.prediction * vae.std.clone().unsqueeze::<3>()
+            let latent = out.prediction.narrow(1, 0, length) * vae.std.clone().unsqueeze::<3>()
                 + vae.mean.clone().unsqueeze::<3>();
-            let targets = inputs.tree.select_dim::<2>(2, 0);
+            let targets = inputs.tree.narrow(1, 0, tokens).select_dim::<2>(2, 0);
             let targets = if let Some(ids) = &vae.symbols {
                 ids.clone()
                     .select(0, targets.reshape([rows * tokens]))
@@ -316,9 +331,12 @@ impl Net {
                 .counts
                 .greater_elem(0.)
                 .bool_and(inputs.condition_drop.bool_not());
-            let symbol = vae
-                .model
-                .symbol_loss(latent, inputs.valid, targets, conditioned);
+            let symbol = vae.model.symbol_loss(
+                latent,
+                inputs.valid.narrow(1, 0, length),
+                targets,
+                conditioned,
+            );
             total = total + symbol.clone() * symbol_weight;
             metrics.push(("dit_symbol", symbol));
         }
@@ -358,12 +376,17 @@ impl Metrics {
         });
     }
 
-    fn text(self, weight: f64) -> Result<String> {
-        let values = self
+    fn text(mut self, weight: f64) -> Result<String> {
+        let data = self
             .values
+            .take()
             .context("no losses recorded")?
-            .try_into_data_as::<f32>()?
-            .try_to_vec::<f32>()?;
+            .try_into_data_as::<f32>()?;
+        self.format(data, weight)
+    }
+
+    fn format(self, data: TensorData, weight: f64) -> Result<String> {
+        let values = data.try_to_vec::<f32>()?;
         Ok(self
             .names
             .into_iter()
@@ -442,8 +465,13 @@ fn cache_key(
         digest.update(tensor.data());
     }
     if !embedded {
-        digest.update(frozen.mean.clone().try_into_data()?.as_bytes());
-        digest.update(frozen.std.clone().try_into_data()?.as_bytes());
+        for data in Transaction::default()
+            .register(frozen.mean.clone())
+            .register(frozen.std.clone())
+            .try_execute()?
+        {
+            digest.update(data.as_bytes());
+        }
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -466,7 +494,7 @@ fn validation(
         let index = i * source.batches() / batches;
         seed(device, base_seed, index + 1);
         let batch = if let Some(cache) = cache {
-            Batch::Latent(cache.batch(&source.batch_ids(index, false))?)
+            Batch::Latent(cache.batch(&source.batch_ids(index, false), device, false)?)
         } else {
             Batch::Ink(source.batch(index, device, false)?)
         };
@@ -649,7 +677,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let device = gpu.device.clone().autodiff();
     seed(&device, training.seed, 0);
     let weights = Parameters::new(previous.as_ref(), "model", &device);
-    Net::load(&weights, &manifest, &device)?;
+    Net::load(
+        &ModelWeights::new(&weights, false, false),
+        &manifest,
+        &gpu.device,
+    )?;
     let mut optimizer = Optimizer::new(
         &weights,
         manifest.optimizer.clone(),
@@ -691,7 +723,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     catch_interrupts()?;
     let mut train_cache = None;
     let mut valid_cache = None;
-    let mut prefetch = None;
     if dit.cache_latents
         && let (Some(frozen), Some(archive)) = (&frozen, frozen_archive)
     {
@@ -723,27 +754,39 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             };
             LatentCache::open(&path, channels)
         };
-        let cache = prepare(&mut source)?;
+        train_cache = Some(prepare(&mut source)?);
         if let Some(valid) = &mut valid {
             valid_cache = Some(prepare(valid)?);
         }
-        if dit.prefetch_batches > 0 {
-            let first = manifest
-                .step
-                .checked_mul(accumulation_steps)
-                .context("prefetch index overflow")?;
-            let staging = dit.pin_prefetched_batches.then(|| gpu.device.clone());
-            prefetch = Some(Prefetch::new(
-                make_source()?,
-                cache,
-                first,
-                dit.prefetch_batches,
-                staging,
-            ));
-        } else {
-            train_cache = Some(cache);
-        }
     }
+    let depth = if stage == Stage::Dit {
+        dit.prefetch_batches
+    } else {
+        2
+    };
+    let prefetch = if depth > 0 {
+        let first = manifest
+            .step
+            .checked_mul(accumulation_steps)
+            .context("prefetch index overflow")?;
+        let mut source = make_source()?;
+        let device = gpu.device.clone();
+        let pin = stage == Stage::Vae || dit.pin_prefetched_batches;
+        let cache = train_cache.take();
+        Some(Prefetch::new(first, depth, move |index| {
+            if let Some(cache) = &cache {
+                cache
+                    .batch(&source.batch_ids(index, true), &device, pin)
+                    .map(Batch::Latent)
+            } else {
+                source
+                    .batch_with_staging(index, &device, true, pin)
+                    .map(Batch::Ink)
+            }
+        }))
+    } else {
+        None
+    };
     let mut saved_step = manifest.step;
     let mut tables = BTreeMap::new();
     let mut start = Instant::now();
@@ -770,29 +813,32 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         if profile {
             device.sync()?;
         }
+        let at = Instant::now();
+        let compute = ModelWeights::new(&weights, true, gpu.bf16);
+        let net = Net::load(&compute, &manifest, &device)?;
+        if profile {
+            elapsed[1] += at.elapsed().as_secs_f64() * 1000.;
+        }
         for index in batches {
             let at = Instant::now();
             let batch = if let Some(prefetch) = &prefetch {
-                Batch::Latent(prefetch.next(index)?)
+                prefetch.next(index)?
             } else if let Some(cache) = &train_cache {
-                Batch::Latent(cache.batch(&source.batch_ids(index, true))?)
+                Batch::Latent(cache.batch(&source.batch_ids(index, true), &device, false)?)
             } else {
                 Batch::Ink(source.batch(index, &device, true)?)
             };
             let mut at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
             seed(&device, training.seed, index + 1);
-            let net = Net::load(&weights, &manifest, &device)?;
-            let (loss, count) = runtime::with_precision(gpu.bf16, || {
-                net.loss(
-                    batch,
-                    frozen.as_ref(),
-                    step,
-                    true,
-                    dit.symbol_weight,
-                    &device,
-                    &mut tables,
-                )
-            });
+            let (loss, count) = net.loss(
+                batch,
+                frozen.as_ref(),
+                step,
+                true,
+                dit.symbol_weight,
+                &device,
+                &mut tables,
+            );
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
             let weight = count as f64 / rows as f64;
             if report {
@@ -803,16 +849,28 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             } else {
                 (loss.total * weight).backward()
             };
-            Optimizer::accumulate(&weights, &grads_for_batch, &mut grads);
+            compute.accumulate(grads_for_batch, &mut grads);
             profile_boundary(profile, &device, at, &mut elapsed[2])?;
         }
+        drop(net);
+        drop(compute);
         let at = Instant::now();
-        let norm = optimizer.step(&weights, grads, step)?;
+        let norm = Optimizer::gradient_norm(&grads)?;
+        let mut read = Transaction::default().register(norm);
+        if let Some(values) = metrics.values.take() {
+            read = read.register(values);
+        }
+        let mut data = read.try_execute()?.into_iter();
+        let norm = data
+            .next()
+            .context("missing gradient norm")?
+            .as_slice::<f32>()?[0] as f64;
+        optimizer.step(&weights, grads, norm, step)?;
         profile_boundary(profile, &device, at, &mut elapsed[3])?;
         manifest.step = update;
         examples += rows;
-        if report {
-            let report = metrics.text(1.)?;
+        if let Some(values) = data.next() {
+            let report = metrics.format(values, 1.)?;
             log.line(format_args!(
                 "step {:>8}  {:>7.1} expr/s  {report}  grad {norm:.5}",
                 manifest.step,
@@ -842,26 +900,24 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             && !STOP.load(Ordering::Relaxed)
         {
             let at = Instant::now();
-            let inference = weights.inference();
-            let net = Net::load(&inference, &manifest, &gpu.device)?;
+            let compute = ModelWeights::new(&weights, false, gpu.bf16);
+            let net = Net::load(&compute, &manifest, &gpu.device)?;
             let frozen = if let Some(vae) = &frozen {
                 Some(vae.inference(&manifest, &gpu.device)?)
             } else {
                 None
             };
-            let metrics = runtime::with_precision(gpu.bf16, || {
-                validation(
-                    &net,
-                    frozen.as_ref(),
-                    valid,
-                    training.validation_batches,
-                    update,
-                    cfg.evaluation.seed,
-                    valid_cache.as_ref(),
-                    dit.symbol_weight,
-                    &gpu.device,
-                )
-            })?;
+            let metrics = validation(
+                &net,
+                frozen.as_ref(),
+                valid,
+                training.validation_batches,
+                update,
+                cfg.evaluation.seed,
+                valid_cache.as_ref(),
+                dit.symbol_weight,
+                &gpu.device,
+            )?;
             log.line(format_args!(
                 "valid {update:>7}  {metrics}  validation_ms {:.1}",
                 at.elapsed().as_secs_f64() * 1000.
@@ -916,7 +972,8 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
     );
     let gpu = runtime::rocm(&cfg.runtime)?;
     let weights = Parameters::new(Some(&archive), "model", &gpu.device);
-    let net = Net::load(&weights, &manifest, &gpu.device)?;
+    let compute = ModelWeights::new(&weights, false, gpu.bf16);
+    let net = Net::load(&compute, &manifest, &gpu.device)?;
     let frozen = (manifest.stage == Stage::Dit)
         .then(|| FrozenVae::load(&archive, &manifest, &gpu.device, None))
         .transpose()?;
@@ -930,19 +987,17 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
         None,
     )?;
     let batches = eval.max_batches.unwrap_or_else(|| source.batches());
-    let metrics = runtime::with_precision(gpu.bf16, || {
-        validation(
-            &net,
-            frozen.as_ref(),
-            &mut source,
-            batches,
-            manifest.step,
-            eval.seed,
-            None,
-            cfg.dit.symbol_weight,
-            &gpu.device,
-        )
-    })?;
+    let metrics = validation(
+        &net,
+        frozen.as_ref(),
+        &mut source,
+        batches,
+        manifest.step,
+        eval.seed,
+        None,
+        cfg.dit.symbol_weight,
+        &gpu.device,
+    )?;
     println!("{}  step {}  {metrics}", eval.split, manifest.step);
     Ok(())
 }
@@ -1062,7 +1117,8 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
     let gpu = runtime::rocm(&cfg.runtime)?;
     let device = &gpu.device;
     let weights = Parameters::new(Some(&archive), "model", device);
-    let Net::Dit(dit) = Net::load(&weights, &saved, device)? else {
+    let Net::Dit(dit) = Net::load(&ModelWeights::new(&weights, false, false), &saved, device)?
+    else {
         unreachable!()
     };
     let frozen = FrozenVae::load(&archive, &saved, device, None)?;

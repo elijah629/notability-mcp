@@ -10,7 +10,7 @@ use burn::{
         momentum::{Momentum, MomentumConfig, MomentumState},
     },
     prelude::*,
-    tensor::{FloatDType, Gradients},
+    tensor::FloatDType,
 };
 use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -430,31 +430,9 @@ impl Optimizer {
         })
     }
 
-    pub fn accumulate(
-        p: &Parameters<'_>,
-        grads: &Gradients,
-        total: &mut BTreeMap<String, Tensor<1>>,
-    ) {
-        for (name, parameter) in p.values.borrow().iter() {
-            if let Some(grad) = parameter.value.grad(grads) {
-                let grad = if let Some(previous) = total.remove(name) {
-                    previous + grad
-                } else {
-                    grad
-                };
-                total.insert(name.clone(), grad);
-            }
-        }
-    }
-
-    pub fn step(
-        &mut self,
-        p: &Parameters<'_>,
-        gradients: BTreeMap<String, Tensor<1>>,
-        step: usize,
-    ) -> Result<f64> {
+    pub fn gradient_norm(gradients: &BTreeMap<String, Tensor<1>>) -> Result<Tensor<1>> {
         ensure!(!gradients.is_empty(), "backward pass produced no gradients");
-        let norm = Tensor::cat(
+        Ok(Tensor::cat(
             gradients
                 .values()
                 .map(|g| g.clone().square().sum())
@@ -462,8 +440,16 @@ impl Optimizer {
             0,
         )
         .sum()
-        .sqrt()
-        .try_into_scalar::<f32>()? as f64;
+        .sqrt())
+    }
+
+    pub fn step(
+        &mut self,
+        p: &Parameters<'_>,
+        gradients: BTreeMap<String, Tensor<1>>,
+        norm: f64,
+        step: usize,
+    ) -> Result<()> {
         ensure!(
             norm.is_finite(),
             "non-finite gradient norm at step {}",
@@ -544,9 +530,9 @@ impl Optimizer {
                     weight
                 }
             };
-            parameter.value = value.autodiff().require_grad();
+            parameter.value = value;
         }
-        Ok(norm)
+        Ok(())
     }
 
     pub fn entries(&self, p: &Parameters<'_>) -> Result<Vec<(String, Entry)>> {

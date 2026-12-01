@@ -8,18 +8,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use burn::prelude::*;
+use burn::{prelude::*, tensor::Transaction};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
 use crate::{corpus::BatchSource, run_log::RunLog};
 
 pub struct LatentBatch {
-    pub clean: TensorData,
-    pub valid: TensorData,
-    pub tree: TensorData,
-    pub count: TensorData,
-    pub points: TensorData,
+    pub clean: Tensor<3>,
+    pub valid: Tensor<2, Bool>,
+    pub tree: Tensor<3, Int>,
+    pub count: Tensor<1>,
+    pub points: Tensor<1>,
 }
 
 pub struct LatentCache {
@@ -93,32 +93,40 @@ impl LatentCache {
                 );
                 let ids = source.batch_ids(index, false);
                 let (ink, tree, count) = source.batch(index, device, false)?;
-                let points = ink
-                    .clone()
-                    .select_dim::<2>(2, 3)
-                    .int()
-                    .sum_dim(1)
-                    .try_into_data_as::<i64>()?
-                    .try_to_vec::<i64>()?;
+                let points = ink.clone().select_dim::<2>(2, 3).int().sum_dim(1);
                 let (clean, valid) = encode(ink);
-                let counts = count.int().try_into_data_as::<i64>()?.try_to_vec::<i64>()?;
-                let lengths = valid
-                    .int()
-                    .sum_dim(1)
-                    .try_into_data_as::<i64>()?
-                    .try_to_vec::<i64>()?;
+                let lengths = valid.int().sum_dim(1);
                 let tokens = tree
                     .clone()
                     .select_dim::<2>(2, 0)
                     .not_equal_elem(0)
                     .int()
-                    .sum_dim(1)
-                    .try_into_data_as::<i64>()?
-                    .try_to_vec::<i64>()?;
+                    .sum_dim(1);
                 let z_stride = clean.dims()[1] * channels;
                 let g_stride = tree.dims()[1] * 4;
-                let z = clean.try_into_data_as::<f32>()?.try_to_vec::<f32>()?;
-                let g = tree.try_into_data_as::<i64>()?.try_to_vec::<i64>()?;
+                let [points, counts, lengths, tokens, z, g]: [TensorData; 6] =
+                    Transaction::default()
+                        .register(points)
+                        .register(count.int())
+                        .register(lengths)
+                        .register(tokens)
+                        .register(clean)
+                        .register(tree)
+                        .try_execute()?
+                        .try_into()
+                        .ok()
+                        .context("incomplete latent cache readback")?;
+                let points = points.convert::<i64>();
+                let points = points.as_slice::<i64>()?;
+                let counts = counts.convert::<i64>();
+                let counts = counts.as_slice::<i64>()?;
+                let lengths = lengths.convert::<i64>();
+                let lengths = lengths.as_slice::<i64>()?;
+                let tokens = tokens.convert::<i64>();
+                let tokens = tokens.as_slice::<i64>()?;
+                let g = g.convert::<i64>();
+                let g = g.as_slice::<i64>()?;
+                let z = z.as_slice::<f32>()?;
                 for (row, id) in ids.iter().enumerate() {
                     let n = lengths[row] as usize * channels;
                     ensure!(
@@ -161,7 +169,7 @@ impl LatentCache {
         Ok(path)
     }
 
-    pub fn batch(&self, ids: &[i64]) -> Result<LatentBatch> {
+    pub fn batch(&self, ids: &[i64], device: &Device, pin: bool) -> Result<LatentBatch> {
         ensure!(!ids.is_empty(), "empty latent batch");
         let placeholders = vec!["?"; ids.len()].join(",");
         let sql = format!(
@@ -216,50 +224,44 @@ impl LatentCache {
             counts.push(count as f32);
             points.push(n as f32);
         }
+        let mut data = [
+            TensorData::new(clean, [batch, max_length, self.channels]),
+            TensorData::new(valid, [batch, max_length]),
+            TensorData::new(tree, [batch, max_tokens, 4]),
+            TensorData::new(counts, [batch]),
+            TensorData::new(points, [batch]),
+        ];
+        if pin {
+            device.staging(data.iter_mut());
+        }
+        let [clean, valid, tree, count, points] = data;
         Ok(LatentBatch {
-            clean: TensorData::new(clean, [batch, max_length, self.channels]),
-            valid: TensorData::new(valid, [batch, max_length]),
-            tree: TensorData::new(tree, [batch, max_tokens, 4]),
-            count: TensorData::new(counts, [batch]),
-            points: TensorData::new(points, [batch]),
+            clean: Tensor::from_data(clean, device),
+            valid: Tensor::from_data(valid, device),
+            tree: Tensor::from_data(tree, device),
+            count: Tensor::from_data(count, device),
+            points: Tensor::from_data(points, device),
         })
     }
 }
 
 /// The worker owns a separate read-only connection and deterministic batch planner.
-/// Optional page locking happens on the worker. Copies and compute stay on the training stream.
-pub struct Prefetch {
-    receiver: Option<Receiver<(usize, Result<LatentBatch>)>>,
+/// Burn tracks the dependency from the worker's upload stream to the training stream.
+pub struct Prefetch<T> {
+    receiver: Option<Receiver<(usize, Result<T>)>>,
     worker: Option<JoinHandle<()>>,
 }
 
-impl Prefetch {
+impl<T: Send + 'static> Prefetch<T> {
     pub fn new(
-        mut source: BatchSource,
-        cache: LatentCache,
         first: usize,
         depth: usize,
-        staging: Option<Device>,
+        mut produce: impl FnMut(usize) -> Result<T> + Send + 'static,
     ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(depth);
         let worker = thread::spawn(move || {
             for index in first.. {
-                let ids = source.batch_ids(index, true);
-                let result = cache.batch(&ids).map(|mut batch| {
-                    if let Some(device) = &staging {
-                        device.staging(
-                            [
-                                &mut batch.clean,
-                                &mut batch.valid,
-                                &mut batch.tree,
-                                &mut batch.count,
-                                &mut batch.points,
-                            ]
-                            .into_iter(),
-                        );
-                    }
-                    batch
-                });
+                let result = produce(index);
                 let failed = result.is_err();
                 if sender.send((index, result)).is_err() || failed {
                     break;
@@ -272,19 +274,19 @@ impl Prefetch {
         }
     }
 
-    pub fn next(&self, index: usize) -> Result<LatentBatch> {
+    pub fn next(&self, index: usize) -> Result<T> {
         let (actual, result) = self
             .receiver
             .as_ref()
             .context("prefetch closed")?
             .recv()
-            .context("latent prefetch worker exited")?;
+            .context("batch prefetch worker exited")?;
         ensure!(actual == index, "prefetch batch index mismatch");
         result
     }
 }
 
-impl Drop for Prefetch {
+impl<T> Drop for Prefetch<T> {
     fn drop(&mut self) {
         drop(self.receiver.take());
         if let Some(worker) = self.worker.take() {
