@@ -136,7 +136,7 @@ thread_local! {
     static POSITION_FREQUENCIES: RefCell<HashMap<(tch::Device, i64), Tensor>> = RefCell::new(HashMap::new());
     static POSITION_TABLES: RefCell<HashMap<(tch::Device, i64), Tensor>> = RefCell::new(HashMap::new());
     static NOISE_TABLES: RefCell<HashMap<(tch::Device, i64), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
-    static ROTARY_TABLES: RefCell<HashMap<(tch::Device, i64, Kind), (Tensor, Tensor)>> = RefCell::new(HashMap::new());
+    static ROTARY_TABLES: RefCell<HashMap<(tch::Device, i64, Kind), (Tensor, Tensor, Tensor)>> = RefCell::new(HashMap::new());
 }
 
 fn positions(index: &Tensor, width: i64) -> Tensor {
@@ -340,22 +340,28 @@ impl RotaryPositions {
 
     fn rotate(&self, projected: &Tensor) -> Tensor {
         let components = projected.chunk(2, -1);
-        let (cos, sin) = ROTARY_TABLES.with(|cache| {
+        let (cos, sin, neg_sin) = ROTARY_TABLES.with(|cache| {
             let mut cache = cache.borrow_mut();
             let key = (projected.device(), self.head_width, projected.kind());
-            let replace = cache.get(&key).is_none_or(|(cos, _)| cos.size()[0] < self.length);
+            let replace = cache.get(&key).is_none_or(|(cos, _, _)| cos.size()[0] < self.length);
             if replace {
                 let half = self.head_width / 2;
                 let options = (Kind::Float, projected.device());
                 let frequency = (Tensor::arange(half, options) * (-10_000_f64.ln() / half as f64)).exp();
                 let phase = Tensor::arange(self.length, options).unsqueeze(-1) * frequency;
-                cache.insert(key, (phase.cos().to_kind(projected.kind()), phase.sin().to_kind(projected.kind())));
+                let sin = phase.sin().to_kind(projected.kind());
+                let neg_sin = -&sin;
+                cache.insert(key, (phase.cos().to_kind(projected.kind()), sin, neg_sin));
             }
-            let (cos, sin) = &cache[&key];
-            (cos.narrow(0, 0, self.length), sin.narrow(0, 0, self.length))
+            let (cos, sin, neg_sin) = &cache[&key];
+            (
+                cos.narrow(0, 0, self.length),
+                sin.narrow(0, 0, self.length),
+                neg_sin.narrow(0, 0, self.length),
+            )
         });
-        let first = &components[0] * &cos - &components[1] * &sin;
-        let second = &components[1] * cos + &components[0] * sin;
+        let first = (&components[0] * &cos).addcmul(&components[1], &neg_sin);
+        let second = (&components[1] * cos).addcmul(&components[0], &sin);
         Tensor::cat(&[first, second], -1)
     }
 }
@@ -709,7 +715,7 @@ impl DitBlock {
         let y = m[3].addcmul(&self.norm.forward(&x), &(&m[4] + 1.));
         let x = x.addcmul(&m[5], &self.cross_attn.forward(&y, graph, graph_mask));
         let y = m[6].addcmul(&self.norm.forward(&x), &(&m[7] + 1.));
-        mask_values(&x.addcmul(&m[8], &self.ff.forward(&y)), valid)
+        x.addcmul(&m[8], &self.ff.forward(&y))
     }
 }
 
@@ -786,6 +792,8 @@ impl MathDit {
             )
         };
         let mut x = mask_values(&(input + pos), valid);
+        // Attention excludes padded keys in every block. Padded queries cannot
+        // affect valid tokens, so their outputs only need masking at the end.
         for block in &self.blocks {
             x = block.forward(&x, valid, graph, graph_mask, &condition, rotary.as_ref());
         }
@@ -1004,6 +1012,27 @@ mod dit_tests {
         let cached = sequence_positions(13, 32, device);
         let direct = positions(&Tensor::arange(13, (Kind::Float, device)), 32);
         assert!(cached.allclose(&direct, 1e-6, 1e-6, false));
+    }
+
+    #[test]
+    fn dit_block_padding_does_not_change_valid_tokens() {
+        let vs = nn::VarStore::new(Device::Cpu);
+        let mut block = DitBlock::new(vs.root(), 16, 2);
+        // Enable residual branches, whose gates start at zero.
+        tch::no_grad(|| {
+            let _ = block.modulation.bs.as_mut().unwrap().fill_(0.25);
+        });
+        let options = (Kind::Float, Device::Cpu);
+        let input = Tensor::randn([1, 4, 16], options);
+        let graph = Tensor::randn([1, 4, 16], options);
+        let condition = Tensor::zeros([1, 16], options);
+        let valid = Tensor::from_slice(&[true, true, false, false]).view([1, 4]);
+        let rotary = RotaryPositions::new(4, 8, &input);
+        let run = |x: &Tensor| block.forward(x, &valid, &graph, &valid, &condition, Some(&rotary));
+        let hidden = run(&mask_values(&input, &valid));
+        let masked = run(&mask_values(&hidden, &valid));
+        let deferred = run(&hidden);
+        assert!(deferred.narrow(1, 0, 2).allclose(&masked.narrow(1, 0, 2), 1e-6, 1e-6, false));
     }
 
     #[test]
