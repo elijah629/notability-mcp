@@ -9,10 +9,11 @@ mod run_log;
 mod runtime;
 mod training;
 
-use std::ffi::OsString;
+use std::{ffi::OsString, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use config::{Config, Stage};
+use training::SampleRequest;
 
 const USAGE: &str = "\
 Usage: nix run .#pipeline -- <action>
@@ -23,11 +24,25 @@ Usage: nix run .#pipeline -- <action>
   train_vae [--resume]  Train the trajectory autoencoder
   train_dit [--resume]  Train the latent diffusion model
   evaluate   Measure held-out losses
-  sample '<latex>'  Generate SVG ink from LaTeX
+  sample '<latex>' [options]  Generate SVG ink from LaTeX
 
 Pipeline settings come from diffmath.toml.";
 
-const SAMPLE_USAGE: &str = "Usage: nix run .#pipeline -- sample '<latex>'";
+const SAMPLE_USAGE: &str = "\
+Usage: nix run .#pipeline -- sample '<latex>' [options]
+
+  --checkpoint PATH          DiT run directory or checkpoint file (default: configured DiT run)
+  --svg PATH                 SVG output (default: sample.svg beside the checkpoint)
+  --json PATH                Also write stroke data to a new JSON file
+  --seed N                   Reuse a seed (default: random)
+  --steps N                  DDIM sampling steps (default: 64)
+  --points N                 Force the point count (default: predict it)
+  --guidance N               Classifier-free guidance scale (default: 2)
+  --length-variation N       Variation in predicted length (default: 0.6)
+  --pen-threshold N          Stroke-break probability threshold (default: 0.5)
+  --padding N                SVG viewbox padding (default: 0.055)
+  --pen-width N              SVG stroke width (default: 0.012)
+  -h, --help                 Show this help";
 
 enum Action {
     Device,
@@ -35,7 +50,7 @@ enum Action {
     Inspect,
     Train(Stage, bool),
     Evaluate,
-    Sample(String),
+    Sample(String, SampleRequest),
     Help(&'static str),
 }
 
@@ -59,25 +74,75 @@ impl Action {
                 Self::Train(stage, resume)
             }
             "evaluate" => Self::Evaluate,
-            "sample" => {
-                let latex = args.next().context(SAMPLE_USAGE)?;
-                match latex.to_str().context("LaTeX must be valid UTF-8")? {
-                    "-h" | "--help" => Self::Help(SAMPLE_USAGE),
-                    value if value.trim().is_empty() => bail!("LaTeX is empty\n\n{SAMPLE_USAGE}"),
-                    value => Self::Sample(value.to_owned()),
-                }
-            }
+            "sample" => return Self::parse_sample(args),
             "-h" | "--help" => Self::Help(USAGE),
             _ => bail!("unknown action {name:?}\n\n{USAGE}"),
         };
-        let usage = if name == "sample" {
-            SAMPLE_USAGE
-        } else {
-            USAGE
-        };
-        ensure!(args.next().is_none(), "unexpected argument\n\n{usage}");
+        ensure!(args.next().is_none(), "unexpected argument\n\n{USAGE}");
         Ok(action)
     }
+
+    fn parse_sample(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let mut latex = None;
+        let mut request = SampleRequest::default();
+        let mut options = true;
+        while let Some(arg) = args.next() {
+            let arg = arg
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("LaTeX and option names must be valid UTF-8"))?;
+            if options && matches!(arg.as_str(), "-h" | "--help") {
+                return Ok(Self::Help(SAMPLE_USAGE));
+            }
+            if options && arg == "--" {
+                options = false;
+                continue;
+            }
+            if options && arg.starts_with("--") {
+                let (flag, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+                let mut value = || {
+                    inline
+                        .map(OsString::from)
+                        .or_else(|| args.next())
+                        .filter(|value| {
+                            !value.is_empty()
+                                && (inline.is_some() || !value.as_encoded_bytes().starts_with(b"--"))
+                        })
+                        .with_context(|| format!("{flag} requires a value"))
+                };
+                match flag {
+                    "--checkpoint" => request.checkpoint = Some(value()?.into()),
+                    "--svg" => request.svg = Some(value()?.into()),
+                    "--json" => request.json = Some(value()?.into()),
+                    "--seed" => request.seed = Some(sample_number(flag, value()?)?),
+                    "--steps" => request.steps = sample_number(flag, value()?)?,
+                    "--points" => request.points = Some(sample_number(flag, value()?)?),
+                    "--guidance" => request.guidance = sample_number(flag, value()?)?,
+                    "--length-variation" => request.length_variation = sample_number(flag, value()?)?,
+                    "--pen-threshold" => request.pen_threshold = sample_number(flag, value()?)?,
+                    "--padding" => request.padding = sample_number(flag, value()?)?,
+                    "--pen-width" => request.pen_width = sample_number(flag, value()?)?,
+                    _ => bail!("unknown sample option {flag:?}\n\n{SAMPLE_USAGE}"),
+                }
+            } else {
+                ensure!(
+                    latex.is_none(),
+                    "pass one quoted LaTeX formula\n\n{SAMPLE_USAGE}"
+                );
+                ensure!(!arg.trim().is_empty(), "LaTeX is empty\n\n{SAMPLE_USAGE}");
+                latex = Some(arg);
+            }
+        }
+        Ok(Self::Sample(latex.context(SAMPLE_USAGE)?, request))
+    }
+}
+
+fn sample_number<T: FromStr>(flag: &str, value: OsString) -> Result<T> {
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .with_context(|| format!("{flag} has an invalid number {value:?}"))
 }
 
 fn run() -> Result<()> {
@@ -115,7 +180,7 @@ fn run() -> Result<()> {
         }
         Action::Train(stage, resume) => training::train(&settings, stage, resume)?,
         Action::Evaluate => training::evaluate(&settings)?,
-        Action::Sample(latex) => training::sample(&settings, &latex)?,
+        Action::Sample(latex, request) => training::sample(&settings, &latex, &request)?,
         Action::Help(_) => unreachable!(),
     }
     Ok(())
@@ -140,5 +205,38 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("diffmath: {error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sample_flags_preserve_quoted_latex_and_override_defaults() -> Result<()> {
+        let latex = r"\frac{x + 1}{2}";
+        let args = [
+            "--checkpoint", "weights/latest.ot", "--seed=42", "--steps", "16", latex, "--points",
+            "65", "--guidance", "1.5", "--length-variation", "0", "--pen-threshold", "0.4",
+            "--padding", "0.1", "--pen-width", "0.02", "--svg", "out dir/fraction.svg", "--json",
+            "out dir/fraction.json",
+        ];
+        let Action::Sample(formula, request) = Action::parse("sample", args.into_iter().map(Into::into))? else {
+            panic!("expected a sampling request");
+        };
+        assert_eq!(formula, latex);
+        assert_eq!(request.checkpoint.as_deref(), Some(Path::new("weights/latest.ot")));
+        assert_eq!(request.svg.as_deref(), Some(Path::new("out dir/fraction.svg")));
+        assert_eq!(request.json.as_deref(), Some(Path::new("out dir/fraction.json")));
+        assert_eq!(request.seed, Some(42));
+        assert_eq!(request.steps, 16);
+        assert_eq!(request.points, Some(65));
+        assert_eq!(request.guidance, 1.5);
+        assert_eq!(request.length_variation, 0.);
+        assert_eq!(request.pen_threshold, 0.4);
+        assert_eq!(request.padding, 0.1);
+        assert_eq!(request.pen_width, 0.02);
+        Ok(())
     }
 }

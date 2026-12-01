@@ -72,8 +72,6 @@ pub struct Config {
     pub dit: Dit,
     #[serde(default)]
     pub evaluation: Evaluation,
-    #[serde(default)]
-    pub sampling: Sampling,
 }
 
 impl Config {
@@ -359,40 +357,6 @@ impl Default for Evaluation {
             batch_size: 32,
             max_batches: None,
             seed: 2026,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Sampling {
-    pub checkpoint: PathBuf,
-    pub svg: PathBuf,
-    pub json: Option<PathBuf>,
-    pub seed: Option<u64>,
-    pub steps: i64,
-    pub points: Option<i64>,
-    pub guidance: f64,
-    pub length_variation: f64,
-    pub pen_threshold: f64,
-    pub padding: f64,
-    pub pen_width: f64,
-}
-
-impl Default for Sampling {
-    fn default() -> Self {
-        Self {
-            checkpoint: "runs/dit-default".into(),
-            svg: "runs/dit-default/sample.svg".into(),
-            json: None,
-            seed: None,
-            steps: 32,
-            points: None,
-            guidance: 3.0,
-            length_variation: 0.6,
-            pen_threshold: 0.5,
-            padding: 0.055,
-            pen_width: 0.012,
         }
     }
 }

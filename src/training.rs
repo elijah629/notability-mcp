@@ -991,27 +991,77 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
-    let request = &cfg.sampling;
-    ensure!(request.steps > 0, "sampling.steps must be positive");
+pub struct SampleRequest {
+    pub checkpoint: Option<PathBuf>,
+    pub svg: Option<PathBuf>,
+    pub json: Option<PathBuf>,
+    pub seed: Option<u64>,
+    pub steps: i64,
+    pub points: Option<i64>,
+    pub guidance: f64,
+    pub length_variation: f64,
+    pub pen_threshold: f64,
+    pub padding: f64,
+    pub pen_width: f64,
+}
+
+impl Default for SampleRequest {
+    fn default() -> Self {
+        Self {
+            checkpoint: None,
+            svg: None,
+            json: None,
+            seed: None,
+            steps: 64,
+            points: None,
+            guidance: 2.0,
+            length_variation: 0.6,
+            pen_threshold: 0.5,
+            padding: 0.055,
+            pen_width: 0.012,
+        }
+    }
+}
+
+pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> {
+    let checkpoint = request
+        .checkpoint
+        .as_deref()
+        .unwrap_or_else(|| cfg.dit.training.run(Stage::Dit));
+    let default_svg = last(checkpoint).with_file_name("sample.svg");
+    let svg = request.svg.as_deref().unwrap_or(&default_svg);
+    ensure!(request.steps > 0, "--steps must be positive");
+    ensure!(
+        request.points.is_none_or(|count| count > 0),
+        "--points must be positive"
+    );
     ensure!(
         request.guidance.is_finite() && request.guidance > 0.0,
-        "sampling.guidance must be finite and positive"
+        "--guidance must be finite and positive"
     );
     ensure!(
         request.length_variation.is_finite() && request.length_variation >= 0.0,
-        "sampling.length_variation must be finite and nonnegative"
+        "--length-variation must be finite and nonnegative"
     );
     ensure!(
         request.pen_threshold > 0.0 && request.pen_threshold < 1.0,
-        "sampling.pen_threshold must be in (0, 1)"
+        "--pen-threshold must be in (0, 1)"
     );
     ensure!(
-        request
-            .svg
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg")),
-        "sampling.svg must name an SVG file"
+        request.padding.is_finite() && request.padding > 0.,
+        "--padding must be positive and finite"
+    );
+    ensure!(
+        request.pen_width.is_finite() && request.pen_width > 0.,
+        "--pen-width must be positive and finite"
+    );
+    ensure!(
+        svg.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")),
+        "--svg must name an SVG file"
+    );
+    ensure!(
+        request.json.as_deref() != Some(svg),
+        "--svg and --json must use different paths"
     );
     if let Some(path) = &request.json {
         ensure!(
@@ -1020,13 +1070,9 @@ pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
             path.display()
         );
     }
-    ensure!(
-        request.json.as_ref() != Some(&request.svg),
-        "sampling.svg and sampling.json must be different paths"
-    );
     let rows = relast::parse(latex)?;
     let compute = Compute::new(cfg)?;
-    let mut cp = load(&request.checkpoint, compute.device)?;
+    let mut cp = load(checkpoint, compute.device)?;
     let saved = &cp.manifest;
     ensure!(
         saved.stage == Stage::Dit && saved.step > 0,
@@ -1040,8 +1086,8 @@ pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
     ensure!(
         request
             .points
-            .is_none_or(|count| count > 0 && count as usize <= saved.max_points),
-        "sampling.points must be between 1 and {}",
+            .is_none_or(|count| count as usize <= saved.max_points),
+        "--points must be between 1 and {}",
         saved.max_points
     );
     let vocab: HashMap<_, _> = saved.tokens.iter().cloned().zip(0_i64..).collect();
@@ -1090,7 +1136,7 @@ pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
     let strokes = render::save_sample(
         &points,
         render::Sample {
-            svg: &request.svg,
+            svg,
             raw: request.json.as_deref(),
             threshold: request.pen_threshold,
             seed: options.seed as u64,
@@ -1101,7 +1147,7 @@ pub fn sample(cfg: &Config, latex: &str) -> Result<()> {
     )?;
     println!(
         "Saved {strokes} strokes to {}  seed {}",
-        request.svg.display(),
+        svg.display(),
         options.seed as u64
     );
     Ok(())

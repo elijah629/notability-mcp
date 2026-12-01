@@ -94,8 +94,8 @@ symbol_weight = 0.05
 run = "runs/dit-structural"
 ```
 
-Point both `evaluation.checkpoint` and `sampling.checkpoint` at
-`runs/dit-structural`. Run `nix run .#pipeline -- train_dit`. Pass
+Point `evaluation.checkpoint` at `runs/dit-structural`. Sampling uses the
+configured DiT training run by default. Run `nix run .#pipeline -- train_dit`. Pass
 `--resume` to continue after the first run has saved a checkpoint. Do not retrain the
 VAE or overwrite the previous DiT checkpoint. Alignment is a normalized-position
 interpolation because symbol-to-stroke durations are not explicitly annotated;
@@ -121,8 +121,10 @@ DiT training uses the frozen VAE recognizer to score symbol identities in predic
 ```sh
 nix run .#pipeline -- evaluate
 nix run .#pipeline -- sample '\frac{x^2+1}{\sqrt{y}}'
+nix run .#pipeline -- sample '\frac{1}{2}' --seed 2026 --steps 64 --guidance 2 --svg fraction.svg --json fraction.json
+nix run .#pipeline -- sample --help
 ```
 
-Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Each successful sample replaces the SVG at `sampling.svg` and draws a fresh random seed unless configured. If `sampling.json` is enabled, use a fresh JSON filename for each run. Compare generated formulas separately from held-out losses.
+Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Use `--checkpoint` to select a different run directory or checkpoint file. By default, the sampler draws a random seed and writes or replaces `sample.svg` beside the checkpoint. Use a fresh filename with `--json` to also export stroke data. Compare generated formulas separately from held-out losses.
 
 The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices, AdamW to DiT auxiliary parameters, and RMSprop to VAE auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)

@@ -129,17 +129,3 @@ split = "valid"
 batch_size = 16
 # max_batches = 32
 seed = 2026
-
-[sampling]
-checkpoint = "runs/dit-relast-rope-w512-l16-b128"
-svg = "runs/dit-relast-rope-w512-l16-b128/sample.svg"
-# json = "runs/dit-relast-rope-w512-l16-b128/sample.json"
-# seed = 2026
-# points = 65
-
-steps = 64
-guidance = 1.0
-length_variation = 0.6
-pen_threshold = 0.5
-padding = 0.055
-pen_width = 0.012
