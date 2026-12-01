@@ -38,6 +38,14 @@ Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each 
 
 The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
 
+To export a DiffMath `.ot` checkpoint for use by another tensor runtime, pass the checkpoint file or run directory and a new SafeTensors path.
+
+```sh
+nix run .#pipeline -- convert_checkpoint runs/dit-relast-rope-w512-l16-b128 runs/dit-import.safetensors
+```
+
+The CPU converter exports the model, optimizer tensors, manifest, and any embedded VAE and latent statistics. It preserves names, shapes, and dtypes and publishes the export atomically. The current `--resume` commands continue to read `.ot` checkpoints.
+
 Set `quiet = true` under `[vae.training]` or `[dit.training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
 To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.

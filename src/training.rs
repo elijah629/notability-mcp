@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -84,6 +84,11 @@ fn load(path: &Path, device: Device) -> Result<Checkpoint> {
     let encoded = tensors
         .remove("manifest")
         .context("checkpoint has no manifest")?;
+    let manifest = decode_manifest(&encoded)?;
+    Ok(Checkpoint { manifest, tensors })
+}
+
+fn decode_manifest(encoded: &Tensor) -> Result<Manifest> {
     let bytes = Vec::<u8>::try_from(&encoded.to_device(Device::Cpu))?;
     let manifest: Manifest = serde_json::from_slice(&bytes).context("read checkpoint manifest")?;
     ensure!(
@@ -91,7 +96,43 @@ fn load(path: &Path, device: Device) -> Result<Checkpoint> {
         "unsupported Rust checkpoint version"
     );
     manifest.model.validate()?;
-    Ok(Checkpoint { manifest, tensors })
+    Ok(manifest)
+}
+
+pub fn convert_checkpoint(source: &Path, destination: &Path) -> Result<()> {
+    let source = last(source);
+    let tensors = Tensor::load_multi_with_device(&source, Device::Cpu)
+        .with_context(|| format!("read checkpoint {}", source.display()))?;
+    let names: HashSet<_> = tensors.iter().map(|(name, _)| name).collect();
+    ensure!(names.len() == tensors.len(), "checkpoint contains duplicate names");
+    let (_, encoded) = tensors
+        .iter()
+        .find(|(name, _)| name == "manifest")
+        .context("checkpoint has no manifest")?;
+    let manifest = decode_manifest(encoded)?;
+    let tensors: Vec<_> = tensors
+        .into_iter()
+        .map(|(name, tensor)| Ok((name, tensor.f_contiguous()?)))
+        .collect::<Result<_>>()?;
+
+    let directory = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::NamedTempFile::new_in(directory)?;
+    Tensor::write_safetensors(&tensors, temporary.path())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(destination)
+        .with_context(|| format!("publish {}", destination.display()))?;
+    File::open(directory)?.sync_all()?;
+    println!(
+        "Converted step {} ({} tensors) to {}",
+        manifest.step,
+        tensors.len(),
+        destination.display()
+    );
+    Ok(())
 }
 
 fn restore(vs: &nn::VarStore, tensors: &mut HashMap<String, Tensor>, prefix: &str) -> Result<()> {
@@ -1278,6 +1319,21 @@ mod tests {
         assert!(saved.manifest.model.dit_rope);
         assert!(saved.tensors.contains_key("model.position.weight"));
         assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
+
+        let source = cfg.dit.training.run(Stage::Dit);
+        let portable = root.join("dit.safetensors");
+        convert_checkpoint(source, &portable)?;
+        let legacy: HashMap<_, _> =
+            Tensor::load_multi_with_device(last(source), Device::Cpu)?.into_iter().collect();
+        let exported = Tensor::read_safetensors(&portable)?;
+        assert_eq!(exported.len(), legacy.len());
+        for (name, value) in exported {
+            let reference = &legacy[&name];
+            assert_eq!(value.kind(), reference.kind(), "{name}");
+            assert_eq!(value.size(), reference.size(), "{name}");
+            assert!(value.equal(reference), "{name}");
+        }
+        assert!(convert_checkpoint(source, &portable).is_err());
 
         cfg.dit.vae_checkpoint = None;
         cfg.dit.training.run = Some(root.join("dit-uninterrupted"));
