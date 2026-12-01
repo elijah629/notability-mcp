@@ -1,4 +1,5 @@
 mod cache;
+mod checkpoint;
 mod config;
 mod corpus;
 mod model;
@@ -9,7 +10,7 @@ mod run_log;
 mod runtime;
 mod training;
 
-use std::{ffi::OsString, path::PathBuf, str::FromStr};
+use std::{ffi::OsString, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use config::{Config, Stage};
@@ -23,7 +24,6 @@ Usage: nix run .#pipeline -- <action>
   inspect    Show database statistics
   train_vae [--resume]  Train the trajectory autoencoder
   train_dit [--resume]  Train the latent diffusion model
-  convert_checkpoint <source> <destination.safetensors>  Export model and training state
   evaluate   Measure held-out losses
   sample '<latex>' [options]  Generate SVG ink from LaTeX
 
@@ -50,7 +50,6 @@ enum Action {
     Prepare,
     Inspect,
     Train(Stage, bool),
-    ConvertCheckpoint(PathBuf, PathBuf),
     Evaluate,
     Sample(String, SampleRequest),
     Help(&'static str),
@@ -76,13 +75,6 @@ impl Action {
                 Self::Train(stage, resume)
             }
             "evaluate" => Self::Evaluate,
-            "convert_checkpoint" => {
-                let usage = "Usage: nix run .#pipeline -- convert_checkpoint <source> <destination.safetensors>";
-                let source = args.next().context(usage)?.into();
-                let destination = PathBuf::from(args.next().context(usage)?);
-                ensure!(destination.extension().is_some_and(|ext| ext == "safetensors"), "{usage}");
-                Self::ConvertCheckpoint(source, destination)
-            }
             "sample" => return Self::parse_sample(args),
             "-h" | "--help" => Self::Help(USAGE),
             _ => bail!("unknown action {name:?}\n\n{USAGE}"),
@@ -163,9 +155,6 @@ fn run() -> Result<()> {
             println!("{usage}");
             return Ok(());
         }
-        Action::ConvertCheckpoint(source, destination) => {
-            return training::convert_checkpoint(source, destination);
-        }
         _ => {}
     }
     let settings = Config::read()?;
@@ -190,13 +179,13 @@ fn run() -> Result<()> {
             println!(
                 "{}  ({} visible)",
                 gpu.description(),
-                tch::Cuda::device_count()
+                gpu.visible
             );
         }
         Action::Train(stage, resume) => training::train(&settings, stage, resume)?,
         Action::Evaluate => training::evaluate(&settings)?,
         Action::Sample(latex, request) => training::sample(&settings, &latex, &request)?,
-        Action::Help(_) | Action::ConvertCheckpoint(..) => unreachable!(),
+        Action::Help(_) => unreachable!(),
     }
     Ok(())
 }

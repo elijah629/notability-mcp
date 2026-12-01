@@ -1,75 +1,24 @@
-//! Muon for hidden matrices; AdamW for DiT auxiliary parameters, RMSprop for VAE.
-
-use std::{
-    collections::{BTreeMap, HashMap},
-    ffi::{c_char, c_void},
-};
+//! Muon for hidden matrices, AdamW for DiT auxiliary parameters, and RMSprop for VAE.
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use burn::{
+    optim::{
+        AdamW, AdamWConfig, AdamWState, AdaptiveMomentumState, CenteredState, Muon, MuonConfig,
+        Optimizer as BurnOptimizer, RecordState, RmsProp, RmsPropConfig, RmsPropMomentumState,
+        RmsPropState, SquareAvgState, StateSink,
+        momentum::{Momentum, MomentumConfig, MomentumState},
+    },
+    prelude::*,
+    tensor::{FloatDType, Gradients},
+};
+use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
-use tch::{COptimizer, Kind, Tensor, nn, no_grad};
 
-use crate::runtime::torch_result;
-
-unsafe extern "C" {
-    fn diffmath_gradient_norm(
-        gradients: *const *const c_void, size: usize, norm: *mut f64,
-    ) -> *const c_char;
-    fn diffmath_optimizer_writeback(
-        updates: *const OptimizerUpdate, size: usize, decay: f64,
-    ) -> *const c_char;
-}
-
-#[repr(C)]
-struct OptimizerUpdate {
-    value: *const c_void,
-    momentum: *const c_void,
-    next_momentum: *const c_void,
-    delta: *const c_void,
-    square_avg: *const c_void,
-    next_square_avg: *const c_void,
-}
-
-fn tensor_pointers<'a>(tensors: impl IntoIterator<Item = &'a Tensor>) -> Vec<*const c_void> {
-    tensors.into_iter().map(|tensor| tensor.as_ptr().cast()).collect()
-}
-
-fn writeback(
-    parameters: &[(&mut Parameter, Tensor)],
-    momentum: &[Tensor],
-    delta: &[Tensor],
-    square_avg: Option<&[Tensor]>,
-    decay: f64,
-) -> Result<()> {
-    let updates: Vec<_> = parameters.iter().enumerate().map(|(i, (parameter, _))| {
-        let (square_avg, next_square_avg) = match square_avg {
-            Some(next) => (
-                parameter.square_avg.as_ref().expect("optimizer second moment").as_ptr().cast(),
-                next[i].as_ptr().cast(),
-            ),
-            None => (std::ptr::null(), std::ptr::null()),
-        };
-        OptimizerUpdate {
-            value: parameter.value.as_ptr().cast(),
-            momentum: parameter.momentum.as_ptr().cast(),
-            next_momentum: momentum[i].as_ptr().cast(),
-            delta: delta[i].as_ptr().cast(),
-            square_avg,
-            next_square_avg,
-        }
-    }).collect();
-    // All tensor handles and the array remain alive during the call.
-    unsafe { torch_result(diffmath_optimizer_writeback(updates.as_ptr(), updates.len(), decay)) }
-        .context("apply batched optimizer updates")
-}
-
-fn split_updates(flat: &Tensor, lengths: &[i64], parameters: &[(&mut Parameter, Tensor)]) -> Result<Vec<Tensor>> {
-    flat.f_split_with_sizes(lengths, 0)?.into_iter().zip(parameters)
-        .map(|(update, (parameter, _))| Ok(update.f_view(parameter.value.size().as_slice())?))
-        .collect()
-}
-
-/// Opt-in DiT cosine extension. The anchor is resolved at resume and saved
+use crate::{
+    checkpoint::{Entry, Parameters, flat},
+    model::is_auxiliary,
+};
 /// in the manifest so normal subsequent resumes retain the same schedule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,9 +144,15 @@ impl OptimizerConfig {
                 "resume requires the active decay_extension settings; do not remove them"
             ),
             (previous, Some(request)) => {
-                ensure!(request.anchor.is_none(), "decay_extension.anchor is checkpoint-managed");
+                ensure!(
+                    request.anchor.is_none(),
+                    "decay_extension.anchor is checkpoint-managed"
+                );
                 if let Some(previous) = previous {
-                    ensure!(previous.anchor.is_some(), "checkpoint is missing its decay extension anchor");
+                    ensure!(
+                        previous.anchor.is_some(),
+                        "checkpoint is missing its decay extension anchor"
+                    );
                     if previous.end_step == request.end_step
                         && previous.min_lr_factor == request.min_lr_factor
                     {
@@ -219,7 +174,10 @@ impl OptimizerConfig {
                 resolved.decay_extension = Some(DecayExtension {
                     end_step: request.end_step,
                     min_lr_factor: request.min_lr_factor,
-                    anchor: Some(DecayAnchor { step: anchor_step, factor }),
+                    anchor: Some(DecayAnchor {
+                        step: anchor_step,
+                        factor,
+                    }),
                 });
             }
         }
@@ -233,7 +191,10 @@ impl OptimizerConfig {
         let mut resolved = self.clone();
         if let Some(extension) = &mut resolved.decay_extension {
             ensure!(adamw, "decay_extension is only supported for DiT");
-            ensure!(extension.anchor.is_none(), "decay_extension.anchor is checkpoint-managed");
+            ensure!(
+                extension.anchor.is_none(),
+                "decay_extension.anchor is checkpoint-managed"
+            );
             extension.anchor = Some(DecayAnchor {
                 step: self.dit_warmup_steps,
                 factor: 1.,
@@ -316,184 +277,12 @@ impl OptimizerConfig {
     }
 }
 
-struct Parameter {
-    name: String,
-    value: Tensor,
-    momentum: Tensor,
-    square_avg: Option<Tensor>,
-    updates: i64,
-}
-
-impl Parameter {
-    fn new(name: String, value: Tensor, use_muon: bool) -> Self {
-        let momentum = value.zeros_like();
-        let square_avg = (!use_muon).then(|| value.zeros_like());
-        Self {
-            name,
-            value,
-            momentum,
-            square_avg,
-            updates: 0,
-        }
-    }
-}
-
-pub struct Optimizer {
-    config: OptimizerConfig,
-    adamw: bool,
-    muon: BTreeMap<(i64, i64), Vec<Parameter>>,
-    aux: Vec<Parameter>,
-    // Only use LibTorch's optimizer to clear gradients with set_to_none semantics.
-    clear_gradients: COptimizer,
-}
-
-pub enum OptimizerPhase {
-    GradNorm,
-    Muon,
-    Auxiliary,
-}
-
-impl Optimizer {
-    pub fn new(
-        variables: &nn::VarStore,
-        config: OptimizerConfig,
-        adamw: bool,
-        auxiliary: impl Fn(&str) -> bool,
-    ) -> Result<Self> {
-        config.validate()?;
-        let mut muon = BTreeMap::<_, Vec<_>>::new();
-        let mut aux = Vec::new();
-        let mut clear_gradients = COptimizer::sgd(0.0, 0.0, 0.0, 0.0, false)?;
-        let mut variables: Vec<_> = variables.variables().into_iter().collect();
-        variables.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        for (name, value) in variables {
-            if !value.requires_grad() {
-                continue;
-            }
-            clear_gradients.add_parameters(&value, 0)?;
-            match value.size().as_slice() {
-                [rows, columns] if !auxiliary(&name) => {
-                    muon.entry((*rows, *columns))
-                        .or_default()
-                        .push(Parameter::new(name, value, true));
-                }
-                _ => aux.push(Parameter::new(name, value, false)),
-            }
-        }
-        ensure!(
-            !muon.is_empty() && !aux.is_empty(),
-            "expected both Muon and auxiliary parameters"
-        );
-        Ok(Self {
-            config,
-            adamw,
-            muon,
-            aux,
-            clear_gradients,
-        })
-    }
-
-    pub fn zero_grad(&self) -> Result<()> {
-        Ok(self.clear_gradients.zero_grad()?)
-    }
-
-    pub fn step(&mut self, step: usize, mut finish: impl FnMut(OptimizerPhase)) -> Result<f64> {
-        no_grad(|| {
-            let gradients: Vec<_> = self
-                .parameters()
-                .filter_map(|parameter| {
-                    let grad = parameter.value.grad();
-                    grad.defined().then(|| grad.flatten(0, -1))
-                })
-                .collect();
-            ensure!(!gradients.is_empty(), "backward pass produced no gradients");
-            let pointers = tensor_pointers(&gradients);
-            let mut norm = 0.;
-            // The tensors and pointer array stay alive for the call.
-            unsafe { torch_result(diffmath_gradient_norm(pointers.as_ptr(), pointers.len(), &mut norm)) }
-                .context("compute global gradient norm")?;
-            ensure!(
-                norm.is_finite(),
-                "non-finite gradient norm at step {}",
-                step + 1
-            );
-            let coefficient = (self.config.max_grad_norm / (norm + 1e-6)).min(1.0);
-            let multiplier = lr_multiplier(&self.config, self.adamw, step);
-            let muon_lr = multiplier * self.config.muon_lr;
-            let aux_lr = multiplier * if self.adamw {
-                self.config.adamw_lr
-            } else {
-                self.config.aux_lr
-            };
-            finish(OptimizerPhase::GradNorm);
-            for (&shape, group) in &mut self.muon {
-                step_muon(group, shape, &self.config, muon_lr, coefficient)?;
-            }
-            finish(OptimizerPhase::Muon);
-            if self.adamw {
-                step_adamw(&mut self.aux, &self.config, aux_lr, coefficient)?;
-            } else {
-                step_rmsprop(&mut self.aux, &self.config, aux_lr, coefficient)?;
-            }
-            finish(OptimizerPhase::Auxiliary);
-            Ok(norm)
-        })
-    }
-
-    pub fn state(&self) -> Vec<(String, Tensor)> {
-        let mut values = Vec::new();
-        for parameter in self.parameters() {
-            values.push((
-                state_key(&parameter.name, "momentum"),
-                parameter.momentum.shallow_clone(),
-            ));
-            if let Some(square_avg) = &parameter.square_avg {
-                values.push((
-                    state_key(&parameter.name, "square_avg"),
-                    square_avg.shallow_clone(),
-                ));
-                if self.adamw {
-                    values.push((
-                        state_key(&parameter.name, "updates"),
-                        Tensor::from_slice(&[parameter.updates]).to_device(parameter.value.device()),
-                    ));
-                }
-            }
-        }
-        values
-    }
-
-    pub fn restore(&mut self, values: &mut HashMap<String, Tensor>) -> Result<()> {
-        for parameter in self.muon.values_mut().flatten().chain(self.aux.iter_mut()) {
-            restore_tensor(values, &parameter.name, "momentum", &mut parameter.momentum)?;
-            if let Some(square_avg) = &mut parameter.square_avg {
-                restore_tensor(values, &parameter.name, "square_avg", square_avg)?;
-                if self.adamw {
-                    let key = state_key(&parameter.name, "updates");
-                    let updates = values.remove(&key)
-                        .with_context(|| format!("checkpoint missing {key}"))?;
-                    ensure!(updates.size() == [1] && updates.kind() == Kind::Int64,
-                        "invalid AdamW update counter {key}");
-                    parameter.updates = updates.int64_value(&[0]);
-                    ensure!(parameter.updates >= 0, "negative AdamW update counter {key}");
-                }
-            }
-        }
-        ensure!(
-            !values.keys().any(|key| key.starts_with("optimizer.")),
-            "checkpoint contains optimizer state for unknown parameters"
-        );
-        Ok(())
-    }
-
-    fn parameters(&self) -> impl Iterator<Item = &Parameter> {
-        self.muon.values().flatten().chain(&self.aux)
-    }
-}
-
-// Step is zero-based; warmup and decay use completed-update counts.
 fn lr_multiplier(config: &OptimizerConfig, adamw: bool, step: usize) -> f64 {
-    let warmup = if adamw { config.dit_warmup_steps } else { config.warmup_steps };
+    let warmup = if adamw {
+        config.dit_warmup_steps
+    } else {
+        config.warmup_steps
+    };
     let update = step.saturating_add(1);
     if update <= warmup {
         let progress = update as f64 / warmup.max(1) as f64;
@@ -504,10 +293,12 @@ fn lr_multiplier(config: &OptimizerConfig, adamw: bool, step: usize) -> f64 {
             if let Some(anchor) = &extension.anchor {
                 if update >= anchor.step {
                     let progress = ((update - anchor.step) as f64
-                        / (extension.end_step - anchor.step) as f64).min(1.);
+                        / (extension.end_step - anchor.step) as f64)
+                        .min(1.);
                     return extension.min_lr_factor
                         + (anchor.factor - extension.min_lr_factor)
-                            * 0.5 * (1. + (std::f64::consts::PI * progress).cos());
+                            * 0.5
+                            * (1. + (std::f64::consts::PI * progress).cos());
                 }
             }
         }
@@ -516,300 +307,293 @@ fn lr_multiplier(config: &OptimizerConfig, adamw: bool, step: usize) -> f64 {
         return 1.;
     }
     let progress = ((update - warmup) as f64 / (config.decay_steps - warmup) as f64).min(1.);
-    config.min_lr_factor + (1. - config.min_lr_factor) *
-        0.5 * (1. + (std::f64::consts::PI * progress).cos())
+    config.min_lr_factor
+        + (1. - config.min_lr_factor) * 0.5 * (1. + (std::f64::consts::PI * progress).cos())
 }
 
 fn state_key(name: &str, state: &str) -> String {
     format!("optimizer.{state}.{name}")
 }
 
-fn restore_tensor(
-    values: &mut HashMap<String, Tensor>,
-    name: &str,
-    state: &str,
-    destination: &mut Tensor,
-) -> Result<()> {
-    let key = state_key(name, state);
-    let source = values
-        .remove(&key)
-        .with_context(|| format!("checkpoint missing {key}"))?;
-    ensure!(
-        source.size() == destination.size() && source.kind() == destination.kind(),
-        "checkpoint tensor {key} has an incompatible shape or dtype"
-    );
-    Ok(destination.f_copy_(&source)?)
+enum State {
+    Muon(MomentumState<2>),
+    AdamW(AdamWState<1>),
+    RmsProp(RmsPropState<1>),
 }
 
-fn active(parameters: &mut [Parameter]) -> Vec<(&mut Parameter, Tensor)> {
-    parameters
-        .iter_mut()
-        .filter_map(|parameter| {
-            let grad = parameter.value.grad();
-            grad.defined().then_some((parameter, grad))
+pub struct Optimizer {
+    states: BTreeMap<String, State>,
+    pub config: OptimizerConfig,
+    adamw: bool,
+    muon: Muon,
+    muon_momentum: Momentum,
+    adamw_matrix: AdamW,
+    adamw_vector: AdamW,
+    rmsprop: RmsProp,
+}
+
+fn uses_muon(name: &str, shape: &[usize], adamw: bool) -> bool {
+    shape.len() == 2 && !is_auxiliary(name) && !(adamw && name == "input.weight")
+}
+
+impl Optimizer {
+    pub fn new(
+        p: &Parameters<'_>,
+        config: OptimizerConfig,
+        adamw: bool,
+        archive: Option<&SafeTensors<'_>>,
+    ) -> Result<Self> {
+        let mut states = BTreeMap::new();
+        for (name, param) in p.values.borrow().iter() {
+            let device = param.value.device().without_autodiff();
+            let load = |slot| -> Result<Tensor<1>> {
+                match archive {
+                    Some(archive) => flat(archive, &state_key(name, slot), &param.shape, &device),
+                    None => Ok(Tensor::zeros(param.value.dims(), &device)),
+                }
+            };
+            let momentum = load("momentum")?;
+            let state = if uses_muon(name, &param.shape, adamw) {
+                State::Muon(MomentumState::new(
+                    momentum.reshape([param.shape[0], param.shape[1]]),
+                ))
+            } else if adamw {
+                let updates = match archive {
+                    Some(archive) => {
+                        let key = state_key(name, "updates");
+                        let view = archive
+                            .tensor(&key)
+                            .with_context(|| format!("read {key}"))?;
+                        ensure!(
+                            view.shape() == [1] && view.dtype() == Dtype::I64,
+                            "invalid counter {key}"
+                        );
+                        usize::try_from(i64::from_le_bytes(view.data().try_into()?))
+                            .with_context(|| format!("invalid counter {key}"))?
+                    }
+                    None => 0,
+                };
+                State::AdamW(AdamWState::new(AdaptiveMomentumState::new(
+                    updates,
+                    momentum,
+                    load("square_avg")?,
+                )))
+            } else {
+                let average = load("square_avg")?;
+                let momentum =
+                    (config.rmsprop_momentum > 0.).then(|| RmsPropMomentumState::new(momentum));
+                State::RmsProp(RmsPropState::new(
+                    SquareAvgState::new(average.clone()),
+                    CenteredState::new(None, average),
+                    momentum,
+                ))
+            };
+            states.insert(name.clone(), state);
+        }
+
+        let [a, b, c] = config.muon_ns_coefficients;
+        // Keep the checkpoint's FP32 EMA convention before Burn's orthogonalization.
+        let muon_momentum = Momentum::new(
+            &MomentumConfig::new()
+                .with_momentum(config.muon_momentum)
+                .with_dampening(config.muon_momentum),
+        );
+        let muon = MuonConfig::new()
+            .with_momentum(MomentumConfig::new().with_momentum(0.).with_dampening(0.))
+            .with_ns_coefficients((a as f32, b as f32, c as f32))
+            .with_ns_steps(config.muon_ns_steps)
+            .with_epsilon(config.muon_epsilon as f32)
+            .build();
+        let adamw_config = AdamWConfig::new()
+            .with_beta_1(config.adamw_beta1 as f32)
+            .with_beta_2(config.adamw_beta2 as f32)
+            .with_epsilon(config.adamw_epsilon as f32);
+        let adamw_matrix = adamw_config
+            .clone()
+            .with_weight_decay(config.adamw_weight_decay as f32)
+            .build();
+        let adamw_vector = adamw_config.with_weight_decay(0.).build();
+        let rmsprop = RmsPropConfig::new()
+            .with_alpha(config.rmsprop_alpha as f32)
+            .with_momentum(config.rmsprop_momentum as f32)
+            .with_epsilon(config.rmsprop_epsilon as f32)
+            .build();
+        Ok(Self {
+            states,
+            config,
+            adamw,
+            muon,
+            muon_momentum,
+            adamw_matrix,
+            adamw_vector,
+            rmsprop,
         })
-        .collect()
-}
-
-fn step_muon(
-    parameters: &mut [Parameter],
-    (rows, columns): (i64, i64),
-    config: &OptimizerConfig,
-    lr: f64,
-    clip: f64,
-) -> Result<()> {
-    let parameters = active(parameters);
-    if parameters.is_empty() {
-        return Ok(());
-    }
-    let gradients: Vec<_> = parameters.iter().map(|(_, grad)| grad).collect();
-    let gradients = Tensor::f_stack(&gradients, 0)?.f_mul_scalar(clip)?;
-    let buffers: Vec<_> = parameters
-        .iter()
-        .map(|(parameter, _)| &parameter.momentum)
-        .collect();
-    let buffers = Tensor::f_stack(&buffers, 0)?.f_lerp(&gradients, 1.0 - config.muon_momentum)?;
-    let update = if config.muon_nesterov {
-        gradients.f_lerp(&buffers, config.muon_momentum)?
-    } else {
-        buffers.shallow_clone()
-    };
-
-    // With rows <= columns the Gram matrix has the smaller dimension. Batch
-    // matrices of equal shape without sharing their norms or polynomial terms.
-    let transposed = rows > columns;
-    let update = if transposed {
-        update.f_transpose(1, 2)?
-    } else {
-        update
-    };
-    let kind = if config.muon_bf16 {
-        Kind::BFloat16
-    } else {
-        Kind::Float
-    };
-    let update = update.f_to_kind(kind)?;
-    let norm = update
-        .f_norm_scalaropt_dim(2.0, [1, 2], true)?
-        .f_clamp_min(config.muon_epsilon)?;
-    let mut update = update.f_div(&norm)?;
-    let [a, b, c] = config.muon_ns_coefficients;
-    for _ in 0..config.muon_ns_steps {
-        let gram = update.f_bmm(&update.f_transpose(1, 2)?)?;
-        let polynomial = gram.f_baddbmm(&gram, &gram, b, c)?;
-        update = update.f_baddbmm(&polynomial, &update, a, 1.0)?;
-    }
-    let update = if transposed {
-        update.f_transpose(1, 2)?
-    } else {
-        update
-    };
-
-    let shape_scale = (rows as f64 / columns as f64).max(1.0).sqrt();
-    let delta = update
-        .f_to_kind(gradients.kind())?
-        .f_mul_scalar(lr * shape_scale)?;
-    let decay = 1.0 - lr * config.muon_weight_decay;
-    writeback(&parameters, &buffers.f_unbind(0)?, &delta.f_contiguous()?.f_unbind(0)?, None, decay)
-}
-
-fn step_rmsprop(
-    parameters: &mut [Parameter],
-    config: &OptimizerConfig,
-    lr: f64,
-    clip: f64,
-) -> Result<()> {
-    let parameters = active(parameters);
-    if parameters.is_empty() {
-        return Ok(());
-    }
-    let lengths: Vec<i64> = parameters
-        .iter()
-        .map(|(_, grad)| grad.numel() as i64)
-        .collect();
-    let flat = |get: for<'a> fn(&'a Parameter, &'a Tensor) -> &'a Tensor| -> Result<Tensor> {
-        let views = parameters
-            .iter()
-            .map(|(parameter, grad)| get(parameter, grad).f_flatten(0, -1))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Tensor::f_cat(&views, 0)?)
-    };
-    let gradient = flat(|_, grad| grad)?.f_mul_scalar(clip)?;
-    let avg = flat(|parameter, _| parameter.square_avg.as_ref().expect("RMSprop state"))?;
-    let squared = gradient
-        .f_square()?
-        .f_mul_scalar(1.0 - config.rmsprop_alpha)?;
-    let avg = avg.f_mul_scalar(config.rmsprop_alpha)?.f_add(&squared)?;
-    let normalized = gradient.f_div(&avg.f_sqrt()?.f_add_scalar(config.rmsprop_epsilon)?)?;
-    let momentum = flat(|parameter, _| &parameter.momentum)?
-        .f_mul_scalar(config.rmsprop_momentum)?
-        .f_add(&normalized)?;
-    let delta = momentum.f_mul_scalar(lr)?;
-
-    writeback(
-        &parameters,
-        &split_updates(&momentum, &lengths, &parameters)?,
-        &split_updates(&delta, &lengths, &parameters)?,
-        Some(&split_updates(&avg, &lengths, &parameters)?),
-        1.,
-    )
-}
-
-/// Batch AdamW by update count and decay policy. This preserves per-parameter
-/// bias correction when a parameter has no gradient on some training steps.
-fn step_adamw(
-    parameters: &mut [Parameter],
-    config: &OptimizerConfig,
-    lr: f64,
-    clip: f64,
-) -> Result<()> {
-    let mut groups = BTreeMap::<(i64, bool), Vec<(&mut Parameter, Tensor)>>::new();
-    for (parameter, grad) in active(parameters) {
-        parameter.updates += 1;
-        let decay = parameter.value.dim() >= 2;
-        groups.entry((parameter.updates, decay)).or_default().push((parameter, grad));
-    }
-    for ((step, decay), group) in groups {
-        let lengths: Vec<i64> = group.iter().map(|(_, grad)| grad.numel() as i64).collect();
-        let flat = |get: for<'a> fn(&'a Parameter, &'a Tensor) -> &'a Tensor| -> Result<Tensor> {
-            let views = group.iter()
-                .map(|(parameter, grad)| get(parameter, grad).f_flatten(0, -1))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Tensor::f_cat(&views, 0)?)
-        };
-        let gradient = flat(|_, grad| grad)?.f_mul_scalar(clip)?;
-        let momentum = flat(|parameter, _| &parameter.momentum)?
-            .f_lerp(&gradient, 1. - config.adamw_beta1)?;
-        let avg = flat(|parameter, _| parameter.square_avg.as_ref().expect("AdamW state"))?
-            .f_lerp(&gradient.f_square()?, 1. - config.adamw_beta2)?;
-        let correction1 = 1. - config.adamw_beta1.powf(step as f64);
-        let correction2 = 1. - config.adamw_beta2.powf(step as f64);
-        let denominator = avg.f_div_scalar(correction2)?.f_sqrt()?
-            .f_add_scalar(config.adamw_epsilon)?;
-        let delta = momentum.f_div(&denominator)?.f_mul_scalar(lr / correction1)?;
-        writeback(
-            &group,
-            &split_updates(&momentum, &lengths, &group)?,
-            &split_updates(&delta, &lengths, &group)?,
-            Some(&split_updates(&avg, &lengths, &group)?),
-            if decay { 1. - lr * config.adamw_weight_decay } else { 1. },
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tch::Device;
-
-    #[test]
-    fn adamw_bias_correction_and_matrix_only_decay() {
-        let config = OptimizerConfig::default();
-        let matrix = Tensor::ones([1, 1], (Kind::Float, Device::Cpu)).set_requires_grad(true);
-        let scalar = Tensor::ones([1], (Kind::Float, Device::Cpu)).set_requires_grad(true);
-        (&matrix.sum(Kind::Float) * 2. + &scalar.sum(Kind::Float) * 2.).backward();
-        let mut parameters = [
-            Parameter::new("matrix".into(), matrix, false),
-            Parameter::new("scalar".into(), scalar, false),
-        ];
-        no_grad(|| step_adamw(&mut parameters, &config, 0.1, 1.)).unwrap();
-        assert!((parameters[0].value.double_value(&[0, 0]) - 0.899).abs() < 1e-6);
-        assert!((parameters[1].value.double_value(&[0]) - 0.9).abs() < 1e-6);
-        no_grad(|| step_adamw(&mut parameters, &config, 0.1, 1.)).unwrap();
-        assert!((parameters[0].value.double_value(&[0, 0]) - 0.798101).abs() < 1e-6);
-        assert!((parameters[1].value.double_value(&[0]) - 0.8).abs() < 1e-6);
-        assert_eq!(parameters[0].updates, 2);
     }
 
-    #[test]
-    fn extension_preserves_lr_and_survives_serialized_resume() -> Result<()> {
-        let old = OptimizerConfig {
-            dit_warmup_steps: 500,
-            decay_steps: 125_000,
-            ..Default::default()
-        };
-        // Verify old manifests still load without the optional field.
-        let old: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&old)?)?;
-        let mut request = old.clone();
-        request.decay_extension = Some(DecayExtension {
-            end_step: 1_232_000,
-            min_lr_factor: 0.01,
-            anchor: None,
-        });
-        for completed in [250, 67_835, 125_000, 146_320] {
-            let extended = old.resume_config(&request, true, completed)?;
-            let start = completed.max(old.dit_warmup_steps);
-            let old_lr = lr_multiplier(&old, true, start - 1);
-            assert!((lr_multiplier(&extended, true, start - 1) - old_lr).abs() < 1e-12);
-            assert!((lr_multiplier(&extended, true, start) - old_lr).abs() < 1e-9);
-            assert!(lr_multiplier(&extended, true, start) <= old_lr + 1e-12);
-            assert!((lr_multiplier(&extended, true, 1_231_999) - 0.01).abs() < 1e-12);
-            assert!((lr_multiplier(&extended, true, 1_500_000) - 0.01).abs() < 1e-12);
-            let persisted: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&extended)?)?;
-            let resumed = persisted.resume_config(&request, true, 200_000)?;
-            assert_eq!(resumed, extended);
-            assert_eq!(lr_multiplier(&resumed, true, 200_000), lr_multiplier(&extended, true, 200_000));
-            assert!(extended.resume_config(&old, true, 200_000).is_err());
-            let mut bad = request.clone();
-            bad.muon_lr *= 2.;
-            assert!(extended.resume_config(&bad, true, 200_000).is_err());
+    pub fn accumulate(
+        p: &Parameters<'_>,
+        grads: &Gradients,
+        total: &mut BTreeMap<String, Tensor<1>>,
+    ) {
+        for (name, parameter) in p.values.borrow().iter() {
+            if let Some(grad) = parameter.value.grad(grads) {
+                let grad = if let Some(previous) = total.remove(name) {
+                    previous + grad
+                } else {
+                    grad
+                };
+                total.insert(name.clone(), grad);
+            }
         }
-        let fresh = request.fresh_config(true)?;
-        assert_eq!(lr_multiplier(&fresh, true, 499), 1.);
-        assert!((lr_multiplier(&fresh, true, 1_231_999) - 0.01).abs() < 1e-12);
-        assert!(request.fresh_config(false).is_err());
-        Ok(())
     }
 
-    #[test]
-    fn active_extension_can_shorten_from_the_current_rate() -> Result<()> {
-        let original = OptimizerConfig {
-            dit_warmup_steps: 500,
-            decay_steps: 125_000,
-            ..Default::default()
-        };
-        let mut request = original.clone();
-        request.decay_extension = Some(DecayExtension {
-            end_step: 1_232_000,
-            min_lr_factor: 0.01,
-            anchor: None,
-        });
-        let extended = original.resume_config(&request, true, 80_640)?;
-
-        let completed = 105_836;
-        let end_step = completed + 500;
-        let floor = 0.1;
-        request.decay_extension = Some(DecayExtension {
-            end_step,
-            min_lr_factor: floor,
-            anchor: None,
-        });
-        assert!(original.resume_config(&request, true, completed).is_err());
-        assert!(extended.resume_config(&request, true, end_step).is_err());
-        let shortened = extended.resume_config(&request, true, completed)?;
-        let anchor = lr_multiplier(&extended, true, completed - 1);
-        assert!((lr_multiplier(&shortened, true, completed - 1) - anchor).abs() < 1e-12);
-        assert!(lr_multiplier(&shortened, true, completed) <= anchor);
-        assert!(lr_multiplier(&shortened, true, completed + 249) < anchor);
-        for update in [end_step - 1, end_step, end_step + 500] {
-            assert!((lr_multiplier(&shortened, true, update) - floor).abs() < 1e-12);
+    pub fn step(
+        &mut self,
+        p: &Parameters<'_>,
+        gradients: BTreeMap<String, Tensor<1>>,
+        step: usize,
+    ) -> Result<f64> {
+        ensure!(!gradients.is_empty(), "backward pass produced no gradients");
+        let norm = Tensor::cat(
+            gradients
+                .values()
+                .map(|g| g.clone().square().sum())
+                .collect(),
+            0,
+        )
+        .sum()
+        .sqrt()
+        .try_into_scalar::<f32>()? as f64;
+        ensure!(
+            norm.is_finite(),
+            "non-finite gradient norm at step {}",
+            step + 1
+        );
+        let clip = (self.config.max_grad_norm / (norm + 1e-6)).min(1.);
+        let scale = lr_multiplier(&self.config, self.adamw, step);
+        let mut weights = p.values.borrow_mut();
+        for (name, gradient) in gradients {
+            let parameter = weights.get_mut(&name).unwrap();
+            let weight = parameter.value.clone().without_autodiff();
+            let gradient = gradient * clip;
+            let state = self.states.get_mut(&name).unwrap();
+            let value = match state {
+                State::Muon(state) => {
+                    let [rows, columns] = [parameter.shape[0], parameter.shape[1]];
+                    let gradient = gradient.reshape([rows, columns]);
+                    let (average, next) = self
+                        .muon_momentum
+                        .transform(gradient.clone(), Some(state.clone()));
+                    *state = next;
+                    let direction = if self.config.muon_nesterov {
+                        gradient.clone() + (average - gradient) * self.config.muon_momentum
+                    } else {
+                        average
+                    };
+                    let direction = if rows > columns {
+                        direction.transpose()
+                    } else {
+                        direction
+                    };
+                    let dtype = if self.config.muon_bf16 {
+                        FloatDType::BF16
+                    } else {
+                        FloatDType::F32
+                    };
+                    let zero = Tensor::<2>::zeros(direction.dims(), &weight.device()).cast(dtype);
+                    // A wide or square input has unit LR scaling in Burn. Apply the
+                    // original shape scaling and decoupled decay to the FP32 weights.
+                    let (negative_direction, _) =
+                        self.muon.step(1., zero, direction.cast(dtype), None);
+                    let negative_direction = if rows > columns {
+                        negative_direction.transpose()
+                    } else {
+                        negative_direction
+                    };
+                    let lr = self.config.muon_lr * scale;
+                    let shape_scale = (rows as f64 / columns as f64).max(1.).sqrt();
+                    weight * (1. - lr * self.config.muon_weight_decay)
+                        + negative_direction
+                            .cast(FloatDType::F32)
+                            .reshape([rows * columns])
+                            * (lr * shape_scale)
+                }
+                State::AdamW(state) => {
+                    let optimizer = if parameter.shape.len() >= 2 {
+                        &self.adamw_matrix
+                    } else {
+                        &self.adamw_vector
+                    };
+                    let (weight, next) = optimizer.step(
+                        self.config.adamw_lr * scale,
+                        weight,
+                        gradient,
+                        Some(state.clone()),
+                    );
+                    *state = next.expect("AdamW returns its updated moments");
+                    weight
+                }
+                State::RmsProp(state) => {
+                    let (weight, next) = self.rmsprop.step(
+                        self.config.aux_lr * scale,
+                        weight,
+                        gradient,
+                        Some(state.clone()),
+                    );
+                    *state = next.expect("RMSprop returns its updated square average");
+                    weight
+                }
+            };
+            parameter.value = value.autodiff().require_grad();
         }
-        let persisted: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&shortened)?)?;
-        assert_eq!(persisted.resume_config(&request, true, end_step)?, shortened);
-        request.decay_extension.as_mut().unwrap().min_lr_factor = 0.5;
-        assert!(extended.resume_config(&request, true, completed).is_err());
-        Ok(())
+        Ok(norm)
     }
 
-    #[test]
-    fn schedule_preserves_vae_and_reaches_dit_floor() {
-        let config = OptimizerConfig::default();
-        assert_eq!(lr_multiplier(&config, false, 199), 1.);
-        assert_eq!(lr_multiplier(&config, false, 200_000), 1.);
-        assert_eq!(lr_multiplier(&config, true, 999), 1.);
-        assert!((lr_multiplier(&config, true, 75_499) - 0.55).abs() < 1e-10);
-        assert!((lr_multiplier(&config, true, 149_999) - 0.1).abs() < 1e-10);
-        assert!((lr_multiplier(&config, true, 200_000) - 0.1).abs() < 1e-10);
+    pub fn entries(&self, p: &Parameters<'_>) -> Result<Vec<(String, Entry)>> {
+        let mut entries = Vec::new();
+        for (name, parameter) in p.values.borrow().iter() {
+            let pack =
+                |tensor: &Tensor<1>| Entry::float_as(tensor.clone(), parameter.shape.clone());
+            let mut save = |slot, entry| entries.push((state_key(name, slot), entry));
+            match &self.states[name] {
+                State::Muon(state) => {
+                    save(
+                        "momentum",
+                        recorded_tensor(state, "velocity", &parameter.shape)?,
+                    );
+                }
+                State::AdamW(state) => {
+                    save("momentum", pack(&state.momentum.moment_1)?);
+                    save("square_avg", pack(&state.momentum.moment_2)?);
+                    save("updates", Entry::counter(state.momentum.time.try_into()?));
+                }
+                State::RmsProp(state) => {
+                    let momentum = match &state.momentum {
+                        Some(state) => recorded_tensor(state, "buf", &parameter.shape)?,
+                        None => Entry::float_as(
+                            Tensor::<1>::zeros(
+                                parameter.value.dims(),
+                                &parameter.value.device().without_autodiff(),
+                            ),
+                            parameter.shape.clone(),
+                        )?,
+                    };
+                    save("momentum", momentum);
+                    save("square_avg", pack(&state.square_avg.square_avg)?);
+                }
+            }
+        }
+        Ok(entries)
     }
+}
+
+fn recorded_tensor(state: &impl RecordState, name: &str, shape: &[usize]) -> Result<Entry> {
+    let mut sink = StateSink::default();
+    state.state_flatten("", &mut sink);
+    let (_, data) = sink
+        .tensors
+        .into_iter()
+        .find(|(key, _)| key == name)
+        .with_context(|| format!("Burn optimizer state is missing {name}"))?;
+    Entry::float_data(data, shape.to_vec())
 }

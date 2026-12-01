@@ -64,7 +64,7 @@ rmsprop_momentum = 0.9
 rmsprop_epsilon = 1e-8
 
 [dit]
-vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.ot"
+vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.

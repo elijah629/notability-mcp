@@ -1,0 +1,226 @@
+mod denoiser;
+mod graph;
+
+use anyhow::Result;
+use burn::prelude::*;
+
+use crate::checkpoint::{Init, Parameters};
+
+use self::{
+    denoiser::{Denoiser, DenoiserInput, Positions},
+    graph::GraphEncoder,
+};
+use super::{
+    ModelConfig,
+    layers::{indices, sinusoidal},
+};
+
+pub struct MathDit {
+    denoiser: Denoiser,
+    graph: GraphEncoder,
+    null_graph: Tensor<1>,
+    length_weight: f64,
+}
+
+pub struct Inputs {
+    pub clean: Tensor<3>,
+    pub valid: Tensor<2, Bool>,
+    pub tree: Tensor<3, Int>,
+    pub counts: Tensor<1>,
+    pub point_counts: Tensor<1>,
+    pub condition_drop: Tensor<1, Bool>,
+    pub time: Tensor<1>,
+    pub noise: Tensor<3>,
+}
+
+pub struct Loss {
+    pub prediction: Tensor<3>,
+    pub diffusion: Tensor<1>,
+    pub length_nll: Tensor<1>,
+    pub total: Tensor<1>,
+}
+
+pub struct Tables {
+    denoiser: Positions,
+    graph: Tensor<3>,
+    null_mask: Tensor<2, Bool>,
+}
+
+impl MathDit {
+    pub fn diffusion_steps(&self) -> usize {
+        self.denoiser.diffusion_steps()
+    }
+
+    pub fn condition_dropout(&self) -> f64 {
+        self.denoiser.condition_dropout()
+    }
+
+    pub fn load(
+        archive: &Parameters<'_>,
+        config: &ModelConfig,
+        vocabulary: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        Ok(Self {
+            denoiser: Denoiser::load(archive, config, device)?,
+            graph: GraphEncoder::load(archive, config, vocabulary, device)?,
+            null_graph: archive.get("model.null_graph", [config.width as usize], Init::Zero)?,
+            length_weight: config.length_weight,
+        })
+    }
+
+    pub fn tables(&self, input: &Inputs) -> Tables {
+        let device = input.clean.device();
+        let length = input.tree.dims()[1] * 2;
+        let range = indices(length, &device);
+        Tables {
+            denoiser: self.denoiser.positions(input.clean.dims()[1], &device),
+            graph: sinusoidal(range.clone(), self.graph.frequencies.clone()).unsqueeze_dim::<3>(0),
+            null_mask: range.equal_elem(0).unsqueeze_dim::<2>(0),
+        }
+    }
+
+    pub fn forward(&self, input: &Inputs, tables: &Tables) -> Loss {
+        let encoding = self.graph.forward(
+            input.tree.clone(),
+            input.counts.clone(),
+            tables.graph.clone(),
+        );
+        let [batch, keys, width] = encoding.features.dims();
+        let drop = input.condition_drop.clone();
+        let graph = encoding.features.mask_where(
+            drop.clone()
+                .unsqueeze_dim::<2>(1)
+                .unsqueeze_dim::<3>(2)
+                .expand([batch, keys, width]),
+            self.null_graph
+                .clone()
+                .unsqueeze::<3>()
+                .expand([batch, keys, width]),
+        );
+        let graph_valid = encoding.valid.mask_where(
+            drop.clone().unsqueeze_dim::<2>(1).expand([batch, keys]),
+            tables.null_mask.clone().expand([batch, keys]),
+        );
+        let counts = input.counts.clone().mask_fill(drop, 0.);
+        let angle = (input.time.clone() * std::f64::consts::FRAC_PI_2).reshape([batch, 1, 1]);
+        let noisy = angle.clone().cos().clamp_min(0.) * input.clean.clone()
+            + angle.sin() * input.noise.clone();
+        let prediction = self.denoiser.forward(
+            &DenoiserInput {
+                noisy,
+                valid: input.valid.clone(),
+                graph,
+                graph_valid,
+                time: input.time.clone(),
+                counts,
+            },
+            &tables.denoiser,
+        );
+        let mask = input.valid.clone().float();
+        let diffusion = ((prediction.clone() - input.clean.clone()).square()
+            * mask.clone().unsqueeze_dim::<3>(2))
+        .sum()
+            / (mask.sum() * input.clean.dims()[2] as f64).clamp_min(1.);
+        let distance = (input.point_counts.clone().log() - encoding.location)
+            * encoding.log_scale.clone().neg().exp();
+        let length_nll = (distance.square() * 0.5 + encoding.log_scale).mean();
+        let total = diffusion.clone() + length_nll.clone() * self.length_weight;
+        Loss {
+            prediction,
+            diffusion,
+            length_nll,
+            total,
+        }
+    }
+}
+
+pub struct SampleOptions {
+    pub max_points: usize,
+    pub steps: usize,
+    pub points: Option<usize>,
+    pub guidance: f64,
+    pub length_variation: f64,
+}
+
+impl MathDit {
+    pub fn generate(
+        &self,
+        tree: Tensor<3, Int>,
+        count: Tensor<1>,
+        opts: &SampleOptions,
+    ) -> Result<(Tensor<3>, Tensor<2, Bool>, usize)> {
+        use burn::tensor::Distribution;
+        let device = count.device();
+        let keys = tree.dims()[1] * 2;
+        let width = self.null_graph.dims()[0];
+        let range = indices(keys, &device);
+        let positions =
+            sinusoidal(range.clone(), self.graph.frequencies.clone()).unsqueeze_dim::<3>(0);
+        let graph = self.graph.forward(tree, count.clone(), positions);
+        let points = match opts.points {
+            Some(value) => value,
+            None => {
+                let noise = Tensor::random([1], Distribution::Normal(0., 1.), &device);
+                let estimated = (graph.location
+                    + noise * graph.log_scale.exp() * opts.length_variation)
+                    .clamp(0., (opts.max_points as f64).ln())
+                    .exp()
+                    .try_into_scalar::<f32>()?;
+                (estimated.round() as usize).clamp(1, opts.max_points)
+            }
+        };
+        let length = points.div_ceil(4);
+        let channels = self.denoiser.latent();
+        let valid = Tensor::<2, Bool>::ones([1, length], &device);
+        let mut latent =
+            Tensor::random([1, length, channels], Distribution::Normal(0., 1.), &device);
+        let tables = self.denoiser.positions(length, &device);
+        let guided = opts.guidance != 1.;
+        let (graph_values, graph_valid, counts, denoise_valid) = if guided {
+            let null = self
+                .null_graph
+                .clone()
+                .unsqueeze::<3>()
+                .expand([1, keys, width]);
+            let null_valid = range.equal_elem(0).unsqueeze_dim::<2>(0);
+            (
+                Tensor::cat(vec![graph.features, null], 0),
+                Tensor::cat(vec![graph.valid, null_valid], 0),
+                Tensor::cat(vec![count, Tensor::zeros([1], &device)], 0),
+                valid.clone().expand([2, length]),
+            )
+        } else {
+            (graph.features, graph.valid, count, valid.clone())
+        };
+        let branches = if guided { 2 } else { 1 };
+        let shape = [1, length, channels];
+        for i in 0..opts.steps {
+            let current = 1. - i as f64 / opts.steps as f64;
+            let next = 1. - (i + 1) as f64 / opts.steps as f64;
+            let prediction = self.denoiser.forward(
+                &DenoiserInput {
+                    noisy: latent.clone().expand([branches, length, channels]),
+                    valid: denoise_valid.clone(),
+                    graph: graph_values.clone(),
+                    graph_valid: graph_valid.clone(),
+                    time: Tensor::full([branches], current, &device),
+                    counts: counts.clone(),
+                },
+                &tables,
+            );
+            let estimate = if guided {
+                let conditioned = prediction.clone().select_dim::<2>(0, 0).reshape(shape);
+                let unconditioned = prediction.select_dim::<2>(0, 1).reshape(shape);
+                unconditioned.clone() + (conditioned - unconditioned) * opts.guidance
+            } else {
+                prediction
+            };
+            let (noise, signal) = (current * std::f64::consts::FRAC_PI_2).sin_cos();
+            let (next_noise, next_signal) = (next * std::f64::consts::FRAC_PI_2).sin_cos();
+            let residual = (latent - estimate.clone() * signal.max(0.)) / noise.max(1e-5);
+            latent = estimate * next_signal.max(0.) + residual * next_noise;
+        }
+        Ok((latent, valid, points))
+    }
+}

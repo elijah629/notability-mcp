@@ -16,7 +16,7 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
    nix run .#pipeline -- prepare
    nix run .#pipeline -- inspect
    ```
-3. Train the VAE. The checked-in config stops at 150,000 updates and saves `runs/vae-stroke-w512-l16-z192/latest.ot`.
+3. Train the VAE. The checked-in config stops at 150,000 updates and saves `runs/vae-stroke-w512-l16-z192/latest.safetensors`.
    ```sh
    nix run .#pipeline -- train_vae
    ```
@@ -34,27 +34,18 @@ nix run .#pipeline -- train_dit --resume
 nix run .#pipeline -- train_vae --resume
 ```
 
-Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.ot` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-relast-rope-w512-l16-b128/train.log`.
+Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.safetensors` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-relast-rope-w512-l16-b128/train.log`.
 
-The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
+The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size.
 
-To export a DiffMath `.ot` checkpoint for use by another tensor runtime, pass the checkpoint file or run directory and a new SafeTensors path.
-
-```sh
-nix run .#pipeline -- convert_checkpoint runs/dit-relast-rope-w512-l16-b128 runs/dit-import.safetensors
-```
-
-The CPU converter exports the model, optimizer tensors, manifest, and any embedded VAE and latent statistics. It preserves names, shapes, and dtypes and publishes the export atomically. The current `--resume` commands continue to read `.ot` checkpoints.
 
 Set `quiet = true` under `[vae.training]` or `[dit.training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
 To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
 
-The checked-in config uses BF16 autocast, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
+The checked-in config uses BF16 mixed precision, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
-Keep `runtime.memory_efficient_attention = false` with ROCm 7.2 on the RX 9070 XT. LibTorch can use its other scaled dot-product attention backends with BF16 still enabled.
-
-The first Nix build downloads the 6.2 GB ROCm wheel and needs additional disk space for the extracted libraries. To reuse an existing ROCm LibTorch installation, enter `nix develop .#toolchain`, export `LIBTORCH` to its root, and set `LD_LIBRARY_PATH` to its library directory. If the headers and libraries are split across outputs, also set `LIBTORCH_INCLUDE` and `LIBTORCH_LIB` to the respective roots. Then run `cargo run --release -- <action>` from the repository directory.
+The Nix launcher supplies the ROCm libraries and CubeCL compiler dependencies. Use `nix develop` for a local Cargo build.
 
 ## Data and model sizes
 
@@ -71,13 +62,11 @@ then run `nix run .#pipeline -- train_dit`.
 
 ## Resume-safe runtime optimizations
 
-Positional frequency vectors and RoPE tables are cached by device and dtype; global gradient norms are reduced without concatenating the entire model. These changes do not alter checkpoint tensor names or optimizer settings. Floating-point reduction order can differ, so bitwise continuation from earlier binaries is not promised. The ROCm memory-efficient attention workaround remains unchanged.
+Burn and CubeCL compile, fuse, and autotune supported tensor operations on ROCm. The model uses Burn linear, normalization, and rotary layers, and caches position tables by sequence shape. Burn dispatches compatible inference attention to Flash Attention. Training uses Burn's differentiable SDPA path with FP32 attention, weights, and optimizer state, and BF16 for eligible compute. Floating-point rounding and random draws can differ from older builds.
 
-The checked-in config enables `dit.cache_latents = true` and `dit.prefetch_batches = 2`. The first DiT launch creates persistent FP32 latent and encoded graph caches for the training and validation splits as `latents-<hash>.sqlite` in the DiT run directory. The DiT builds them atomically and verifies representative live encodings, including shuffled batches. This takes disk space and a one-time encoding pass. CPU prefetch follows the original deterministic batch order, and GPU transfers run on the training thread. These options can be changed when using `--resume`. The cache check uses a tolerance for floating-point differences across batch shapes. Set `dit.cache_latents = false` to use live VAE encodings.
+The DiT can cache FP32 VAE latents and RelAST inputs in `latents-<hash>.sqlite` files in the run directory. The cache is built atomically. Prefetch follows the deterministic batch plan and stages data for GPU transfer when `dit.pin_prefetched_batches` is enabled. Set `dit.cache_latents = false` to encode with the VAE during training.
 
-With `dit.pin_prefetched_batches = true`, the prefetch worker page-locks cached batches and the trainer queues non-blocking copies on the training stream. DiT blocks fuse pointwise AdaLN and gated residual arithmetic. The optimizer batches gradient norms and tensor writebacks. These changes use the same checkpoint, optimizer state, and batch plan. Floating-point rounding may differ.
-
-The checked-in DiT config records loss and throughput every five optimizer updates (`log_every = 5`) and disables synchronized phase profiling (`profile_every = 0`). Set `profile_every` to a positive update interval to record time spent waiting for a batch, transferring it, encoding with the live VAE, running forward and backward passes, collecting metrics, computing gradient norms, and running each optimizer. Checkpoint saves and validation each report elapsed wall time on their own lines. These settings can be changed on resume.
+Set `profile_every` to a positive update interval to log synchronized batch, forward, backward, and optimizer timings. Checkpoint saves and validation report their wall time separately.
 
 ## Retrain DiT with direct structural conditioning
 
@@ -95,7 +84,7 @@ Use a new DiT run directory:
 
 ```toml
 [dit]
-vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.ot"
+vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 symbol_weight = 0.05
 
 [dit.training]
@@ -111,14 +100,14 @@ it is an implementation choice, not an exact reproduction of the paper.
 
 ## DiT optimizer
 
-New DiT runs use Muon for hidden matrices and AdamW for auxiliary parameters
+DiT uses Burn's Muon for hidden matrices and AdamW for auxiliary parameters
 (input projection, embeddings, output heads, biases, norms, and scalars).
 AdamW uses bias-corrected moments, per-parameter update counts in checkpoints,
 and decoupled decay only on matrix weights. Both optimizers share a 1,000-step
 warmup followed by cosine decay to 10% of their peak LR at step 150,000.
 The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
 These settings are optional in existing TOML files. See `diffmath.toml` for the current run's settings.
-The VAE uses Muon + RMSprop. DiT resume requires an AdamW checkpoint.
+The VAE uses Burn's Muon and RMSprop. DiT resume requires an AdamW checkpoint.
 
 The optional `[dit.optimizer.decay_extension]` table sets the endpoint and
 floor of the DiT cosine schedule while keeping the original optimizer settings
@@ -151,4 +140,4 @@ nix run .#pipeline -- sample --help
 
 Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Use `--checkpoint` to select a different run directory or checkpoint file. By default, the sampler draws a random seed and writes or replaces `sample.svg` beside the checkpoint. Use a fresh filename with `--json` to also export stroke data. Compare generated formulas separately from held-out losses.
 
-The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices, AdamW to DiT auxiliary parameters, and RMSprop to VAE auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
+The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM.

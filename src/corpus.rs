@@ -11,7 +11,9 @@ use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tch::{Device, Tensor};
+use burn::prelude::*;
+
+pub type InkBatch = (Tensor<3>, Tensor<3, Int>, Tensor<1>);
 
 use crate::relast::{Row, encode, parse, symbol_count};
 
@@ -517,21 +519,7 @@ impl BatchSource {
         self.batch_range(step, shuffled).len()
     }
 
-    pub fn batch(
-        &mut self,
-        step: usize,
-        device: Device,
-        shuffled: bool,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        let (ink, tree, counts) = self.batch_cpu(step, shuffled)?;
-        Ok((
-            ink.to_device(device),
-            tree.to_device(device),
-            counts.to_device(device),
-        ))
-    }
-
-    pub fn batch_cpu(&mut self, step: usize, shuffled: bool) -> Result<(Tensor, Tensor, Tensor)> {
+    pub fn batch(&mut self, step: usize, device: &Device, shuffled: bool) -> Result<InkBatch> {
         let range = self.batch_range(step, shuffled);
         let group = &self.plan[range];
         let query = format!(
@@ -580,9 +568,9 @@ impl BatchSource {
             self.tree[start..start + graph.len()].copy_from_slice(&graph);
             self.counts.push(count);
         }
-        let ink = Tensor::from_slice(&self.ink).view([batch as i64, points as i64, 4]);
-        let tree = Tensor::from_slice(&self.tree).view([batch as i64, max_tokens as i64, 4]);
-        let counts = Tensor::from_slice(&self.counts);
+        let ink = Tensor::from_data(TensorData::new(self.ink.clone(), [batch, points, 4]), device);
+        let tree = Tensor::from_data(TensorData::new(self.tree.clone(), [batch, max_tokens, 4]), device);
+        let counts = Tensor::<1, Int>::from_data(TensorData::new(self.counts.clone(), [batch]), device).float();
         Ok((ink, tree, counts))
     }
 }
