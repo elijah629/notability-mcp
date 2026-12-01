@@ -84,7 +84,8 @@ save_every = 500
 validate_every = 1000
 validation_batches = 16
 quiet = false
-profile_every = 0
+# Sample synchronized phase timings for performance diagnosis. Set to 0 for throughput benchmarks.
+profile_every = 100
 
 [dit.model]
 width = 512

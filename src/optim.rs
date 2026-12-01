@@ -239,6 +239,12 @@ pub struct Optimizer {
     clear_gradients: COptimizer,
 }
 
+pub enum OptimizerPhase {
+    GradNorm,
+    Muon,
+    Auxiliary,
+}
+
 impl Optimizer {
     pub fn new(
         variables: &nn::VarStore,
@@ -283,7 +289,7 @@ impl Optimizer {
         Ok(self.clear_gradients.zero_grad()?)
     }
 
-    pub fn step(&mut self, step: usize) -> Result<f64> {
+    pub fn step(&mut self, step: usize, mut finish: impl FnMut(OptimizerPhase)) -> Result<f64> {
         no_grad(|| {
             let gradients: Vec<_> = self
                 .parameters()
@@ -311,14 +317,17 @@ impl Optimizer {
             } else {
                 self.config.aux_lr
             };
+            finish(OptimizerPhase::GradNorm);
             for (&shape, group) in &mut self.muon {
                 step_muon(group, shape, &self.config, muon_lr, coefficient)?;
             }
+            finish(OptimizerPhase::Muon);
             if self.adamw {
                 step_adamw(&mut self.aux, &self.config, aux_lr, coefficient)?;
             } else {
                 step_rmsprop(&mut self.aux, &self.config, aux_lr, coefficient)?;
             }
+            finish(OptimizerPhase::Auxiliary);
             Ok(norm)
         })
     }

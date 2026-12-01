@@ -523,6 +523,15 @@ impl BatchSource {
         device: Device,
         shuffled: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (ink, tree, counts) = self.batch_cpu(step, shuffled)?;
+        Ok((
+            ink.to_device(device),
+            tree.to_device(device),
+            counts.to_device(device),
+        ))
+    }
+
+    pub fn batch_cpu(&mut self, step: usize, shuffled: bool) -> Result<(Tensor, Tensor, Tensor)> {
         let range = self.batch_range(step, shuffled);
         let group = &self.plan[range];
         let query = format!(
@@ -571,13 +580,9 @@ impl BatchSource {
             self.tree[start..start + graph.len()].copy_from_slice(&graph);
             self.counts.push(count);
         }
-        let ink = Tensor::from_slice(&self.ink)
-            .view([batch as i64, points as i64, 4])
-            .to_device(device);
-        let tree = Tensor::from_slice(&self.tree)
-            .view([batch as i64, max_tokens as i64, 4])
-            .to_device(device);
-        let counts = Tensor::from_slice(&self.counts).to_device(device);
+        let ink = Tensor::from_slice(&self.ink).view([batch as i64, points as i64, 4]);
+        let tree = Tensor::from_slice(&self.tree).view([batch as i64, max_tokens as i64, 4]);
+        let counts = Tensor::from_slice(&self.counts);
         Ok((ink, tree, counts))
     }
 }

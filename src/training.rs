@@ -16,7 +16,7 @@ use crate::{
     config::{Config, Dit, Stage},
     corpus::{self, BatchSource},
     model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
-    optim::{Optimizer, OptimizerConfig},
+    optim::{Optimizer, OptimizerConfig, OptimizerPhase},
     relast, render, run_log::RunLog, runtime,
 };
 
@@ -119,6 +119,7 @@ fn save(
     frozen: Option<&FrozenVae>,
     log: &mut RunLog,
 ) -> Result<()> {
+    let started = Instant::now();
     let mut tensors = vec![(
         "manifest".into(),
         Tensor::from_slice(&serde_json::to_vec(manifest)?),
@@ -153,7 +154,10 @@ fn save(
         .persist(path)
         .with_context(|| format!("publish {}", path.display()))?;
     File::open(directory)?.sync_all()?;
-    log.line(format_args!("Saved step {} to {}", manifest.step, path.display()))
+    log.line(format_args!(
+        "Saved step {} to {}  save_ms {:.1}",
+        manifest.step, path.display(), started.elapsed().as_secs_f64() * 1000.
+    ))
 }
 
 struct FrozenVae {
@@ -404,6 +408,20 @@ fn profile_boundary(enabled: bool, device: Device, start: &mut Instant, total: &
         *total += start.elapsed().as_secs_f64() * 1000.;
         *start = Instant::now();
     }
+}
+
+#[derive(Default)]
+struct UpdateTimings {
+    zero_grad: f64,
+    batch_wait: f64,
+    transfer: f64,
+    vae: f64,
+    forward: f64,
+    backward: f64,
+    metrics: f64,
+    grad_norm: f64,
+    muon: f64,
+    aux: f64,
 }
 
 fn metrics_text(metrics: impl IntoIterator<Item = (&'static str, f64)>) -> String {
@@ -758,7 +776,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
         };
         let report = update == 1 || update.is_multiple_of(training.log_every);
         let profiling = training.profile_every != 0 && update.is_multiple_of(training.profile_every);
-        let mut profile = [0_f64; 6];
+        let mut profile = UpdateTimings::default();
         let mut phase = Instant::now();
         if profiling {
             if let Device::Cuda(index) = compute.device {
@@ -766,32 +784,40 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             }
             phase = Instant::now();
         }
+        let update_start = phase;
         let mut metric_names = Vec::new();
         let mut metrics = Vec::new();
         optimizer.zero_grad()?;
-        profile_boundary(profiling, compute.device, &mut phase, &mut profile[0]);
+        profile_boundary(profiling, compute.device, &mut phase, &mut profile.zero_grad);
         // Keep cached BF16 parameter copies until the optimizer changes the weights.
         runtime::autocast(compute.bf16, || -> Result<()> {
             for index in microbatches {
                 let (out, rows) = if prefetch.is_some() || train_cache.is_some() {
                     let batch = if let Some(prefetch) = &prefetch {
-                        let batch = prefetch.next(index)?;
-                        if pin_memory {
-                            batch.to_device_async(compute.device)?
-                        } else {
-                            batch.to_device(compute.device)
-                        }
+                        prefetch.next(index)?
                     } else {
                         train_cache.as_ref().expect("cache")
-                            .batch(&source.batch_ids(index, true))?.to_device(compute.device)
+                            .batch(&source.batch_ids(index, true))?
                     };
-                    profile_boundary(profiling, compute.device, &mut phase, &mut profile[1]);
+                    profile_boundary(profiling, Device::Cpu, &mut phase, &mut profile.batch_wait);
+                    let batch = if pin_memory {
+                        batch.to_device_async(compute.device)?
+                    } else {
+                        batch.to_device(compute.device)
+                    };
+                    profile_boundary(profiling, compute.device, &mut phase, &mut profile.transfer);
                     seed(training.seed, index + 1);
                     let out = net.cached_loss(&batch, true, frozen.as_ref().expect("cached VAE"), compute.dit_symbol_weight);
                     (out, batch.clean.size()[0])
                 } else {
-                    let batch = source.batch(index, compute.device, true)?;
-                    profile_boundary(profiling, compute.device, &mut phase, &mut profile[1]);
+                    let (ink, tree, count) = source.batch_cpu(index, true)?;
+                    profile_boundary(profiling, Device::Cpu, &mut phase, &mut profile.batch_wait);
+                    let batch = (
+                        ink.to_device(compute.device),
+                        tree.to_device(compute.device),
+                        count.to_device(compute.device),
+                    );
+                    profile_boundary(profiling, compute.device, &mut phase, &mut profile.transfer);
                     seed(training.seed, index + 1);
                     let out = if profiling {
                         if let Net::Dit(dit) = &net {
@@ -799,7 +825,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                             let (ink, tree, count) = &batch;
                             let (clean, valid) = encode_clean(vae, ink);
                             let points = ink.select(-1, 3).sum_dim_intlist([1].as_slice(), false, Kind::Float);
-                            profile_boundary(true, compute.device, &mut phase, &mut profile[2]);
+                            profile_boundary(true, compute.device, &mut phase, &mut profile.vae);
                             dit_loss(dit, vae, &clean, &valid, tree, count, &points, true, compute.dit_symbol_weight)
                         } else {
                             net.loss(&batch, step, true, frozen.as_ref(), compute.dit_symbol_weight)
@@ -809,7 +835,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                     };
                     (out, batch.0.size()[0])
                 };
-                profile_boundary(profiling, compute.device, &mut phase, &mut profile[3]);
+                profile_boundary(profiling, compute.device, &mut phase, &mut profile.forward);
                 let weight = rows as f64 / total_rows as f64;
                 runtime::autocast(false, || {
                     if accumulation_steps == 1 {
@@ -819,23 +845,26 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                     }
                 })
                 .context("backpropagate training loss")?;
-                profile_boundary(profiling, compute.device, &mut phase, &mut profile[4]);
+                profile_boundary(profiling, compute.device, &mut phase, &mut profile.backward);
                 if report {
                     if metrics.is_empty() {
                         metric_names.extend(values(&out).map(|(name, _)| name));
                     }
                     let scalars: Vec<_> = values(&out).map(|(_, value)| value.detach()).collect();
                     metrics.push((weight, Tensor::stack(&scalars, 0)));
+                    profile_boundary(profiling, compute.device, &mut phase, &mut profile.metrics);
                 }
             }
             Ok(())
         })?;
-        let norm = optimizer.step(step)?;
-        profile_boundary(profiling, compute.device, &mut phase, &mut profile[5]);
-        if profiling {
-            log.line(format_args!("profile step {update} (ms, synchronized): zero_grad {:.2}  load+transfer {:.2}  vae {:.2}  forward {:.2}  backward {:.2}  optimizer {:.2}",
-                profile[0], profile[1], profile[2], profile[3], profile[4], profile[5]))?;
-        }
+        let norm = optimizer.step(step, |part| {
+            let elapsed = match part {
+                OptimizerPhase::GradNorm => &mut profile.grad_norm,
+                OptimizerPhase::Muon => &mut profile.muon,
+                OptimizerPhase::Auxiliary => &mut profile.aux,
+            };
+            profile_boundary(profiling, compute.device, &mut phase, elapsed);
+        })?;
         manifest.step = update;
         examples += total_rows;
         if report {
@@ -854,6 +883,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                     .zip(averages)
                     .chain(std::iter::once(("grad", norm))),
             );
+            profile_boundary(profiling, compute.device, &mut phase, &mut profile.metrics);
             log.line(format_args!(
                 "step {:>8}  {:>7.1} expr/s  {report}",
                 manifest.step,
@@ -861,6 +891,15 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             ))?;
             start = Instant::now();
             examples = 0;
+        }
+        if profiling {
+            let total = phase.duration_since(update_start).as_secs_f64() * 1000.;
+            log.line(format_args!(
+                "profile step {update} (ms, synchronized)  total {total:.2}  rows {total_rows}  microbatches {accumulation_steps}  zero_grad {:.2}  batch_wait {:.2}  transfer {:.2}  vae {:.2}  forward {:.2}  backward {:.2}  metrics {:.2}  grad_norm {:.2}  muon {:.2}  aux {:.2}",
+                profile.zero_grad, profile.batch_wait, profile.transfer, profile.vae,
+                profile.forward, profile.backward, profile.metrics, profile.grad_norm,
+                profile.muon, profile.aux,
+            ))?;
         }
         if manifest.step.is_multiple_of(training.save_every) {
             save(
@@ -877,6 +916,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             && manifest.step.is_multiple_of(training.validate_every)
             && !STOP.load(Ordering::Relaxed)
         {
+            let started = Instant::now();
             let metrics = compute.validate(
                 &net,
                 frozen.as_ref(),
@@ -886,7 +926,10 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                 cfg.evaluation.seed,
                 valid_cache.as_ref(),
             )?;
-            log.line(format_args!("valid {:>7}  {metrics}", manifest.step))?;
+            log.line(format_args!(
+                "valid {:>7}  {metrics}  validation_ms {:.1}",
+                manifest.step, started.elapsed().as_secs_f64() * 1000.
+            ))?;
         }
     }
     if manifest.step != saved_step {
@@ -1195,7 +1238,16 @@ mod tests {
         train_with(&cfg, Stage::Dit, true, compute)?;
         let cache_log = fs::read_to_string(cfg.dit.training.run(Stage::Dit).join("train.log"))?;
         assert!(cache_log.contains("FP32 latent cache verified"));
-        assert!(cache_log.contains("profile step 2"));
+        let profile_line = cache_log
+            .lines()
+            .find(|line| line.starts_with("profile step 2"))
+            .context("missing timing for profiled update")?;
+        for field in ["total", "batch_wait", "transfer", "forward", "backward", "grad_norm", "muon", "aux"] {
+            let millis = profile_line.split_whitespace().skip_while(|word| *word != field)
+                .nth(1).with_context(|| format!("missing {field} timing"))?.parse::<f64>()?;
+            assert!(millis.is_finite() && millis >= 0., "invalid {field} timing");
+        }
+        assert!(cache_log.lines().any(|line| line.starts_with("Saved step 2") && line.contains("save_ms")));
         let cached = load(cfg.dit.training.run(Stage::Dit), Device::Cpu)?;
         assert_eq!(cached.manifest.step, saved.manifest.step);
         for (name, tensor) in &saved.tensors {
