@@ -2,5 +2,5 @@
 /data/
 /runs/
 /target/
-/diffmath.toml
 /result
+*.log

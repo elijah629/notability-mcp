@@ -5,6 +5,7 @@ mod model;
 mod optim;
 mod relast;
 mod render;
+mod run_log;
 mod runtime;
 mod training;
 
@@ -19,8 +20,8 @@ Usage: nix run .#pipeline -- <action>
   device     Show the selected ROCm device
   prepare    Build the MathWriting database
   inspect    Show database statistics
-  train_vae  Train the trajectory autoencoder
-  train_dit  Train the latent diffusion model
+  train_vae [--resume]  Train the trajectory autoencoder
+  train_dit [--resume]  Train the latent diffusion model
   evaluate   Measure held-out losses
   sample '<latex>'  Generate SVG ink from LaTeX
 
@@ -32,8 +33,7 @@ enum Action {
     Device,
     Prepare,
     Inspect,
-    TrainVae,
-    TrainDit,
+    Train(Stage, bool),
     Evaluate,
     Sample(String),
     Help(&'static str),
@@ -45,8 +45,19 @@ impl Action {
             "device" => Self::Device,
             "prepare" => Self::Prepare,
             "inspect" => Self::Inspect,
-            "train_vae" => Self::TrainVae,
-            "train_dit" => Self::TrainDit,
+            "train_vae" | "train_dit" => {
+                let stage = if name == "train_vae" {
+                    Stage::Vae
+                } else {
+                    Stage::Dit
+                };
+                let resume = match args.next().as_deref() {
+                    None => false,
+                    Some(flag) if flag == "--resume" => true,
+                    _ => bail!("Usage: nix run .#pipeline -- {name} [--resume]"),
+                };
+                Self::Train(stage, resume)
+            }
             "evaluate" => Self::Evaluate,
             "sample" => {
                 let latex = args.next().context(SAMPLE_USAGE)?;
@@ -77,7 +88,7 @@ fn run() -> Result<()> {
         println!("{usage}");
         return Ok(());
     }
-    let settings = Config::read()?;
+    let mut settings = Config::read()?;
     match action {
         Action::Prepare => {
             let data = &settings.data;
@@ -102,8 +113,10 @@ fn run() -> Result<()> {
                 tch::Cuda::device_count()
             );
         }
-        Action::TrainVae => training::train(&settings, Stage::Vae)?,
-        Action::TrainDit => training::train(&settings, Stage::Dit)?,
+        Action::Train(stage, resume) => {
+            settings.training.resume |= resume;
+            training::train(&settings, stage)?;
+        }
         Action::Evaluate => training::evaluate(&settings)?,
         Action::Sample(latex) => training::sample(&settings, &latex)?,
         Action::Help(_) => unreachable!(),

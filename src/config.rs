@@ -1,4 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -78,7 +81,7 @@ pub struct Config {
 impl Config {
     pub fn read() -> Result<Self> {
         let input = fs::read_to_string(CONFIG_PATH).with_context(|| {
-            format!("Read {CONFIG_PATH} from the current directory. Start with the example in the repository.")
+            format!("Read {CONFIG_PATH} from the current directory. Run from the repository root.")
         })?;
         toml_edit::de::from_str(&input).with_context(|| {
             format!("Read settings from {CONFIG_PATH}. Select the action on the command line")
@@ -193,8 +196,8 @@ pub struct Training {
 impl Default for Training {
     fn default() -> Self {
         Self {
-            vae_run: "runs/vae".into(),
-            dit_run: "runs/dit".into(),
+            vae_run: "runs/vae-default".into(),
+            dit_run: "runs/dit-default".into(),
             vae_checkpoint: None,
             resume: false,
             steps: None,
@@ -219,6 +222,32 @@ impl Default for Training {
 }
 
 impl Training {
+    pub fn run(&self, stage: Stage) -> &Path {
+        match stage {
+            Stage::Vae => &self.vae_run,
+            Stage::Dit => &self.dit_run,
+        }
+    }
+
+    pub fn validate_run(&self, stage: Stage) -> Result<()> {
+        let path = self.run(stage);
+        let label = stage.name();
+        let valid_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.strip_prefix(label)
+                    .and_then(|suffix| suffix.strip_prefix('-'))
+                    .is_some_and(|suffix| !suffix.is_empty())
+                    || (name == label && self.resume && path.join("latest.ot").is_file())
+            });
+        ensure!(
+            path.parent() == Some(Path::new("runs")) && valid_name,
+            "training.{label}_run must use runs/{label}-<name>"
+        );
+        Ok(())
+    }
+
     pub fn step_limit(&self, stage: Stage) -> Option<usize> {
         self.steps.or_else(|| {
             let limit = match stage {
@@ -235,7 +264,10 @@ impl Training {
             "training.dit_symbol_weight must be finite and nonnegative"
         );
         ensure!(self.steps != Some(0), "training.steps must be positive");
-        ensure!(self.prefetch_batches <= 32, "training.prefetch_batches must be at most 32");
+        ensure!(
+            self.prefetch_batches <= 32,
+            "training.prefetch_batches must be at most 32"
+        );
         ensure!(
             self.dit_accumulation_steps > 0
                 && self
@@ -277,7 +309,7 @@ pub struct Evaluation {
 impl Default for Evaluation {
     fn default() -> Self {
         Self {
-            checkpoint: "runs/dit".into(),
+            checkpoint: "runs/dit-default".into(),
             split: "valid".into(),
             batch_size: 32,
             max_batches: None,
@@ -308,9 +340,9 @@ pub struct Sampling {
 impl Default for Sampling {
     fn default() -> Self {
         Self {
-            checkpoint: "runs/dit".into(),
+            checkpoint: "runs/dit-default".into(),
             _legacy_latex: None,
-            svg: "runs/example.svg".into(),
+            svg: "runs/dit-default/sample.svg".into(),
             json: None,
             seed: None,
             steps: 32,

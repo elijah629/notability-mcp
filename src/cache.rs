@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use sha2::{Digest, Sha256};
 use tch::{Device, Kind, Tensor};
 
-use crate::corpus::BatchSource;
+use crate::{corpus::BatchSource, run_log::RunLog};
 
 pub struct LatentBatch {
     pub clean: Tensor,
@@ -56,6 +56,7 @@ impl LatentCache {
         channels: usize,
         mut encode: impl FnMut(&Tensor) -> (Tensor, Tensor),
         stopped: impl Fn() -> bool,
+        log: &mut RunLog,
     ) -> Result<PathBuf> {
         let mut digest = Sha256::new();
         digest.update(b"diffmath-latent-cache-v1");
@@ -71,7 +72,7 @@ impl LatentCache {
             return Ok(path);
         }
 
-        eprintln!("Building FP32 latent cache for {} expressions: {}", source.len(), path.display());
+        log.line(format_args!("Building FP32 latent cache for {} expressions: {}", source.len(), path.display()))?;
         let tmp = tempfile::Builder::new().prefix("latents-").suffix(".tmp").tempfile_in(directory)?;
         let mut db = Connection::open(tmp.path())?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
@@ -102,7 +103,7 @@ impl LatentCache {
                     insert.execute(params![id, points[row], tokens[row], counts[row], z_bytes, g_bytes])?;
                 }
                 if (index + 1).is_multiple_of(1000) || index + 1 == source.batches() {
-                    eprintln!("Latent cache: {}/{} batches", index + 1, source.batches());
+                    log.line(format_args!("Latent cache: {}/{} batches", index + 1, source.batches()))?;
                 }
             }
         }

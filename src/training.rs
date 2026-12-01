@@ -17,7 +17,7 @@ use crate::{
     corpus::{self, BatchSource},
     model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
     optim::{Optimizer, OptimizerConfig},
-    relast, render, runtime,
+    relast, render, run_log::RunLog, runtime,
 };
 
 const VERSION: usize = 1;
@@ -117,7 +117,7 @@ fn save(
     vs: &nn::VarStore,
     optimizer: &Optimizer,
     frozen: Option<&FrozenVae>,
-    quiet: bool,
+    log: &mut RunLog,
 ) -> Result<()> {
     let mut tensors = vec![(
         "manifest".into(),
@@ -153,10 +153,7 @@ fn save(
         .persist(path)
         .with_context(|| format!("publish {}", path.display()))?;
     File::open(directory)?.sync_all()?;
-    if !quiet {
-        eprintln!("Saved step {} to {}", manifest.step, path.display());
-    }
-    Ok(())
+    log.line(format_args!("Saved step {} to {}", manifest.step, path.display()))
 }
 
 struct FrozenVae {
@@ -504,15 +501,33 @@ fn run_lock(path: &Path) -> Result<File> {
 }
 
 pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
-    cfg.data.validate_training()?;
-    cfg.training.validate()?;
-    cfg.model.validate()?;
-    let compute = Compute::new(cfg)?;
-    runtime::configure_training(&cfg.runtime);
-    train_on(cfg, stage, compute)
+    cfg.training.validate_run(stage)?;
+    train_with(cfg, stage, || {
+        cfg.data.validate_training()?;
+        cfg.training.validate()?;
+        cfg.model.validate()?;
+        let compute = Compute::new(cfg)?;
+        runtime::configure_training(&cfg.runtime);
+        Ok(compute)
+    })
 }
 
-fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
+fn train_with(cfg: &Config, stage: Stage, compute: impl FnOnce() -> Result<Compute>) -> Result<()> {
+    let run = cfg.training.run(stage);
+    let _lock = run_lock(run)?;
+    let mut log = RunLog::open(run, cfg.training.quiet)?;
+    let mode = if cfg.training.resume { "resume" } else { "start" };
+    log.line(format_args!("=== {} | {mode} ===", run.display()))?;
+    let result = compute().and_then(|compute| train_on(cfg, stage, compute, &mut log));
+    if let Err(error) = &result
+        && let Err(write_error) = log.write(format_args!("diffmath: {error:#}"))
+    {
+        eprintln!("diffmath: {write_error:#}");
+    }
+    result
+}
+
+fn train_on(cfg: &Config, stage: Stage, compute: Compute, log: &mut RunLog) -> Result<()> {
     let training = &cfg.training;
     let step_limit = training.step_limit(stage);
     let accumulation_steps = match stage {
@@ -520,11 +535,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         Stage::Dit => training.dit_accumulation_steps,
     };
     let data = &cfg.data;
-    let run = match stage {
-        Stage::Vae => &training.vae_run,
-        Stage::Dit => &training.dit_run,
-    };
-    let _lock = run_lock(run)?;
+    let run = training.run(stage);
     let latest = run.join(LATEST);
     if latest.exists() != training.resume {
         if training.resume {
@@ -590,9 +601,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
     };
 
     if step_limit.is_some_and(|limit| manifest.step >= limit) {
-        if !training.quiet {
-            eprintln!("Run already reached step {}.", manifest.step);
-        }
+        log.line(format_args!("Run already reached step {}.", manifest.step))?;
         return Ok(());
     }
 
@@ -612,13 +621,11 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
             model: vae.model.clone(),
             tokens: vae.tokens.clone(),
         });
-        if !training.quiet {
-            eprintln!(
-                "Using VAE {} ({} latent channels)",
-                path.display(),
-                vae.model.latent
-            );
-        }
+        log.line(format_args!(
+            "Using VAE {} ({} latent channels)",
+            path.display(),
+            vae.model.latent
+        ))?;
         Some(cp)
     } else {
         None
@@ -662,9 +669,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         (Stage::Vae, _) => None,
         (Stage::Dit, Some(cp)) => Some(frozen_from(cp, compute.device, None)?),
         (Stage::Dit, None) => {
-            if !training.quiet {
-                eprintln!("Measuring latent normalization on selected training data.");
-            }
+            log.line(format_args!("Measuring latent normalization on selected training data."))?;
             Some(frozen_from(
                 pretrained.as_mut().context("missing pretrained VAE")?,
                 compute.device,
@@ -675,22 +680,16 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
     drop(previous);
     drop(pretrained);
 
-    if !training.quiet {
-        eprintln!(
-            "{}  {}  {} expressions  batch {} × {}  step {}  Muon + {}",
-            stage.name(),
-            compute.description,
-            source.len(),
-            training.batch_size,
-            accumulation_steps,
-            manifest.step,
-            if manifest.dit_adamw {
-                "AdamW"
-            } else {
-                "RMSprop"
-            }
-        );
-    }
+    log.line(format_args!(
+        "{}  {}  {} expressions  batch {} × {}  step {}  Muon + {}",
+        stage.name(),
+        compute.description,
+        source.len(),
+        training.batch_size,
+        accumulation_steps,
+        manifest.step,
+        if manifest.dit_adamw { "AdamW" } else { "RMSprop" }
+    ))?;
     catch_interrupts()?;
     let mut train_cache = None;
     let mut valid_cache = None;
@@ -699,9 +698,9 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         let vae = frozen.as_ref().expect("DiT frozen VAE");
         let key = cache_key(&manifest, vae, cfg, &compute)?;
         let channels = manifest.model.latent as usize;
-        let prepare = |source: &mut BatchSource| LatentCache::prepare(
+        let mut prepare = |source: &mut BatchSource| LatentCache::prepare(
             run, &key, source, compute.device, channels,
-            |ink| encode_clean(vae, ink), || STOP.load(Ordering::Relaxed),
+            |ink| encode_clean(vae, ink), || STOP.load(Ordering::Relaxed), log,
         );
         let path = prepare(&mut source)?;
         let cache = LatentCache::open(&path, channels)?;
@@ -722,7 +721,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         } else {
             train_cache = Some(cache);
         }
-        eprintln!("FP32 latent cache verified; resuming original batch plan.");
+        log.line(format_args!("FP32 latent cache verified; using original batch plan."))?;
     }
     let mut saved_step = manifest.step;
     let mut start = Instant::now();
@@ -744,7 +743,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 .map(|i| source.batch_len(i, true))
                 .sum()
         };
-        let report = !training.quiet && (update == 1 || update.is_multiple_of(training.log_every));
+        let report = update == 1 || update.is_multiple_of(training.log_every);
         let profiling = training.profile_every != 0 && update.is_multiple_of(training.profile_every);
         let mut profile = [0_f64; 6];
         let mut phase = Instant::now();
@@ -815,8 +814,8 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
         let norm = optimizer.step(step)?;
         profile_boundary(profiling, compute.device, &mut phase, &mut profile[5]);
         if profiling {
-            eprintln!("profile step {update} (ms, synchronized): zero_grad {:.2}  load+transfer {:.2}  vae {:.2}  forward {:.2}  backward {:.2}  optimizer {:.2}",
-                profile[0], profile[1], profile[2], profile[3], profile[4], profile[5]);
+            log.line(format_args!("profile step {update} (ms, synchronized): zero_grad {:.2}  load+transfer {:.2}  vae {:.2}  forward {:.2}  backward {:.2}  optimizer {:.2}",
+                profile[0], profile[1], profile[2], profile[3], profile[4], profile[5]))?;
         }
         manifest.step = update;
         examples += total_rows;
@@ -836,11 +835,11 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                     .zip(averages)
                     .chain(std::iter::once(("grad", norm))),
             );
-            eprintln!(
+            log.line(format_args!(
                 "step {:>8}  {:>7.1} expr/s  {report}",
                 manifest.step,
                 examples as f64 / start.elapsed().as_secs_f64().max(0.001)
-            );
+            ))?;
             start = Instant::now();
             examples = 0;
         }
@@ -851,7 +850,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 &vs,
                 &optimizer,
                 frozen.as_ref(),
-                training.quiet,
+                log,
             )?;
             saved_step = manifest.step;
         }
@@ -868,9 +867,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
                 cfg.evaluation.seed,
                 valid_cache.as_ref(),
             )?;
-            if !training.quiet {
-                eprintln!("valid {:>7}  {metrics}", manifest.step);
-            }
+            log.line(format_args!("valid {:>7}  {metrics}", manifest.step))?;
         }
     }
     if manifest.step != saved_step {
@@ -880,7 +877,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute) -> Result<()> {
             &vs,
             &optimizer,
             frozen.as_ref(),
-            training.quiet,
+            log,
         )?;
     }
     Ok(())
@@ -1083,14 +1080,14 @@ mod tests {
         cfg.training.dit_run = root.join("dit");
         cfg.training.vae_steps = 1;
         cfg.training.dit_steps = 1;
-        cfg.training.quiet = false;
+        cfg.training.quiet = true;
         cfg.training.validate_every = 0;
-        let compute = || Compute {
+        let compute = || Ok(Compute {
             device: Device::Cpu,
             bf16: false,
             description: "synthetic fixture".into(),
             dit_symbol_weight: 0.05,
-        };
+        });
 
         cfg.data.database = root.join("vae.sqlite");
         cfg.data.train_splits = vec!["synthetic".into()];
@@ -1103,7 +1100,9 @@ mod tests {
             16,
             0.2,
         )?;
-        train_on(&cfg, Stage::Vae, compute())?;
+        train_with(&cfg, Stage::Vae, compute)?;
+        let vae_log = fs::read_to_string(cfg.training.vae_run.join("train.log"))?;
+        assert!(vae_log.contains("Saved step 1"));
 
         cfg.data.database = root.join("dit.sqlite");
         cfg.data.train_splits = vec!["train".into()];
@@ -1126,7 +1125,9 @@ mod tests {
         )?;
         assert_eq!(dit_data.accepted["train"], 33);
         assert_ne!(vae_data.fingerprint, dit_data.fingerprint);
-        train_on(&cfg, Stage::Dit, compute())?;
+        train_with(&cfg, Stage::Dit, compute)?;
+        let start_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        assert!(start_log.contains("Saved step 1"));
 
         let cached_run = root.join("dit-cached");
         fs::create_dir_all(&cached_run)?;
@@ -1136,10 +1137,15 @@ mod tests {
         cfg.training.dit_steps = 2;
         cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
         cfg.training.dit_accumulation_steps = 1;
-        let error = train_on(&cfg, Stage::Dit, compute()).unwrap_err();
+        let error = train_with(&cfg, Stage::Dit, compute).unwrap_err();
         assert!(error.to_string().contains("accumulation"));
         cfg.training.dit_accumulation_steps = 2;
-        train_on(&cfg, Stage::Dit, compute())?;
+        train_with(&cfg, Stage::Dit, compute)?;
+        let resumed_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        assert!(resumed_log.starts_with(&start_log));
+        assert!(resumed_log.contains("| resume ==="));
+        assert!(resumed_log.contains("diffmath: resume requires"));
+        assert!(resumed_log.contains("Saved step 2"));
         let mut saved = load(&cfg.training.dit_run, Device::Cpu)?;
         assert_eq!(saved.manifest.step, 2);
         assert_eq!(saved.manifest.accumulation_steps, 2);
@@ -1153,7 +1159,7 @@ mod tests {
         cfg.training.resume = false;
         cfg.training.vae_checkpoint = None;
         cfg.training.dit_run = root.join("dit-uninterrupted");
-        train_on(&cfg, Stage::Dit, compute())?;
+        train_with(&cfg, Stage::Dit, compute)?;
         let uninterrupted = load(&cfg.training.dit_run, Device::Cpu)?;
         for (name, tensor) in &saved.tensors {
             assert!(
@@ -1166,7 +1172,11 @@ mod tests {
         cfg.training.resume = true;
         cfg.training.cache_latents = true;
         cfg.training.prefetch_batches = 2;
-        train_on(&cfg, Stage::Dit, compute())?;
+        cfg.training.profile_every = 1;
+        train_with(&cfg, Stage::Dit, compute)?;
+        let cache_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        assert!(cache_log.contains("FP32 latent cache verified"));
+        assert!(cache_log.contains("profile step 2"));
         let cached = load(&cfg.training.dit_run, Device::Cpu)?;
         assert_eq!(cached.manifest.step, saved.manifest.step);
         for (name, tensor) in &saved.tensors {
