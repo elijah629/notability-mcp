@@ -79,13 +79,13 @@ run = "runs/dit-relast-rope-w512-l16-b128"
 steps = 0
 batch_size = 16
 seed = 42
-log_every = 1
+log_every = 5
 save_every = 500
 validate_every = 1000
 validation_batches = 16
 quiet = false
-# Capture synchronized phase timings on every update. Set to 0 for throughput benchmarks.
-profile_every = 1
+# Set to a positive update interval to enable synchronized phase timings.
+profile_every = 0
 
 [dit.model]
 width = 512
