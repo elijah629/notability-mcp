@@ -171,7 +171,7 @@ impl OptimizerConfig {
         &saved == configured
     }
 
-    /// Resolve only the explicitly requested LR extension. All original
+    /// Resolve only the explicitly requested LR schedule change. All original
     /// optimizer settings remain protected by the existing resume guard.
     pub fn resume_config(&self, configured: &Self, adamw: bool, completed: usize) -> Result<Self> {
         let mut saved_base = self.clone();
@@ -180,7 +180,7 @@ impl OptimizerConfig {
         requested_base.decay_extension = None;
         ensure!(
             saved_base.matches_for_resume(&requested_base, adamw),
-            "resume requires the original optimizer settings (use decay_extension to extend the DiT schedule)"
+            "resume requires the original optimizer settings (use decay_extension to adjust the DiT schedule)"
         );
         self.validate()?;
         configured.validate()?;
@@ -203,10 +203,6 @@ impl OptimizerConfig {
                     {
                         return Ok(resolved);
                     }
-                    ensure!(
-                        request.end_step > previous.end_step,
-                        "a further decay extension must increase end_step"
-                    );
                 } else {
                     ensure!(
                         self.decay_steps != 0 && request.end_step > self.decay_steps,
@@ -763,6 +759,46 @@ mod tests {
         assert_eq!(lr_multiplier(&fresh, true, 499), 1.);
         assert!((lr_multiplier(&fresh, true, 1_231_999) - 0.01).abs() < 1e-12);
         assert!(request.fresh_config(false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn active_extension_can_shorten_from_the_current_rate() -> Result<()> {
+        let original = OptimizerConfig {
+            dit_warmup_steps: 500,
+            decay_steps: 125_000,
+            ..Default::default()
+        };
+        let mut request = original.clone();
+        request.decay_extension = Some(DecayExtension {
+            end_step: 1_232_000,
+            min_lr_factor: 0.01,
+            anchor: None,
+        });
+        let extended = original.resume_config(&request, true, 80_640)?;
+
+        let completed = 105_836;
+        let end_step = completed + 500;
+        let floor = 0.1;
+        request.decay_extension = Some(DecayExtension {
+            end_step,
+            min_lr_factor: floor,
+            anchor: None,
+        });
+        assert!(original.resume_config(&request, true, completed).is_err());
+        assert!(extended.resume_config(&request, true, end_step).is_err());
+        let shortened = extended.resume_config(&request, true, completed)?;
+        let anchor = lr_multiplier(&extended, true, completed - 1);
+        assert!((lr_multiplier(&shortened, true, completed - 1) - anchor).abs() < 1e-12);
+        assert!(lr_multiplier(&shortened, true, completed) <= anchor);
+        assert!(lr_multiplier(&shortened, true, completed + 249) < anchor);
+        for update in [end_step - 1, end_step, end_step + 500] {
+            assert!((lr_multiplier(&shortened, true, update) - floor).abs() < 1e-12);
+        }
+        let persisted: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&shortened)?)?;
+        assert_eq!(persisted.resume_config(&request, true, end_step)?, shortened);
+        request.decay_extension.as_mut().unwrap().min_lr_factor = 0.5;
+        assert!(extended.resume_config(&request, true, completed).is_err());
         Ok(())
     }
 
