@@ -59,7 +59,7 @@ The defaults use model width 192, six attention heads, eight DiT blocks, and 32 
 For a 32-example DiT memorization run, set `data.train_fraction = 1.0` and
 `data.train_max_examples = 32`. Point `training.vae_checkpoint` at your
 trained VAE. Set `training.dit_run` to a fresh directory and
-`training.resume = false`, then run `nix run .#pipeline -- train_dit`.
+then run `nix run .#pipeline -- train_dit`.
 
 ## Resume-safe runtime optimizations
 
@@ -87,13 +87,12 @@ Use a new DiT run directory:
 [training]
 vae_run = "runs/vae-large"
 dit_run = "runs/dit-structural"
-resume = false
 dit_symbol_weight = 0.05
 ```
 
 Point both `evaluation.checkpoint` and `sampling.checkpoint` at
-`runs/dit-structural`. Run `nix run .#pipeline -- train_dit`. Set
-`resume = true` after the first run has saved a checkpoint. Do not retrain the
+`runs/dit-structural`. Run `nix run .#pipeline -- train_dit`. Pass
+`--resume` to continue after the first run has saved a checkpoint. Do not retrain the
 VAE or overwrite the previous DiT checkpoint. Alignment is a normalized-position
 interpolation because symbol-to-stroke durations are not explicitly annotated;
 it is an implementation choice, not an exact reproduction of the paper.

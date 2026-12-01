@@ -79,8 +79,6 @@ rmsprop_epsilon = 1e-8
 vae_run = "runs/vae-large"
 vae_checkpoint = "runs/vae-large/latest.ot"
 dit_run = "runs/dit-rope128"
-# Pass --resume when continuing either stage.
-resume = false
 
 vae_steps = 150000
 dit_steps = 0
