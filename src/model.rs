@@ -704,12 +704,12 @@ impl DitBlock {
         rotary: Option<&RotaryPositions>,
     ) -> Tensor {
         let m = self.modulation.forward(condition).unsqueeze(1).chunk(9, -1);
-        let y = self.norm.forward(x) * (&m[1] + 1.) + &m[0];
-        let x = x + &m[2] * self.self_attn.attend(&y, &y, valid, rotary);
-        let y = self.norm.forward(&x) * (&m[4] + 1.) + &m[3];
-        let x = x + &m[5] * self.cross_attn.forward(&y, graph, graph_mask);
-        let y = self.norm.forward(&x) * (&m[7] + 1.) + &m[6];
-        mask_values(&(x + &m[8] * self.ff.forward(&y)), valid)
+        let y = m[0].addcmul(&self.norm.forward(x), &(&m[1] + 1.));
+        let x = x.addcmul(&m[2], &self.self_attn.attend(&y, &y, valid, rotary));
+        let y = m[3].addcmul(&self.norm.forward(&x), &(&m[4] + 1.));
+        let x = x.addcmul(&m[5], &self.cross_attn.forward(&y, graph, graph_mask));
+        let y = m[6].addcmul(&self.norm.forward(&x), &(&m[7] + 1.));
+        mask_values(&x.addcmul(&m[8], &self.ff.forward(&y)), valid)
     }
 }
 

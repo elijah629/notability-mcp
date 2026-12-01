@@ -1,10 +1,73 @@
 //! Muon for hidden matrices; AdamW for DiT auxiliary parameters, RMSprop for VAE.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::{c_char, c_void},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tch::{COptimizer, Kind, Tensor, nn, no_grad};
+
+use crate::runtime::torch_result;
+
+unsafe extern "C" {
+    fn diffmath_gradient_norm(
+        gradients: *const *const c_void, size: usize, norm: *mut f64,
+    ) -> *const c_char;
+    fn diffmath_optimizer_writeback(
+        updates: *const OptimizerUpdate, size: usize, decay: f64,
+    ) -> *const c_char;
+}
+
+#[repr(C)]
+struct OptimizerUpdate {
+    value: *const c_void,
+    momentum: *const c_void,
+    next_momentum: *const c_void,
+    delta: *const c_void,
+    square_avg: *const c_void,
+    next_square_avg: *const c_void,
+}
+
+fn tensor_pointers<'a>(tensors: impl IntoIterator<Item = &'a Tensor>) -> Vec<*const c_void> {
+    tensors.into_iter().map(|tensor| tensor.as_ptr().cast()).collect()
+}
+
+fn writeback(
+    parameters: &[(&mut Parameter, Tensor)],
+    momentum: &[Tensor],
+    delta: &[Tensor],
+    square_avg: Option<&[Tensor]>,
+    decay: f64,
+) -> Result<()> {
+    let updates: Vec<_> = parameters.iter().enumerate().map(|(i, (parameter, _))| {
+        let (square_avg, next_square_avg) = match square_avg {
+            Some(next) => (
+                parameter.square_avg.as_ref().expect("optimizer second moment").as_ptr().cast(),
+                next[i].as_ptr().cast(),
+            ),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        OptimizerUpdate {
+            value: parameter.value.as_ptr().cast(),
+            momentum: parameter.momentum.as_ptr().cast(),
+            next_momentum: momentum[i].as_ptr().cast(),
+            delta: delta[i].as_ptr().cast(),
+            square_avg,
+            next_square_avg,
+        }
+    }).collect();
+    // All tensor handles and the array remain alive during the call.
+    unsafe { torch_result(diffmath_optimizer_writeback(updates.as_ptr(), updates.len(), decay)) }
+        .context("apply batched optimizer updates")
+}
+
+fn split_updates(flat: &Tensor, lengths: &[i64], parameters: &[(&mut Parameter, Tensor)]) -> Result<Vec<Tensor>> {
+    flat.f_split_with_sizes(lengths, 0)?.into_iter().zip(parameters)
+        .map(|(update, (parameter, _))| Ok(update.f_view(parameter.value.size().as_slice())?))
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -230,9 +293,11 @@ impl Optimizer {
                 })
                 .collect();
             ensure!(!gradients.is_empty(), "backward pass produced no gradients");
-            // Reduce each gradient independently instead of allocating a full-model copy.
-            let norms: Vec<_> = gradients.iter().map(Tensor::f_norm).collect::<Result<_, _>>()?;
-            let norm = f64::try_from(Tensor::f_stack(&norms, 0)?.f_norm()?)?;
+            let pointers = tensor_pointers(&gradients);
+            let mut norm = 0.;
+            // The tensors and pointer array stay alive for the call.
+            unsafe { torch_result(diffmath_gradient_norm(pointers.as_ptr(), pointers.len(), &mut norm)) }
+                .context("compute global gradient norm")?;
             ensure!(
                 norm.is_finite(),
                 "non-finite gradient norm at step {}",
@@ -363,7 +428,7 @@ fn step_muon(
     lr: f64,
     clip: f64,
 ) -> Result<()> {
-    let mut parameters = active(parameters);
+    let parameters = active(parameters);
     if parameters.is_empty() {
         return Ok(());
     }
@@ -415,16 +480,7 @@ fn step_muon(
         .f_to_kind(gradients.kind())?
         .f_mul_scalar(lr * shape_scale)?;
     let decay = 1.0 - lr * config.muon_weight_decay;
-    for (((parameter, _), momentum), delta) in parameters
-        .iter_mut()
-        .zip(buffers.f_unbind(0)?)
-        .zip(delta.f_unbind(0)?)
-    {
-        parameter.momentum.f_copy_(&momentum)?;
-        let _ = parameter.value.f_mul_scalar_(decay)?;
-        let _ = parameter.value.f_sub_(&delta)?;
-    }
-    Ok(())
+    writeback(&parameters, &buffers.f_unbind(0)?, &delta.f_contiguous()?.f_unbind(0)?, None, decay)
 }
 
 fn step_rmsprop(
@@ -433,7 +489,7 @@ fn step_rmsprop(
     lr: f64,
     clip: f64,
 ) -> Result<()> {
-    let mut parameters = active(parameters);
+    let parameters = active(parameters);
     if parameters.is_empty() {
         return Ok(());
     }
@@ -460,26 +516,13 @@ fn step_rmsprop(
         .f_add(&normalized)?;
     let delta = momentum.f_mul_scalar(lr)?;
 
-    let updates = avg
-        .f_split_with_sizes(&lengths, 0)?
-        .into_iter()
-        .zip(momentum.f_split_with_sizes(&lengths, 0)?)
-        .zip(delta.f_split_with_sizes(&lengths, 0)?);
-    for ((parameter, _), ((avg, momentum), delta)) in parameters.iter_mut().zip(updates) {
-        let shape = parameter.value.size();
-        parameter
-            .square_avg
-            .as_mut()
-            .expect("RMSprop state")
-            .f_copy_(&avg.f_reshape(shape.as_slice())?)?;
-        parameter
-            .momentum
-            .f_copy_(&momentum.f_reshape(shape.as_slice())?)?;
-        let _ = parameter
-            .value
-            .f_sub_(&delta.f_reshape(shape.as_slice())?)?;
-    }
-    Ok(())
+    writeback(
+        &parameters,
+        &split_updates(&momentum, &lengths, &parameters)?,
+        &split_updates(&delta, &lengths, &parameters)?,
+        Some(&split_updates(&avg, &lengths, &parameters)?),
+        1.,
+    )
 }
 
 /// Batch AdamW by update count and decay policy. This preserves per-parameter
@@ -514,19 +557,13 @@ fn step_adamw(
         let denominator = avg.f_div_scalar(correction2)?.f_sqrt()?
             .f_add_scalar(config.adamw_epsilon)?;
         let delta = momentum.f_div(&denominator)?.f_mul_scalar(lr / correction1)?;
-        let updates = avg.f_split_with_sizes(&lengths, 0)?.into_iter()
-            .zip(momentum.f_split_with_sizes(&lengths, 0)?)
-            .zip(delta.f_split_with_sizes(&lengths, 0)?);
-        for ((parameter, _), ((avg, momentum), delta)) in group.into_iter().zip(updates) {
-            let shape = parameter.value.size();
-            parameter.square_avg.as_mut().expect("AdamW state")
-                .f_copy_(&avg.f_reshape(shape.as_slice())?)?;
-            parameter.momentum.f_copy_(&momentum.f_reshape(shape.as_slice())?)?;
-            if decay {
-                let _ = parameter.value.f_mul_scalar_(1. - lr * config.adamw_weight_decay)?;
-            }
-            let _ = parameter.value.f_sub_(&delta.f_reshape(shape.as_slice())?)?;
-        }
+        writeback(
+            &group,
+            &split_updates(&momentum, &lengths, &group)?,
+            &split_updates(&delta, &lengths, &group)?,
+            Some(&split_updates(&avg, &lengths, &group)?),
+            if decay { 1. - lr * config.adamw_weight_decay } else { 1. },
+        )?;
     }
     Ok(())
 }

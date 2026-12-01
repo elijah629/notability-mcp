@@ -197,6 +197,7 @@ pub struct Dit {
     pub symbol_weight: f64,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
+    pub pin_prefetched_batches: bool,
     pub latent_stats_batches: usize,
     pub latent_std_floor: f64,
 }
@@ -212,6 +213,7 @@ impl Default for Dit {
             symbol_weight: 0.05,
             cache_latents: false,
             prefetch_batches: 2,
+            pin_prefetched_batches: false,
             latent_stats_batches: 64,
             latent_std_floor: 0.05,
         }

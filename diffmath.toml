@@ -70,6 +70,7 @@ symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
 prefetch_batches = 2
+pin_prefetched_batches = true
 latent_stats_batches = 64
 latent_std_floor = 0.05
 

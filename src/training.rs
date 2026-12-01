@@ -706,6 +706,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
     let mut train_cache = None;
     let mut valid_cache = None;
     let mut prefetch = None;
+    let pin_memory = dit.pin_prefetched_batches && matches!(compute.device, Device::Cuda(_));
     if dit.cache_latents && stage == Stage::Dit {
         let vae = frozen.as_ref().expect("DiT frozen VAE");
         let key = cache_key(&manifest, vae, cfg, &compute)?;
@@ -729,7 +730,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                 training.seed, &manifest.tokens, data.train_fraction, data.train_max_examples,
             )?;
             let first = manifest.step.checked_mul(accumulation_steps).context("prefetch index overflow")?;
-            prefetch = Some(Prefetch::new(worker_source, cache, first, dit.prefetch_batches));
+            prefetch = Some(Prefetch::new(worker_source, cache, first, dit.prefetch_batches, pin_memory));
         } else {
             train_cache = Some(cache);
         }
@@ -774,10 +775,16 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             for index in microbatches {
                 let (out, rows) = if prefetch.is_some() || train_cache.is_some() {
                     let batch = if let Some(prefetch) = &prefetch {
-                        prefetch.next(index)?
+                        let batch = prefetch.next(index)?;
+                        if pin_memory {
+                            batch.to_device_async(compute.device)?
+                        } else {
+                            batch.to_device(compute.device)
+                        }
                     } else {
-                        train_cache.as_ref().expect("cache").batch(&source.batch_ids(index, true))?
-                    }.to_device(compute.device);
+                        train_cache.as_ref().expect("cache")
+                            .batch(&source.batch_ids(index, true))?.to_device(compute.device)
+                    };
                     profile_boundary(profiling, compute.device, &mut phase, &mut profile[1]);
                     seed(training.seed, index + 1);
                     let out = net.cached_loss(&batch, true, frozen.as_ref().expect("cached VAE"), compute.dit_symbol_weight);

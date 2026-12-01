@@ -1,5 +1,7 @@
+use std::ffi::{CStr, c_char, c_void};
+
 use anyhow::{Context, Result, ensure};
-use tch::{Cuda, Device};
+use tch::{Cuda, Device, Tensor};
 
 use crate::config::{Precision, Runtime};
 
@@ -11,6 +13,24 @@ unsafe extern "C" {
     fn diffmath_exit_autocast(previous: bool);
     fn diffmath_set_memory_efficient_attention(enabled: bool);
     fn diffmath_set_fast_fp32_matmul();
+    fn diffmath_pin_memory(source: *const c_void, pinned: *mut *mut c_void) -> *const c_char;
+}
+
+/// The pointer must be null or the calling thread's current native error string.
+pub unsafe fn torch_result(error: *const c_char) -> Result<()> {
+    if !error.is_null() {
+        anyhow::bail!("{}", unsafe { CStr::from_ptr(error) }.to_string_lossy());
+    }
+    Ok(())
+}
+
+pub fn pin_memory(tensor: Tensor) -> Result<Tensor> {
+    let mut pinned = std::ptr::null_mut();
+    // The source handle lives through the call. LibTorch returns a newly owned handle.
+    unsafe {
+        torch_result(diffmath_pin_memory(tensor.as_ptr().cast(), &mut pinned))?;
+        Ok(Tensor::from_ptr(pinned.cast()))
+    }
 }
 
 // LibTorch keeps autocast state on the calling thread.

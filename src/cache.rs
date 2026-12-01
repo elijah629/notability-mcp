@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use sha2::{Digest, Sha256};
 use tch::{Device, Kind, Tensor};
 
-use crate::{corpus::BatchSource, run_log::RunLog};
+use crate::{corpus::BatchSource, run_log::RunLog, runtime};
 
 pub struct LatentBatch {
     pub clean: Tensor,
@@ -23,6 +23,16 @@ pub struct LatentBatch {
 }
 
 impl LatentBatch {
+    fn try_map(self, mut map: impl FnMut(Tensor) -> Result<Tensor>) -> Result<Self> {
+        Ok(Self {
+            clean: map(self.clean)?,
+            valid: map(self.valid)?,
+            tree: map(self.tree)?,
+            count: map(self.count)?,
+            points: map(self.points)?,
+        })
+    }
+
     pub fn to_device(self, device: Device) -> Self {
         Self {
             clean: self.clean.to_device(device),
@@ -31,6 +41,10 @@ impl LatentBatch {
             count: self.count.to_device(device),
             points: self.points.to_device(device),
         }
+    }
+
+    pub fn to_device_async(self, device: Device) -> Result<Self> {
+        self.try_map(|tensor| Ok(tensor.f_to_device_(device, tensor.kind(), true, false)?))
     }
 }
 
@@ -167,19 +181,28 @@ impl LatentCache {
 }
 
 /// The worker owns a separate read-only connection and deterministic batch planner.
-/// No GPU calls or random tensor operations take place on this thread.
+/// Optional page locking happens on the worker. Copies and compute stay on the training stream.
 pub struct Prefetch {
     receiver: Option<Receiver<(usize, Result<LatentBatch>)>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Prefetch {
-    pub fn new(mut source: BatchSource, cache: LatentCache, first: usize, depth: usize) -> Self {
+    pub fn new(
+        mut source: BatchSource, cache: LatentCache, first: usize, depth: usize,
+        pin_memory: bool,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(depth);
         let worker = thread::spawn(move || {
             for index in first.. {
                 let ids = source.batch_ids(index, true);
-                let result = cache.batch(&ids);
+                let result = cache.batch(&ids).and_then(|batch| {
+                    if pin_memory {
+                        batch.try_map(runtime::pin_memory).context("pin prefetched latent batch")
+                    } else {
+                        Ok(batch)
+                    }
+                });
                 let failed = result.is_err();
                 if sender.send((index, result)).is_err() || failed {
                     break;

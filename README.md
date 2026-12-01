@@ -67,6 +67,8 @@ Positional frequency vectors and RoPE tables are cached by device and dtype; glo
 
 The checked-in config enables `dit.cache_latents = true` and `dit.prefetch_batches = 2`. The first DiT launch creates persistent FP32 latent and encoded graph caches for the training and validation splits as `latents-<hash>.sqlite` in the DiT run directory. The DiT builds them atomically and verifies representative live encodings, including shuffled batches. This takes disk space and a one-time encoding pass. CPU prefetch follows the original deterministic batch order, and GPU transfers run on the training thread. These options can be changed when using `--resume`. The cache check uses a tolerance for floating-point differences across batch shapes. Set `dit.cache_latents = false` to use live VAE encodings.
 
+With `dit.pin_prefetched_batches = true`, the prefetch worker page-locks cached batches and the trainer queues non-blocking copies on the training stream. DiT blocks fuse pointwise AdaLN and gated residual arithmetic. The optimizer batches gradient norms and tensor writebacks. These changes use the same checkpoint, optimizer state, and batch plan. Floating-point rounding may differ.
+
 For opt-in timing, set `dit.training.profile_every = 100` (or another positive interval). This prints synchronized wall times for batch preparation/transfers, live VAE encoding, forward, backward and optimizer phases. The measurement introduces synchronization, so use `profile_every = 0` for sustained throughput benchmarks. It does not alter the checkpoint or batch order.
 
 ## Retrain DiT with direct structural conditioning
