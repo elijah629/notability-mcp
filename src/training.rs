@@ -13,7 +13,7 @@ use tch::{Device, Kind, Tensor, nn, no_grad};
 
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
-    config::{Config, Stage, Training},
+    config::{Config, Dit, Stage},
     corpus::{self, BatchSource},
     model::{Loss, MathDit, MathVae, ModelConfig, SampleOptions, is_auxiliary},
     optim::{Optimizer, OptimizerConfig},
@@ -267,7 +267,7 @@ fn verify_cache(source: &mut BatchSource, cache: &LatentCache, vae: &FrozenVae, 
                 cached.count.equal(&count) && cached.points.equal(&points),
                 "latent cache batch layout differs from original");
             ensure!(cached.clean.allclose(&clean, 1e-4, 1e-4, false),
-                "cached VAE latents differ from live encoding; disable training.cache_latents");
+                "cached VAE latents differ from live encoding; disable dit.cache_latents");
         }
     }
     Ok(())
@@ -276,7 +276,7 @@ fn verify_cache(source: &mut BatchSource, cache: &LatentCache, vae: &FrozenVae, 
 fn frozen_from(
     checkpoint: &mut Checkpoint,
     device: Device,
-    training_data: Option<(&mut BatchSource, &Training, &[String])>,
+    training_data: Option<(&mut BatchSource, &Dit, &[String])>,
 ) -> Result<FrozenVae> {
     let mut weights = nn::VarStore::new(device);
     let manifest = &checkpoint.manifest;
@@ -428,7 +428,7 @@ impl Compute {
             device: gpu.device(),
             bf16: gpu.bf16,
             description: gpu.description(),
-            dit_symbol_weight: cfg.training.dit_symbol_weight,
+            dit_symbol_weight: cfg.dit.symbol_weight,
         })
     }
 
@@ -501,11 +501,15 @@ fn run_lock(path: &Path) -> Result<File> {
 }
 
 pub fn train(cfg: &Config, stage: Stage, resume: bool) -> Result<()> {
-    cfg.training.validate_run(stage)?;
+    let training = cfg.stage(stage);
+    training.validate_run(stage)?;
     train_with(cfg, stage, resume, || {
         cfg.data.validate_training()?;
-        cfg.training.validate()?;
-        cfg.model.validate()?;
+        training.validate()?;
+        if stage == Stage::Dit {
+            cfg.dit.validate()?;
+        }
+        cfg.model(stage).validate()?;
         let compute = Compute::new(cfg)?;
         runtime::configure_training(&cfg.runtime);
         Ok(compute)
@@ -518,9 +522,10 @@ fn train_with(
     resume: bool,
     compute: impl FnOnce() -> Result<Compute>,
 ) -> Result<()> {
-    let run = cfg.training.run(stage);
+    let training = cfg.stage(stage);
+    let run = training.run(stage);
     let _lock = run_lock(run)?;
-    let mut log = RunLog::open(run, cfg.training.quiet)?;
+    let mut log = RunLog::open(run, training.quiet)?;
     let mode = if resume { "resume" } else { "start" };
     log.line(format_args!("=== {} | {mode} ===", run.display()))?;
     let result = compute().and_then(|compute| train_on(cfg, stage, resume, compute, &mut log));
@@ -533,11 +538,12 @@ fn train_with(
 }
 
 fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mut RunLog) -> Result<()> {
-    let training = &cfg.training;
+    let training = cfg.stage(stage);
+    let dit = &cfg.dit;
     let step_limit = training.step_limit(stage);
     let accumulation_steps = match stage {
         Stage::Vae => 1,
-        Stage::Dit => training.dit_accumulation_steps,
+        Stage::Dit => dit.accumulation_steps,
     };
     let data = &cfg.data;
     let run = training.run(stage);
@@ -562,7 +568,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
         seed: training.seed,
     };
     let tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
-    let mut model = cfg.model.clone();
+    let mut model = cfg.model(stage).clone();
     model.dit_rope &= stage == Stage::Dit;
     let mut manifest = Manifest {
         version: VERSION,
@@ -573,7 +579,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
         max_tokens: corpus.max_tokens,
         tokens,
         model,
-        optimizer: cfg.optimizer.clone(),
+        optimizer: cfg.optimizer(stage).clone(),
         dit_adamw: stage == Stage::Dit,
         vae: None,
         selection,
@@ -595,11 +601,12 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
                 && saved.accumulation_steps == manifest.accumulation_steps
-                && saved.optimizer == manifest.optimizer
+                && saved.optimizer.matches_for_resume(&manifest.optimizer, manifest.dit_adamw)
                 && saved.dit_adamw == manifest.dit_adamw,
             "resume requires the original corpus, data selection, model, batch size, accumulation, seed, and optimizer settings"
         );
         manifest.step = saved.step;
+        manifest.optimizer = saved.optimizer.clone();
         Some(cp)
     } else {
         None
@@ -611,15 +618,15 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
     }
 
     let mut pretrained = if stage == Stage::Dit && previous.is_none() {
-        let path = training
+        let path = dit
             .vae_checkpoint
             .as_deref()
-            .unwrap_or(&training.vae_run);
+            .unwrap_or_else(|| cfg.vae.training.run(Stage::Vae));
         let cp = load(path, compute.device)?;
         let vae = &cp.manifest;
         ensure!(
             vae.stage == Stage::Vae && vae.step > 0,
-            "training.vae_checkpoint must be a trained VAE"
+            "dit.vae_checkpoint must be a trained VAE"
         );
         manifest.model.latent = vae.model.latent;
         manifest.vae = Some(VaeMetadata {
@@ -662,7 +669,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
     seed(training.seed, 0);
     let vs = nn::VarStore::new(compute.device);
     let net = Net::new(stage, &vs, &manifest.model, manifest.tokens.len());
-    let mut optimizer = Optimizer::new(&vs, cfg.optimizer.clone(), manifest.dit_adamw, |name| {
+    let mut optimizer = Optimizer::new(&vs, manifest.optimizer.clone(), manifest.dit_adamw, |name| {
         is_auxiliary(name) || (manifest.dit_adamw && name == "input.weight")
     })?;
     if let Some(cp) = &mut previous {
@@ -678,7 +685,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             Some(frozen_from(
                 pretrained.as_mut().context("missing pretrained VAE")?,
                 compute.device,
-                Some((&mut source, training, &manifest.tokens)),
+                Some((&mut source, dit, &manifest.tokens)),
             )?)
         }
     };
@@ -699,7 +706,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
     let mut train_cache = None;
     let mut valid_cache = None;
     let mut prefetch = None;
-    if training.cache_latents && stage == Stage::Dit {
+    if dit.cache_latents && stage == Stage::Dit {
         let vae = frozen.as_ref().expect("DiT frozen VAE");
         let key = cache_key(&manifest, vae, cfg, &compute)?;
         let channels = manifest.model.latent as usize;
@@ -716,13 +723,13 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
             verify_cache(valid, &cache, vae, compute.device)?;
             valid_cache = Some(cache);
         }
-        if training.prefetch_batches > 0 {
+        if dit.prefetch_batches > 0 {
             let worker_source = BatchSource::new(
                 &data.database, &manifest.selection.splits, training.batch_size,
                 training.seed, &manifest.tokens, data.train_fraction, data.train_max_examples,
             )?;
             let first = manifest.step.checked_mul(accumulation_steps).context("prefetch index overflow")?;
-            prefetch = Some(Prefetch::new(worker_source, cache, first, training.prefetch_batches));
+            prefetch = Some(Prefetch::new(worker_source, cache, first, dit.prefetch_batches));
         } else {
             train_cache = Some(cache);
         }
@@ -1076,17 +1083,20 @@ mod tests {
         tar.into_inner()?.finish()?;
 
         let mut cfg: Config = toml_edit::de::from_str("")?;
-        cfg.model.width = 16;
-        cfg.model.heads = 2;
-        cfg.model.latent = 4;
-        cfg.model.layers = 1;
-        cfg.optimizer.muon_bf16 = false;
-        cfg.training.vae_run = root.join("vae");
-        cfg.training.dit_run = root.join("dit");
-        cfg.training.vae_steps = 1;
-        cfg.training.dit_steps = 1;
-        cfg.training.quiet = true;
-        cfg.training.validate_every = 0;
+        cfg.vae.model.width = 16;
+        cfg.vae.model.heads = 2;
+        cfg.vae.model.latent = 4;
+        cfg.vae.model.layers = 1;
+        cfg.vae.optimizer.muon_bf16 = false;
+        cfg.dit.optimizer.muon_bf16 = false;
+        cfg.vae.training.run = Some(root.join("vae-fixture"));
+        cfg.dit.training.run = Some(root.join("dit-fixture"));
+        cfg.vae.training.steps = Some(1);
+        cfg.dit.training.steps = Some(1);
+        cfg.vae.training.quiet = true;
+        cfg.dit.training.quiet = true;
+        cfg.vae.training.validate_every = 0;
+        cfg.dit.training.validate_every = 0;
         let compute = || Ok(Compute {
             device: Device::Cpu,
             bf16: false,
@@ -1106,19 +1116,19 @@ mod tests {
             0.2,
         )?;
         train_with(&cfg, Stage::Vae, false, compute)?;
-        let vae_log = fs::read_to_string(cfg.training.vae_run.join("train.log"))?;
+        let vae_log = fs::read_to_string(cfg.vae.training.run(Stage::Vae).join("train.log"))?;
         assert!(vae_log.contains("Saved step 1"));
 
         cfg.data.database = root.join("dit.sqlite");
         cfg.data.train_splits = vec!["train".into()];
         cfg.data.train_max_examples = Some(32);
-        cfg.training.seed += 1;
-        cfg.training.batch_size = 12;
-        cfg.training.dit_accumulation_steps = 2;
-        cfg.model.width = 32;
-        cfg.model.heads = 4;
-        cfg.model.latent = 8;
-        cfg.model.dit_rope = true;
+        cfg.dit.training.seed += 1;
+        cfg.dit.training.batch_size = 12;
+        cfg.dit.accumulation_steps = 2;
+        cfg.dit.model.width = 32;
+        cfg.dit.model.heads = 4;
+        cfg.dit.model.latent = 8;
+        cfg.dit.model.dit_rope = true;
         let dit_data = corpus::prepare(
             &archive,
             &cfg.data.database,
@@ -1131,26 +1141,26 @@ mod tests {
         assert_eq!(dit_data.accepted["train"], 33);
         assert_ne!(vae_data.fingerprint, dit_data.fingerprint);
         train_with(&cfg, Stage::Dit, false, compute)?;
-        let start_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        let start_log = fs::read_to_string(cfg.dit.training.run(Stage::Dit).join("train.log"))?;
         assert!(start_log.contains("Saved step 1"));
 
         let cached_run = root.join("dit-cached");
         fs::create_dir_all(&cached_run)?;
-        fs::copy(cfg.training.dit_run.join(LATEST), cached_run.join(LATEST))?;
+        fs::copy(cfg.dit.training.run(Stage::Dit).join(LATEST), cached_run.join(LATEST))?;
 
-        cfg.training.dit_steps = 2;
-        cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
-        cfg.training.dit_accumulation_steps = 1;
+        cfg.dit.training.steps = Some(2);
+        cfg.dit.vae_checkpoint = Some(root.join("missing.ot"));
+        cfg.dit.accumulation_steps = 1;
         let error = train_with(&cfg, Stage::Dit, true, compute).unwrap_err();
         assert!(error.to_string().contains("accumulation"));
-        cfg.training.dit_accumulation_steps = 2;
+        cfg.dit.accumulation_steps = 2;
         train_with(&cfg, Stage::Dit, true, compute)?;
-        let resumed_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        let resumed_log = fs::read_to_string(cfg.dit.training.run(Stage::Dit).join("train.log"))?;
         assert!(resumed_log.starts_with(&start_log));
         assert!(resumed_log.contains("| resume ==="));
         assert!(resumed_log.contains("diffmath: resume requires"));
         assert!(resumed_log.contains("Saved step 2"));
-        let mut saved = load(&cfg.training.dit_run, Device::Cpu)?;
+        let mut saved = load(cfg.dit.training.run(Stage::Dit), Device::Cpu)?;
         assert_eq!(saved.manifest.step, 2);
         assert_eq!(saved.manifest.accumulation_steps, 2);
         assert_eq!(saved.manifest.selection.max_examples, Some(32));
@@ -1160,10 +1170,10 @@ mod tests {
         assert!(saved.tensors.contains_key("model.position.weight"));
         assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
 
-        cfg.training.vae_checkpoint = None;
-        cfg.training.dit_run = root.join("dit-uninterrupted");
+        cfg.dit.vae_checkpoint = None;
+        cfg.dit.training.run = Some(root.join("dit-uninterrupted"));
         train_with(&cfg, Stage::Dit, false, compute)?;
-        let uninterrupted = load(&cfg.training.dit_run, Device::Cpu)?;
+        let uninterrupted = load(cfg.dit.training.run(Stage::Dit), Device::Cpu)?;
         for (name, tensor) in &saved.tensors {
             assert!(
                 tensor.equal(&uninterrupted.tensors[name]),
@@ -1171,15 +1181,15 @@ mod tests {
             );
         }
 
-        cfg.training.dit_run = cached_run;
-        cfg.training.cache_latents = true;
-        cfg.training.prefetch_batches = 2;
-        cfg.training.profile_every = 1;
+        cfg.dit.training.run = Some(cached_run);
+        cfg.dit.cache_latents = true;
+        cfg.dit.prefetch_batches = 2;
+        cfg.dit.training.profile_every = 1;
         train_with(&cfg, Stage::Dit, true, compute)?;
-        let cache_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
+        let cache_log = fs::read_to_string(cfg.dit.training.run(Stage::Dit).join("train.log"))?;
         assert!(cache_log.contains("FP32 latent cache verified"));
         assert!(cache_log.contains("profile step 2"));
-        let cached = load(&cfg.training.dit_run, Device::Cpu)?;
+        let cached = load(cfg.dit.training.run(Stage::Dit), Device::Cpu)?;
         assert_eq!(cached.manifest.step, saved.manifest.step);
         for (name, tensor) in &saved.tensors {
             let other = &cached.tensors[name];

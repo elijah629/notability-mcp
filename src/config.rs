@@ -67,11 +67,9 @@ pub struct Config {
     #[serde(default)]
     pub data: Data,
     #[serde(default)]
-    pub model: ModelConfig,
+    pub vae: Vae,
     #[serde(default)]
-    pub optimizer: OptimizerConfig,
-    #[serde(default)]
-    pub training: Training,
+    pub dit: Dit,
     #[serde(default)]
     pub evaluation: Evaluation,
     #[serde(default)]
@@ -86,6 +84,27 @@ impl Config {
         toml_edit::de::from_str(&input).with_context(|| {
             format!("Read settings from {CONFIG_PATH}. Select the action on the command line")
         })
+    }
+
+    pub fn stage(&self, stage: Stage) -> &Training {
+        match stage {
+            Stage::Vae => &self.vae.training,
+            Stage::Dit => &self.dit.training,
+        }
+    }
+
+    pub fn model(&self, stage: Stage) -> &ModelConfig {
+        match stage {
+            Stage::Vae => &self.vae.model,
+            Stage::Dit => &self.dit.model,
+        }
+    }
+
+    pub fn optimizer(&self, stage: Stage) -> &OptimizerConfig {
+        match stage {
+            Stage::Vae => &self.vae.optimizer,
+            Stage::Dit => &self.dit.optimizer,
+        }
     }
 }
 
@@ -169,17 +188,80 @@ fn validate_splits(splits: &[String], allowed: &[&str]) -> Result<()> {
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Training {
-    pub vae_run: PathBuf,
-    pub dit_run: PathBuf,
+pub struct Dit {
+    pub training: Training,
+    pub model: ModelConfig,
+    pub optimizer: OptimizerConfig,
     pub vae_checkpoint: Option<PathBuf>,
-    pub vae_steps: usize,
-    pub dit_steps: usize,
-    pub dit_accumulation_steps: usize,
-    pub dit_symbol_weight: f64,
+    pub accumulation_steps: usize,
+    pub symbol_weight: f64,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
-    pub profile_every: usize,
+    pub latent_stats_batches: usize,
+    pub latent_std_floor: f64,
+}
+
+impl Default for Dit {
+    fn default() -> Self {
+        Self {
+            training: Training::default(),
+            model: ModelConfig::default(),
+            optimizer: OptimizerConfig::default(),
+            vae_checkpoint: None,
+            accumulation_steps: 1,
+            symbol_weight: 0.05,
+            cache_latents: false,
+            prefetch_batches: 2,
+            latent_stats_batches: 64,
+            latent_std_floor: 0.05,
+        }
+    }
+}
+
+impl Dit {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.symbol_weight.is_finite() && self.symbol_weight >= 0.,
+            "dit.symbol_weight must be finite and nonnegative"
+        );
+        ensure!(
+            self.prefetch_batches <= 32,
+            "dit.prefetch_batches must be at most 32"
+        );
+        ensure!(
+            self.accumulation_steps > 0
+                && self
+                    .training
+                    .batch_size
+                    .checked_mul(self.accumulation_steps)
+                    .is_some(),
+            "dit.accumulation_steps must be positive and fit with dit.training.batch_size"
+        );
+        ensure!(
+            self.latent_stats_batches > 0,
+            "dit.latent_stats_batches must be positive"
+        );
+        ensure!(
+            self.latent_std_floor.is_finite() && self.latent_std_floor > 0.0,
+            "dit.latent_std_floor must be finite and positive"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Vae {
+    pub training: Training,
+    pub model: ModelConfig,
+    pub optimizer: OptimizerConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Training {
+    pub run: Option<PathBuf>,
+    pub steps: Option<usize>,
     pub batch_size: usize,
     pub seed: u64,
     pub log_every: usize,
@@ -187,23 +269,14 @@ pub struct Training {
     pub save_every: usize,
     pub validate_every: usize,
     pub validation_batches: usize,
-    pub latent_stats_batches: usize,
-    pub latent_std_floor: f64,
+    pub profile_every: usize,
 }
 
 impl Default for Training {
     fn default() -> Self {
         Self {
-            vae_run: "runs/vae-default".into(),
-            dit_run: "runs/dit-default".into(),
-            vae_checkpoint: None,
-            vae_steps: 25_000,
-            dit_steps: 0,
-            dit_accumulation_steps: 1,
-            dit_symbol_weight: 0.05,
-            cache_latents: false,
-            prefetch_batches: 2,
-            profile_every: 0,
+            run: None,
+            steps: None,
             batch_size: 32,
             seed: 42,
             log_every: 25,
@@ -211,18 +284,17 @@ impl Default for Training {
             save_every: 500,
             validate_every: 1_000,
             validation_batches: 16,
-            latent_stats_batches: 64,
-            latent_std_floor: 0.05,
+            profile_every: 0,
         }
     }
 }
 
 impl Training {
     pub fn run(&self, stage: Stage) -> &Path {
-        match stage {
-            Stage::Vae => &self.vae_run,
-            Stage::Dit => &self.dit_run,
-        }
+        self.run.as_deref().unwrap_or_else(|| match stage {
+            Stage::Vae => Path::new("runs/vae-default"),
+            Stage::Dit => Path::new("runs/dit-default"),
+        })
     }
 
     pub fn validate_run(&self, stage: Stage) -> Result<()> {
@@ -238,51 +310,30 @@ impl Training {
             });
         ensure!(
             path.parent() == Some(Path::new("runs")) && valid_name,
-            "training.{label}_run must use runs/{label}-<name>"
+            "{label} run must use runs/{label}-<name>"
         );
         Ok(())
     }
 
     pub fn step_limit(&self, stage: Stage) -> Option<usize> {
-        let limit = match stage {
-            Stage::Vae => self.vae_steps,
-            Stage::Dit => self.dit_steps,
-        };
+        let limit = self.steps.unwrap_or(match stage {
+            Stage::Vae => 25_000,
+            Stage::Dit => 0,
+        });
         (limit != 0).then_some(limit)
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.dit_symbol_weight.is_finite() && self.dit_symbol_weight >= 0.,
-            "training.dit_symbol_weight must be finite and nonnegative"
-        );
-        ensure!(
-            self.prefetch_batches <= 32,
-            "training.prefetch_batches must be at most 32"
-        );
-        ensure!(
-            self.dit_accumulation_steps > 0
-                && self
-                    .batch_size
-                    .checked_mul(self.dit_accumulation_steps)
-                    .is_some(),
-            "training.dit_accumulation_steps must be positive and fit with training.batch_size"
-        );
         ensure!(
             [
                 self.batch_size,
                 self.log_every,
                 self.save_every,
                 self.validation_batches,
-                self.latent_stats_batches
             ]
             .into_iter()
             .all(|n| n > 0),
             "training batch sizes and intervals must be positive; validate_every = 0 disables validation"
-        );
-        ensure!(
-            self.latent_std_floor.is_finite() && self.latent_std_floor > 0.0,
-            "training.latent_std_floor must be finite and positive"
         );
         Ok(())
     }

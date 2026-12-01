@@ -14,13 +14,23 @@ max_points = 512
 max_tokens = 192
 point_spacing = 0.022
 
-[model]
+[vae.training]
+run = "runs/vae-stroke-w512-l16-z192"
+steps = 150000
+batch_size = 16
+seed = 42
+log_every = 25
+save_every = 500
+validate_every = 1000
+validation_batches = 16
+quiet = false
+
+[vae.model]
 width = 512
 latent = 192
 heads = 8
 layers = 16
 
-# VAE objectives
 coord_beta = 0.06
 tangent_beta = 0.02
 tangent_weight = 0.5
@@ -33,13 +43,7 @@ symbol_weight = 0.05
 relation_weight = 0.04
 depth_weight = 0.01
 
-# DiT objectives
-diffusion_timesteps = 1000
-dit_rope = true
-condition_dropout = 0.1
-length_weight = 0.05
-
-[optimizer]
+[vae.optimizer]
 # Muon: hidden weight matrices
 muon_lr = 0.003
 muon_momentum = 0.95
@@ -49,6 +53,61 @@ muon_bf16 = true
 muon_ns_steps = 5
 muon_ns_coefficients = [3.4445, -4.775, 2.0315]
 muon_epsilon = 1e-7
+
+warmup_start_factor = 0.1
+max_grad_norm = 1.0
+
+aux_lr = 0.0002
+warmup_steps = 200
+rmsprop_alpha = 0.99
+rmsprop_momentum = 0.9
+rmsprop_epsilon = 1e-8
+
+[dit]
+vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.ot"
+accumulation_steps = 8
+symbol_weight = 0.0
+# Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
+cache_latents = true
+prefetch_batches = 2
+latent_stats_batches = 64
+latent_std_floor = 0.05
+
+[dit.training]
+run = "runs/dit-relast-rope-w512-l16-b128"
+steps = 0
+batch_size = 16
+seed = 42
+log_every = 25
+save_every = 500
+validate_every = 1000
+validation_batches = 16
+quiet = false
+profile_every = 0
+
+[dit.model]
+width = 512
+heads = 8
+layers = 16
+
+diffusion_timesteps = 1000
+dit_rope = true
+condition_dropout = 0.1
+length_weight = 0.05
+
+[dit.optimizer]
+# Muon: hidden weight matrices
+muon_lr = 0.003
+muon_momentum = 0.95
+muon_weight_decay = 0.01
+muon_nesterov = true
+muon_bf16 = true
+muon_ns_steps = 5
+muon_ns_coefficients = [3.4445, -4.775, 2.0315]
+muon_epsilon = 1e-7
+
+warmup_start_factor = 0.1
+max_grad_norm = 1.0
 
 # AdamW: DiT auxiliary parameters
 adamw_lr = 0.0003
@@ -62,53 +121,17 @@ dit_warmup_steps = 500
 decay_steps = 125000
 min_lr_factor = 0.1
 
-# Shared optimizer settings
-warmup_start_factor = 0.1
-max_grad_norm = 1.0
-
-# VAE optimizer settings
-aux_lr = 0.0002
-warmup_steps = 200
-rmsprop_alpha = 0.99
-rmsprop_momentum = 0.9
-rmsprop_epsilon = 1e-8
-
-[training]
-# Run directories hold checkpoints, training logs, and any DiT latent caches.
-vae_run = "runs/vae-large"
-vae_checkpoint = "runs/vae-large/latest.ot"
-dit_run = "runs/dit-rope128"
-
-vae_steps = 150000
-dit_steps = 0
-dit_accumulation_steps = 8
-dit_symbol_weight = 0.0
-# Opt in to a one-time full-corpus VAE encoding pass and cached batch prefetch.
-cache_latents = false
-prefetch_batches = 2
-profile_every = 0
-
-batch_size = 16
-seed = 42
-log_every = 25
-quiet = false
-save_every = 500
-validate_every = 1000
-validation_batches = 16
-latent_stats_batches = 64
-latent_std_floor = 0.05
-
 [evaluation]
-checkpoint = "runs/dit-rope128"
+checkpoint = "runs/dit-relast-rope-w512-l16-b128"
 split = "valid"
 batch_size = 16
 # max_batches = 32
 seed = 2026
 
 [sampling]
-checkpoint = "runs/dit-rope128"
-svg = "runs/dit-rope128/sample.svg"
-# json = "runs/dit-rope128/sample.json"
+checkpoint = "runs/dit-relast-rope-w512-l16-b128"
+svg = "runs/dit-relast-rope-w512-l16-b128/sample.svg"
+# json = "runs/dit-relast-rope-w512-l16-b128/sample.json"
 # seed = 2026
 # points = 65
 

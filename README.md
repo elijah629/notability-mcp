@@ -4,7 +4,7 @@ Generate handwritten math from LaTeX as ordered pen trajectories. The Rust imple
 
 ## Train on the Radeon RX 9070 XT
 
-Run these commands from the repository root. The checked-in [diffmath.toml](diffmath.toml) contains the RX 9070 XT settings, run paths, and training limits.
+Run these commands from the repository root. The checked-in [diffmath.toml](diffmath.toml) contains separate model, optimizer, and training settings under `[vae.*]` and `[dit.*]`. The stages share the runtime and MathWriting database. The `[dit]` table also sets the frozen VAE and batch accumulation.
 
 1. Check that ROCm selects the card with about 16 GiB of VRAM.
    ```sh
@@ -16,11 +16,11 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
    nix run .#pipeline -- prepare
    nix run .#pipeline -- inspect
    ```
-3. Train the VAE. The checked-in config stops at 150,000 updates and saves `runs/vae-large/latest.ot`.
+3. Train the VAE. The checked-in config stops at 150,000 updates and saves `runs/vae-stroke-w512-l16-z192/latest.ot`.
    ```sh
    nix run .#pipeline -- train_vae
    ```
-4. Train the DiT using a frozen VAE checkpoint. The checked-in config runs until you press Ctrl+C. Use `training.vae_checkpoint` to select a trained Rust VAE checkpoint. The DiT uses that VAE's latent channel count and can have its own width, heads, data selection, and seed. It measures latent normalization on the DiT training examples. Checkpoints embed the VAE, so resuming and sampling need only the DiT checkpoint.
+4. Train the DiT using a frozen VAE checkpoint. The checked-in config runs until you press Ctrl+C. Use `dit.vae_checkpoint` to select a trained Rust VAE checkpoint. The DiT uses that VAE's latent channel count and can have its own width, heads, data selection, and seed. It measures latent normalization on the DiT training examples. Checkpoints embed the VAE, so resuming and sampling need only the DiT checkpoint.
    ```sh
    nix run .#pipeline -- train_dit
    ```
@@ -34,15 +34,15 @@ nix run .#pipeline -- train_dit --resume
 nix run .#pipeline -- train_vae --resume
 ```
 
-Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.ot` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-rope128/train.log`.
+Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.ot` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-relast-rope-w512-l16-b128/train.log`.
 
-The `vae_steps` and `dit_steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
+The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
 
-Set `quiet = true` under `[training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
+Set `quiet = true` under `[vae.training]` or `[dit.training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
-To train the DiT with a larger effective batch, set `training.dit_accumulation_steps`. For example, `training.batch_size = 16` and `training.dit_accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
+To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
 
-The checked-in config uses BF16 autocast, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `optimizer.muon_bf16 = false`. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
+The checked-in config uses BF16 autocast, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `runtime.fast_fp32_matmul = false`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
 Keep `runtime.memory_efficient_attention = false` with ROCm 7.2 on the RX 9070 XT. LibTorch can use its other scaled dot-product attention backends with BF16 still enabled.
 
@@ -54,20 +54,20 @@ The default archive is `data/mathwriting-2024.tgz`. The default training selecti
 
 Set `data.train_fraction` to use a fraction of the prepared training records. Optionally also set `data.train_max_examples` to cap the result. Those two settings work against an existing database. The preprocessing limits and point spacing are applied when you prepare a database. Each expression is normalized with a single isotropic transform and resampled by stroke arc length.
 
-The defaults use model width 192, six attention heads, eight DiT blocks, and 32 VAE latent channels. Reduce `training.batch_size` to lower GPU memory use.
+The checked-in VAE and DiT each use width 512, eight attention heads and 16 layers. The VAE uses 192 latent channels. The DiT inherits that latent width from its VAE checkpoint.
 
 For a 32-example DiT memorization run, set `data.train_fraction = 1.0` and
-`data.train_max_examples = 32`. Point `training.vae_checkpoint` at your
-trained VAE. Set `training.dit_run` to a fresh directory and
+`data.train_max_examples = 32`. Point `dit.vae_checkpoint` at your
+trained VAE. Set `dit.training.run` to a fresh directory and
 then run `nix run .#pipeline -- train_dit`.
 
 ## Resume-safe runtime optimizations
 
 Positional frequency vectors and RoPE tables are cached by device and dtype; global gradient norms are reduced without concatenating the entire model. These changes do not alter checkpoint tensor names or optimizer settings. Floating-point reduction order can differ, so bitwise continuation from earlier binaries is not promised. The ROCm memory-efficient attention workaround remains unchanged.
 
-Set `training.cache_latents = true` and `training.prefetch_batches = 2` to build and reuse persistent FP32 latent and encoded graph caches for the selected training and validation splits. The DiT builds them atomically and verifies representative live encodings, including shuffled batches. This takes disk space and a one-time encoding pass. CPU prefetch follows the original deterministic batch order, and GPU transfers run on the training thread. These options can be changed when using `--resume`. The cache check uses a tolerance for floating-point differences across batch shapes. Leave `cache_latents = false` to resume immediately with live VAE encodings.
+The checked-in config enables `dit.cache_latents = true` and `dit.prefetch_batches = 2`. The first DiT launch creates persistent FP32 latent and encoded graph caches for the training and validation splits as `latents-<hash>.sqlite` in the DiT run directory. The DiT builds them atomically and verifies representative live encodings, including shuffled batches. This takes disk space and a one-time encoding pass. CPU prefetch follows the original deterministic batch order, and GPU transfers run on the training thread. These options can be changed when using `--resume`. The cache check uses a tolerance for floating-point differences across batch shapes. Set `dit.cache_latents = false` to use live VAE encodings.
 
-For opt-in timing, set `training.profile_every = 100` (or another positive interval). This prints synchronized wall times for batch preparation/transfers, live VAE encoding, forward, backward and optimizer phases. The measurement introduces synchronization, so use `profile_every = 0` for sustained throughput benchmarks. It does not alter the checkpoint or batch order.
+For opt-in timing, set `dit.training.profile_every = 100` (or another positive interval). This prints synchronized wall times for batch preparation/transfers, live VAE encoding, forward, backward and optimizer phases. The measurement introduces synchronization, so use `profile_every = 0` for sustained throughput benchmarks. It does not alter the checkpoint or batch order.
 
 ## Retrain DiT with direct structural conditioning
 
@@ -77,17 +77,19 @@ the input projection. Cross-attention remains available for flexible alignment.
 The count prior uses the time-dependent scaling in DiffMath Eq. 6. Length-head
 gradients are isolated from the shared structural encoder.
 
-Set `model.dit_rope = true` in a fresh DiT run to use convolutional input position features and rotary self-attention as in Appendix A.3 of the paper. Existing checkpoints keep their original position encoding.
+Set `dit.model.dit_rope = true` in a fresh DiT run to use convolutional input position features and rotary self-attention as in Appendix A.3 of the paper. Existing checkpoints keep their original position encoding.
 
 The DiT input projection and count modulation have changed, so old DiT
 checkpoints are not compatible. The VAE architecture and weights are unchanged.
 Use a new DiT run directory:
 
 ```toml
-[training]
-vae_run = "runs/vae-large"
-dit_run = "runs/dit-structural"
-dit_symbol_weight = 0.05
+[dit]
+vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.ot"
+symbol_weight = 0.05
+
+[dit.training]
+run = "runs/dit-structural"
 ```
 
 Point both `evaluation.checkpoint` and `sampling.checkpoint` at
@@ -110,7 +112,7 @@ The VAE uses Muon + RMSprop. DiT resume requires an AdamW checkpoint.
 
 ## Fine-tune DiT symbol legibility
 
-DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `training.dit_symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. When the vocabularies differ, the loss uses the VAE's symbol IDs and skips symbols absent from its vocabulary. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
+DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `dit.symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. When the vocabularies differ, the loss uses the VAE's symbol IDs and skips symbols absent from its vocabulary. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
 
 ## Evaluate and sample
 

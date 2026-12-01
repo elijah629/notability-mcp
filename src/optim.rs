@@ -65,6 +65,28 @@ impl Default for OptimizerConfig {
 }
 
 impl OptimizerConfig {
+    pub fn matches_for_resume(&self, configured: &Self, adamw: bool) -> bool {
+        // The checkpoint includes both auxiliary optimizers. Only one is used per stage.
+        let mut saved = self.clone();
+        if adamw {
+            saved.aux_lr = configured.aux_lr;
+            saved.warmup_steps = configured.warmup_steps;
+            saved.rmsprop_alpha = configured.rmsprop_alpha;
+            saved.rmsprop_momentum = configured.rmsprop_momentum;
+            saved.rmsprop_epsilon = configured.rmsprop_epsilon;
+        } else {
+            saved.adamw_lr = configured.adamw_lr;
+            saved.adamw_beta1 = configured.adamw_beta1;
+            saved.adamw_beta2 = configured.adamw_beta2;
+            saved.adamw_epsilon = configured.adamw_epsilon;
+            saved.adamw_weight_decay = configured.adamw_weight_decay;
+            saved.dit_warmup_steps = configured.dit_warmup_steps;
+            saved.decay_steps = configured.decay_steps;
+            saved.min_lr_factor = configured.min_lr_factor;
+        }
+        &saved == configured
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (name, value) in [
             ("muon_lr", self.muon_lr),
