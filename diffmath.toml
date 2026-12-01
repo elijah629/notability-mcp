@@ -85,7 +85,7 @@ validate_every = 1000
 validation_batches = 16
 quiet = false
 # Set to a positive update interval to enable synchronized phase timings.
-profile_every = 0
+profile_every = 25
 
 [dit.model]
 width = 512
