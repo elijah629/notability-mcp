@@ -3,7 +3,7 @@ use burn::{
     module::{Param, ParamId},
     nn,
     prelude::*,
-    tensor::{FloatDType, activation, module, ops::AttentionModuleOptions},
+    tensor::{FloatDType, module, ops::AttentionModuleOptions},
 };
 
 use crate::checkpoint::{Init, ModelWeights};
@@ -188,25 +188,17 @@ impl Attention {
             unreachable!("cross-attention projection");
         };
         let [k, v] = chunks(key_value.forward(context), 2);
-        self.attend(q.forward(query), k, v, mask, None)
+        self.attend(
+            self.split(q.forward(query)),
+            self.split(k),
+            self.split(v),
+            mask,
+        )
     }
 
-    fn attend(
-        &self,
-        q: Tensor<3>,
-        k: Tensor<3>,
-        v: Tensor<3>,
-        mask: &AttentionMask,
-        rotary: Option<&Rotary>,
-    ) -> Tensor<3> {
-        let [batch, length, width] = q.dims();
+    fn attend(&self, q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, mask: &AttentionMask) -> Tensor<3> {
+        let [batch, heads, queries, head_width] = q.dims();
         let dtype = FloatDType::from(q.dtype());
-        let (q, k, v) = (self.split(q), self.split(k), self.split(v));
-        let (q, k) = match rotary {
-            Some(rotary) => (rotary.forward(q).cast(dtype), rotary.forward(k).cast(dtype)),
-            None => (q, k),
-        };
-        let [_, heads, queries, head_width] = q.dims();
         let keys = k.dims()[2];
         let training = q.is_autodiff() || k.is_autodiff() || v.is_autodiff();
         let y = if training && dtype == FloatDType::BF16 {
@@ -214,12 +206,13 @@ impl Attention {
             // differentiable SDPA with BF16 matmuls and FP32 softmax.
             let scores =
                 q.matmul(k.transpose()).cast(FloatDType::F32) * (head_width as f64).sqrt().recip();
-            activation::softmax(
-                scores.mask_fill(mask.excluded.clone(), f32::NEG_INFINITY),
-                3,
-            )
-            .cast(dtype)
-            .matmul(v)
+            let scores = scores.mask_fill(mask.excluded.clone(), f32::NEG_INFINITY);
+            let max = scores.clone().detach().max_dim(3);
+            let exp = (scores - max).exp();
+            // Backpropagate through a row-sized reciprocal instead of through
+            // a division broadcast over the full attention score matrix.
+            let inv_sum = exp.clone().sum_dim(3).recip();
+            (exp * inv_sum).cast(dtype).matmul(v)
         } else {
             module::attention(
                 q,
@@ -231,8 +224,10 @@ impl Attention {
             )
         };
         let y = y * mask.has_keys.clone();
-        self.output
-            .forward(y.swap_dims(1, 2).reshape([batch, length, width]))
+        self.output.forward(
+            y.swap_dims(1, 2)
+                .reshape([batch, queries, heads * head_width]),
+        )
     }
 
     pub(crate) fn self_attend(
@@ -244,8 +239,25 @@ impl Attention {
         let Projection::SelfAttention(projection) = &self.projection else {
             unreachable!("self-attention projection");
         };
-        let [q, k, v] = chunks(projection.forward(input), 2);
-        self.attend(q, k, v, mask, rotary)
+        let projected = projection.forward(input);
+        if let Some(rotary) = rotary {
+            let [batch, length, packed_width] = projected.dims();
+            let width = packed_width / 3;
+            let dtype = FloatDType::from(projected.dtype());
+            let qk = projected
+                .clone()
+                .slice_dim(2, 0..width * 2)
+                .reshape([batch, length, self.heads * 2, width / self.heads])
+                .swap_dims(1, 2);
+            let qk = rotary.forward(qk).cast(dtype);
+            let q = qk.clone().slice_dim(1, 0..self.heads);
+            let k = qk.slice_dim(1, self.heads..self.heads * 2);
+            let v = self.split(projected.slice_dim(2, width * 2..packed_width));
+            self.attend(q, k, v, mask)
+        } else {
+            let [q, k, v] = chunks(projected, 2);
+            self.attend(self.split(q), self.split(k), self.split(v), mask)
+        }
     }
 }
 

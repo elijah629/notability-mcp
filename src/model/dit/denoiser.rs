@@ -1,7 +1,5 @@
 use anyhow::Result;
 use burn::{
-    module::{Param, ParamId},
-    nn,
     prelude::*,
     tensor::{FloatDType, activation},
 };
@@ -82,37 +80,31 @@ impl Block {
             ff_scale,
             ff_gate,
         ] = chunks(modulation, 2);
-        let y = affine_norm(x.clone(), context.norm, shift, scale);
+        let y = affine_norm(x.clone(), shift, scale);
         let x = x + gate
             * self
                 .self_attention
                 .self_attend(y, context.self_mask, context.rotary);
-        let y = affine_norm(x.clone(), context.norm, cross_shift, cross_scale);
+        let y = affine_norm(x.clone(), cross_shift, cross_scale);
         let x = x + cross_gate
             * self
                 .cross_attention
                 .forward(y, context.graph.clone(), context.graph_mask);
-        let y = affine_norm(x.clone(), context.norm, ff_shift, ff_scale);
+        let y = affine_norm(x.clone(), ff_shift, ff_scale);
         x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate)
     }
 }
 
-fn affine_norm(
-    x: Tensor<3>,
-    norm: &nn::LayerNorm,
-    shift: Tensor<3>,
-    scale: Tensor<3>,
-) -> Tensor<3> {
+fn affine_norm(x: Tensor<3>, shift: Tensor<3>, scale: Tensor<3>) -> Tensor<3> {
     let dtype = FloatDType::from(shift.dtype());
-    shift + norm.forward(x.cast(FloatDType::F32)).cast(dtype) * (scale + 1.)
+    shift + fixed_norm(x).cast(dtype) * (scale + 1.)
 }
 
-fn fixed_norm(width: usize, device: &Device) -> nn::LayerNorm {
-    let mut norm = nn::LayerNormConfig::new(width)
-        .with_bias(false)
-        .init(device);
-    norm.gamma = Param::initialized(ParamId::new(), Tensor::ones([width], device));
-    norm
+fn fixed_norm(x: Tensor<3>) -> Tensor<3> {
+    let x = x.cast(FloatDType::F32);
+    let centered = x.clone() - x.mean_dim(2);
+    let inv_std = (centered.clone().square().mean_dim(2) + 1e-5).powf_scalar(-0.5);
+    centered * inv_std
 }
 
 struct BlockContext<'a> {
@@ -120,7 +112,6 @@ struct BlockContext<'a> {
     self_mask: &'a AttentionMask,
     graph_mask: &'a AttentionMask,
     condition: &'a Tensor<2>,
-    norm: &'a nn::LayerNorm,
     rotary: Option<&'a Rotary>,
 }
 
@@ -145,7 +136,6 @@ pub struct Denoiser {
     condition: FeedForward,
     positional_convolution: Option<Convolution>,
     count_scale: Tensor<1>,
-    norm: nn::LayerNorm,
     time_frequencies: Tensor<2>,
     blocks: Vec<Block>,
     width: usize,
@@ -188,7 +178,6 @@ impl Denoiser {
                 .then(|| Convolution::load(archive, "model.position", width, 3, 1, false))
                 .transpose()?,
             count_scale: archive.get("model.count_scale", [1], Init::Zero)?,
-            norm: fixed_norm(width, device),
             time_frequencies: frequencies(width / 2, width / 2 - 1, device).unsqueeze_dim::<2>(0),
             blocks: (0..layers)
                 .map(|i| Block::load(archive, &format!("model.blocks.{i}"), width, heads, device))
@@ -267,15 +256,12 @@ impl Denoiser {
             self_mask: &self_mask,
             graph_mask: &graph_mask,
             condition: &condition,
-            norm: &self.norm,
             rotary: positions.rope.as_ref(),
         };
         for block in &self.blocks {
             x = block.forward(x, &context);
         }
-        self.output
-            .forward(self.norm.forward(x.cast(FloatDType::F32)))
-            .cast(FloatDType::F32)
+        self.output.forward(fixed_norm(x)).cast(FloatDType::F32)
             * input.valid.clone().float().unsqueeze_dim::<3>(2)
     }
 }
