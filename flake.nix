@@ -8,6 +8,8 @@
       pkgs = import nixpkgs { inherit system; };
       inherit (pkgs) lib;
       rocm = pkgs.rocmPackages;
+      cppRuntime = pkgs.stdenv.cc.cc.lib;
+
       llvmVersion = "23.1.0-4";
       llvmBundle = pkgs.fetchurl {
         url = "https://github.com/tracel-ai/tracel-llvm/releases/download/v${llvmVersion}/linux-x64.tar.xz";
@@ -20,27 +22,30 @@
         tar -xf ${llvmBundle} -C "$out/tracel"
         prefix="$out/tracel/tracel-llvm-${llvmVersion}"
         patchelf --set-interpreter "${pkgs.stdenv.cc.libc}/lib/ld-linux-x86-64.so.2" \
-          --set-rpath "${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}" "$prefix/bin/llvm-config"
+          --set-rpath "${lib.makeLibraryPath [ cppRuntime ]}" "$prefix/bin/llvm-config"
         touch "$prefix/.tracel-llvm-installed"
       '';
-      bitcode = "${rocm.rocm-device-libs}/amdgcn/bitcode";
-      hipLibraries = lib.makeLibraryPath [ rocm.clr rocm.rocm-runtime ];
-      environment = {
+
+      buildTools = [ pkgs.pkg-config pkgs.llvmPackages.lld ];
+      buildLibraries = [ pkgs.sqlite ];
+      buildEnvironment = {
         XDG_DATA_HOME = llvmData;
-        CUBECL_ROCM_DEVICE_LIB_PATH = bitcode;
-        AMDGPU_ASIC_ID_TABLE_PATHS = "${pkgs.libdrm}/share/libdrm";
         RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
       };
-      dependencies = [ pkgs.sqlite pkgs.zlib ];
-      tools = [ pkgs.pkg-config pkgs.llvmPackages.lld ];
-      toolchain = pkgs.mkShell (environment // {
-        nativeBuildInputs = [ pkgs.cargo pkgs.rustc pkgs.rustfmt ] ++ tools;
-        buildInputs = dependencies;
+      runtimeLibraries = lib.makeLibraryPath (buildLibraries ++ [ cppRuntime rocm.clr rocm.rocm-runtime ]);
+      runtimeEnvironment = {
+        CUBECL_ROCM_DEVICE_LIB_PATH = "${rocm.rocm-device-libs}/amdgcn/bitcode";
+        AMDGPU_ASIC_ID_TABLE_PATHS = "${pkgs.libdrm}/share/libdrm";
+      };
+
+      toolchain = pkgs.mkShell (buildEnvironment // runtimeEnvironment // {
+        nativeBuildInputs = buildTools ++ [ pkgs.cargo pkgs.rustc pkgs.rustfmt ];
+        buildInputs = buildLibraries;
         shellHook = ''
-          export LD_LIBRARY_PATH="${hipLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="${runtimeLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';
       });
-      diffmath = pkgs.rustPlatform.buildRustPackage (environment // {
+      binary = pkgs.rustPlatform.buildRustPackage (buildEnvironment // {
         pname = "diffmath";
         version = "0.1.0";
         src = lib.fileset.toSource {
@@ -48,17 +53,20 @@
           fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
         };
         cargoLock.lockFile = ./Cargo.lock;
-        nativeBuildInputs = tools ++ [ pkgs.makeWrapper ];
-        buildInputs = dependencies;
+        nativeBuildInputs = buildTools;
+        buildInputs = buildLibraries;
         doCheck = false;
-        postFixup = ''
-          wrapProgram "$out/bin/diffmath" \
-            --prefix LD_LIBRARY_PATH : "${hipLibraries}" \
-            --set-default CUBECL_ROCM_DEVICE_LIB_PATH "${bitcode}" \
-            --suffix AMDGPU_ASIC_ID_TABLE_PATHS : "${environment.AMDGPU_ASIC_ID_TABLE_PATHS}"
-        '';
-        meta.mainProgram = "diffmath";
       });
+      diffmath = pkgs.runCommand "diffmath-${binary.version}" {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        meta.mainProgram = "diffmath";
+      } ''
+        makeWrapper "${binary}/bin/diffmath" "$out/bin/diffmath" \
+          --prefix LD_LIBRARY_PATH : "${runtimeLibraries}" \
+          --set-default CUBECL_ROCM_DEVICE_LIB_PATH "${runtimeEnvironment.CUBECL_ROCM_DEVICE_LIB_PATH}" \
+          --suffix AMDGPU_ASIC_ID_TABLE_PATHS : "${runtimeEnvironment.AMDGPU_ASIC_ID_TABLE_PATHS}"
+        env -u LD_LIBRARY_PATH "$out/bin/diffmath" --help >/dev/null
+      '';
       app = {
         type = "app";
         program = "${diffmath}/bin/diffmath";
