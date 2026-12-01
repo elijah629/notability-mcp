@@ -69,7 +69,7 @@ The checked-in config enables `dit.cache_latents = true` and `dit.prefetch_batch
 
 With `dit.pin_prefetched_batches = true`, the prefetch worker page-locks cached batches and the trainer queues non-blocking copies on the training stream. DiT blocks fuse pointwise AdaLN and gated residual arithmetic. The optimizer batches gradient norms and tensor writebacks. These changes use the same checkpoint, optimizer state, and batch plan. Floating-point rounding may differ.
 
-The checked-in `dit.training.profile_every = 100` logs a synchronized timing sample every 100 updates. The log separates time waiting for a batch, device transfer, live VAE encoding, forward, backward, metric collection, gradient norms, Muon, and the auxiliary optimizer. Checkpoint saves and validation each report elapsed wall time on their own lines. Set `profile_every = 0` when measuring sustained throughput. Profiling settings can be changed on resume.
+The checked-in DiT config uses `log_every = 1` and `profile_every = 1` to record loss, throughput, and synchronized phase timings on every optimizer update. The log separates time waiting for a batch, device transfer, live VAE encoding, forward, backward, metric collection, gradient norms, Muon, and the auxiliary optimizer. Checkpoint saves and validation each report elapsed wall time on their own lines. For sustained throughput benchmarks, set `profile_every = 0` and `log_every = 25`. These settings can be changed on resume.
 
 ## Retrain DiT with direct structural conditioning
 
