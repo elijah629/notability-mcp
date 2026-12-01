@@ -1,4 +1,4 @@
-//! Muon for hidden matrices; AdamW for DiT auxiliary parameters, legacy RMSprop for VAE.
+//! Muon for hidden matrices; AdamW for DiT auxiliary parameters, RMSprop for VAE.
 
 use std::collections::{BTreeMap, HashMap};
 

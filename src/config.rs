@@ -173,8 +173,6 @@ pub struct Training {
     pub vae_run: PathBuf,
     pub dit_run: PathBuf,
     pub vae_checkpoint: Option<PathBuf>,
-    pub resume: bool,
-    pub steps: Option<usize>,
     pub vae_steps: usize,
     pub dit_steps: usize,
     pub dit_accumulation_steps: usize,
@@ -199,8 +197,6 @@ impl Default for Training {
             vae_run: "runs/vae-default".into(),
             dit_run: "runs/dit-default".into(),
             vae_checkpoint: None,
-            resume: false,
-            steps: None,
             vae_steps: 25_000,
             dit_steps: 0,
             dit_accumulation_steps: 1,
@@ -239,7 +235,6 @@ impl Training {
                 name.strip_prefix(label)
                     .and_then(|suffix| suffix.strip_prefix('-'))
                     .is_some_and(|suffix| !suffix.is_empty())
-                    || (name == label && self.resume && path.join("latest.ot").is_file())
             });
         ensure!(
             path.parent() == Some(Path::new("runs")) && valid_name,
@@ -249,13 +244,11 @@ impl Training {
     }
 
     pub fn step_limit(&self, stage: Stage) -> Option<usize> {
-        self.steps.or_else(|| {
-            let limit = match stage {
-                Stage::Vae => self.vae_steps,
-                Stage::Dit => self.dit_steps,
-            };
-            (limit != 0).then_some(limit)
-        })
+        let limit = match stage {
+            Stage::Vae => self.vae_steps,
+            Stage::Dit => self.dit_steps,
+        };
+        (limit != 0).then_some(limit)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -263,7 +256,6 @@ impl Training {
             self.dit_symbol_weight.is_finite() && self.dit_symbol_weight >= 0.,
             "training.dit_symbol_weight must be finite and nonnegative"
         );
-        ensure!(self.steps != Some(0), "training.steps must be positive");
         ensure!(
             self.prefetch_batches <= 32,
             "training.prefetch_batches must be at most 32"
@@ -322,9 +314,6 @@ impl Default for Evaluation {
 #[serde(default, deny_unknown_fields)]
 pub struct Sampling {
     pub checkpoint: PathBuf,
-    // Accept this key in configs created before the prompt moved to the CLI.
-    #[serde(rename = "latex")]
-    _legacy_latex: Option<String>,
     pub svg: PathBuf,
     pub json: Option<PathBuf>,
     pub seed: Option<u64>,
@@ -341,7 +330,6 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             checkpoint: "runs/dit-default".into(),
-            _legacy_latex: None,
             svg: "runs/dit-default/sample.svg".into(),
             json: None,
             seed: None,

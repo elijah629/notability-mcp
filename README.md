@@ -27,7 +27,7 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
 
 ### Resume and find output
 
-Ctrl+C saves the last completed update. Resume the configured DiT or VAE with the corresponding command. The older `training.resume = true` setting is still supported.
+Ctrl+C saves the last completed update. Resume the configured DiT or VAE with the corresponding command.
 
 ```sh
 nix run .#pipeline -- train_dit --resume
@@ -36,7 +36,7 @@ nix run .#pipeline -- train_vae --resume
 
 Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.ot` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-rope128/train.log`.
 
-The `vae_steps` and `dit_steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. A previous `training.steps` setting overrides both stage limits. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
+The `vae_steps` and `dit_steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size. Rust checkpoints use `.ot`. Start a fresh run from prepared data if your earlier checkpoint was a Python `.pt` file.
 
 Set `quiet = true` under `[training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
@@ -106,9 +106,7 @@ and decoupled decay only on matrix weights. Both optimizers share a 1,000-step
 warmup followed by cosine decay to 10% of their peak LR at step 150,000.
 The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
 These settings are optional in existing TOML files. See `diffmath.toml` for the current run's settings.
-The VAE retains its original Muon + RMSprop optimizer and schedule, including
-legacy checkpoint compatibility. Start a new DiT run rather than resuming
-a checkpoint with RMSprop moments.
+The VAE uses Muon + RMSprop. DiT resume requires an AdamW checkpoint.
 
 ## Fine-tune DiT symbol legibility
 
@@ -123,4 +121,4 @@ nix run .#pipeline -- sample '\frac{x^2+1}{\sqrt{y}}'
 
 Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Each successful sample replaces the SVG at `sampling.svg` and draws a fresh random seed unless configured. If `sampling.json` is enabled, use a fresh JSON filename for each run. Compare generated formulas separately from held-out losses.
 
-The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices and uses AdamW for DiT auxiliary parameters (RMSprop for the legacy VAE). It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)
+The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM. The Rust optimizer applies Muon to hidden matrices, AdamW to DiT auxiliary parameters, and RMSprop to VAE auxiliary parameters. It batches same-shaped Muon matrices into GPU operations. [Muon algorithm](https://docs.pytorch.org/docs/stable/generated/torch.optim.Muon.html)

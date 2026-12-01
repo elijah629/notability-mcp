@@ -88,7 +88,7 @@ fn run() -> Result<()> {
         println!("{usage}");
         return Ok(());
     }
-    let mut settings = Config::read()?;
+    let settings = Config::read()?;
     match action {
         Action::Prepare => {
             let data = &settings.data;
@@ -113,10 +113,7 @@ fn run() -> Result<()> {
                 tch::Cuda::device_count()
             );
         }
-        Action::Train(stage, resume) => {
-            settings.training.resume |= resume;
-            training::train(&settings, stage)?;
-        }
+        Action::Train(stage, resume) => training::train(&settings, stage, resume)?,
         Action::Evaluate => training::evaluate(&settings)?,
         Action::Sample(latex) => training::sample(&settings, &latex)?,
         Action::Help(_) => unreachable!(),

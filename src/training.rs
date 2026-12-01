@@ -500,9 +500,9 @@ fn run_lock(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
-pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
+pub fn train(cfg: &Config, stage: Stage, resume: bool) -> Result<()> {
     cfg.training.validate_run(stage)?;
-    train_with(cfg, stage, || {
+    train_with(cfg, stage, resume, || {
         cfg.data.validate_training()?;
         cfg.training.validate()?;
         cfg.model.validate()?;
@@ -512,13 +512,18 @@ pub fn train(cfg: &Config, stage: Stage) -> Result<()> {
     })
 }
 
-fn train_with(cfg: &Config, stage: Stage, compute: impl FnOnce() -> Result<Compute>) -> Result<()> {
+fn train_with(
+    cfg: &Config,
+    stage: Stage,
+    resume: bool,
+    compute: impl FnOnce() -> Result<Compute>,
+) -> Result<()> {
     let run = cfg.training.run(stage);
     let _lock = run_lock(run)?;
     let mut log = RunLog::open(run, cfg.training.quiet)?;
-    let mode = if cfg.training.resume { "resume" } else { "start" };
+    let mode = if resume { "resume" } else { "start" };
     log.line(format_args!("=== {} | {mode} ===", run.display()))?;
-    let result = compute().and_then(|compute| train_on(cfg, stage, compute, &mut log));
+    let result = compute().and_then(|compute| train_on(cfg, stage, resume, compute, &mut log));
     if let Err(error) = &result
         && let Err(write_error) = log.write(format_args!("diffmath: {error:#}"))
     {
@@ -527,7 +532,7 @@ fn train_with(cfg: &Config, stage: Stage, compute: impl FnOnce() -> Result<Compu
     result
 }
 
-fn train_on(cfg: &Config, stage: Stage, compute: Compute, log: &mut RunLog) -> Result<()> {
+fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mut RunLog) -> Result<()> {
     let training = &cfg.training;
     let step_limit = training.step_limit(stage);
     let accumulation_steps = match stage {
@@ -537,15 +542,15 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute, log: &mut RunLog) -> R
     let data = &cfg.data;
     let run = training.run(stage);
     let latest = run.join(LATEST);
-    if latest.exists() != training.resume {
-        if training.resume {
+    if latest.exists() != resume {
+        if resume {
             bail!(
-                "No checkpoint at {}. Set training.resume = false to start.",
+                "No checkpoint at {}. Omit --resume to start.",
                 latest.display()
             );
         }
         bail!(
-            "{} exists. Set training.resume = true or choose another run directory.",
+            "{} exists. Use --resume or choose another run directory.",
             latest.display()
         );
     }
@@ -575,7 +580,7 @@ fn train_on(cfg: &Config, stage: Stage, compute: Compute, log: &mut RunLog) -> R
         batch_size: training.batch_size,
         accumulation_steps,
     };
-    let mut previous = if training.resume {
+    let mut previous = if resume {
         let cp = load(&latest, compute.device)?;
         let saved = &cp.manifest;
         if let Some(vae) = &saved.vae {
@@ -1100,7 +1105,7 @@ mod tests {
             16,
             0.2,
         )?;
-        train_with(&cfg, Stage::Vae, compute)?;
+        train_with(&cfg, Stage::Vae, false, compute)?;
         let vae_log = fs::read_to_string(cfg.training.vae_run.join("train.log"))?;
         assert!(vae_log.contains("Saved step 1"));
 
@@ -1125,7 +1130,7 @@ mod tests {
         )?;
         assert_eq!(dit_data.accepted["train"], 33);
         assert_ne!(vae_data.fingerprint, dit_data.fingerprint);
-        train_with(&cfg, Stage::Dit, compute)?;
+        train_with(&cfg, Stage::Dit, false, compute)?;
         let start_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
         assert!(start_log.contains("Saved step 1"));
 
@@ -1133,14 +1138,13 @@ mod tests {
         fs::create_dir_all(&cached_run)?;
         fs::copy(cfg.training.dit_run.join(LATEST), cached_run.join(LATEST))?;
 
-        cfg.training.resume = true;
         cfg.training.dit_steps = 2;
         cfg.training.vae_checkpoint = Some(root.join("missing.ot"));
         cfg.training.dit_accumulation_steps = 1;
-        let error = train_with(&cfg, Stage::Dit, compute).unwrap_err();
+        let error = train_with(&cfg, Stage::Dit, true, compute).unwrap_err();
         assert!(error.to_string().contains("accumulation"));
         cfg.training.dit_accumulation_steps = 2;
-        train_with(&cfg, Stage::Dit, compute)?;
+        train_with(&cfg, Stage::Dit, true, compute)?;
         let resumed_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
         assert!(resumed_log.starts_with(&start_log));
         assert!(resumed_log.contains("| resume ==="));
@@ -1156,10 +1160,9 @@ mod tests {
         assert!(saved.tensors.contains_key("model.position.weight"));
         assert_eq!(saved.manifest.vae.as_ref().unwrap().model.width, 16);
 
-        cfg.training.resume = false;
         cfg.training.vae_checkpoint = None;
         cfg.training.dit_run = root.join("dit-uninterrupted");
-        train_with(&cfg, Stage::Dit, compute)?;
+        train_with(&cfg, Stage::Dit, false, compute)?;
         let uninterrupted = load(&cfg.training.dit_run, Device::Cpu)?;
         for (name, tensor) in &saved.tensors {
             assert!(
@@ -1169,11 +1172,10 @@ mod tests {
         }
 
         cfg.training.dit_run = cached_run;
-        cfg.training.resume = true;
         cfg.training.cache_latents = true;
         cfg.training.prefetch_batches = 2;
         cfg.training.profile_every = 1;
-        train_with(&cfg, Stage::Dit, compute)?;
+        train_with(&cfg, Stage::Dit, true, compute)?;
         let cache_log = fs::read_to_string(cfg.training.dit_run.join("train.log"))?;
         assert!(cache_log.contains("FP32 latent cache verified"));
         assert!(cache_log.contains("profile step 2"));
