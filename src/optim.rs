@@ -69,6 +69,24 @@ fn split_updates(flat: &Tensor, lengths: &[i64], parameters: &[(&mut Parameter, 
         .collect()
 }
 
+/// Opt-in DiT cosine extension. The anchor is resolved at resume and saved
+/// in the manifest so normal subsequent resumes retain the same schedule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecayExtension {
+    pub end_step: usize,
+    pub min_lr_factor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<DecayAnchor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecayAnchor {
+    pub step: usize,
+    pub factor: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OptimizerConfig {
@@ -95,6 +113,8 @@ pub struct OptimizerConfig {
     pub dit_warmup_steps: usize,
     pub decay_steps: usize,
     pub min_lr_factor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_extension: Option<DecayExtension>,
 }
 
 impl Default for OptimizerConfig {
@@ -123,6 +143,7 @@ impl Default for OptimizerConfig {
             dit_warmup_steps: 1000,
             decay_steps: 150_000,
             min_lr_factor: 0.1,
+            decay_extension: None,
         }
     }
 }
@@ -148,6 +169,82 @@ impl OptimizerConfig {
             saved.min_lr_factor = configured.min_lr_factor;
         }
         &saved == configured
+    }
+
+    /// Resolve only the explicitly requested LR extension. All original
+    /// optimizer settings remain protected by the existing resume guard.
+    pub fn resume_config(&self, configured: &Self, adamw: bool, completed: usize) -> Result<Self> {
+        let mut saved_base = self.clone();
+        saved_base.decay_extension = None;
+        let mut requested_base = configured.clone();
+        requested_base.decay_extension = None;
+        ensure!(
+            saved_base.matches_for_resume(&requested_base, adamw),
+            "resume requires the original optimizer settings (use decay_extension to extend the DiT schedule)"
+        );
+        self.validate()?;
+        configured.validate()?;
+        ensure!(
+            adamw || (self.decay_extension.is_none() && configured.decay_extension.is_none()),
+            "decay_extension is only supported for DiT"
+        );
+        let mut resolved = self.clone();
+        match (&self.decay_extension, &configured.decay_extension) {
+            (None, None) => {}
+            (Some(_), None) => anyhow::bail!(
+                "resume requires the active decay_extension settings; do not remove them"
+            ),
+            (previous, Some(request)) => {
+                ensure!(request.anchor.is_none(), "decay_extension.anchor is checkpoint-managed");
+                if let Some(previous) = previous {
+                    ensure!(previous.anchor.is_some(), "checkpoint is missing its decay extension anchor");
+                    if previous.end_step == request.end_step
+                        && previous.min_lr_factor == request.min_lr_factor
+                    {
+                        return Ok(resolved);
+                    }
+                    ensure!(
+                        request.end_step > previous.end_step,
+                        "a further decay extension must increase end_step"
+                    );
+                } else {
+                    ensure!(
+                        self.decay_steps != 0 && request.end_step > self.decay_steps,
+                        "decay_extension.end_step must extend the original cosine schedule"
+                    );
+                }
+                // Finish warmup first if the saved checkpoint predates its end.
+                let anchor_step = completed.max(self.dit_warmup_steps);
+                let factor = lr_multiplier(self, true, anchor_step.saturating_sub(1));
+                ensure!(
+                    request.end_step > anchor_step && request.min_lr_factor <= factor,
+                    "extension must end after the anchor and must not increase the learning rate"
+                );
+                resolved.decay_extension = Some(DecayExtension {
+                    end_step: request.end_step,
+                    min_lr_factor: request.min_lr_factor,
+                    anchor: Some(DecayAnchor { step: anchor_step, factor }),
+                });
+            }
+        }
+        resolved.validate()?;
+        Ok(resolved)
+    }
+
+    /// A fresh run with an extension uses its full target horizon after warmup.
+    pub fn fresh_config(&self, adamw: bool) -> Result<Self> {
+        self.validate()?;
+        let mut resolved = self.clone();
+        if let Some(extension) = &mut resolved.decay_extension {
+            ensure!(adamw, "decay_extension is only supported for DiT");
+            ensure!(extension.anchor.is_none(), "decay_extension.anchor is checkpoint-managed");
+            extension.anchor = Some(DecayAnchor {
+                step: self.dit_warmup_steps,
+                factor: 1.,
+            });
+        }
+        resolved.validate()?;
+        Ok(resolved)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -194,6 +291,21 @@ impl OptimizerConfig {
             self.decay_steps == 0 || self.decay_steps > self.dit_warmup_steps,
             "decay_steps must be zero (disabled) or greater than dit_warmup_steps"
         );
+        if let Some(extension) = &self.decay_extension {
+            ensure!(
+                extension.end_step > self.dit_warmup_steps
+                    && (0.0..=1.0).contains(&extension.min_lr_factor),
+                "invalid DiT decay extension endpoint or LR floor"
+            );
+            if let Some(anchor) = &extension.anchor {
+                ensure!(
+                    anchor.step >= self.dit_warmup_steps
+                        && anchor.step < extension.end_step
+                        && (extension.min_lr_factor..=1.0).contains(&anchor.factor),
+                    "invalid DiT decay extension anchor"
+                );
+            }
+        }
         ensure!(
             (1..100).contains(&self.muon_ns_steps),
             "muon_ns_steps must be in 1..100"
@@ -390,6 +502,19 @@ fn lr_multiplier(config: &OptimizerConfig, adamw: bool, step: usize) -> f64 {
     if update <= warmup {
         let progress = update as f64 / warmup.max(1) as f64;
         return config.warmup_start_factor + (1. - config.warmup_start_factor) * progress;
+    }
+    if adamw {
+        if let Some(extension) = &config.decay_extension {
+            if let Some(anchor) = &extension.anchor {
+                if update >= anchor.step {
+                    let progress = ((update - anchor.step) as f64
+                        / (extension.end_step - anchor.step) as f64).min(1.);
+                    return extension.min_lr_factor
+                        + (anchor.factor - extension.min_lr_factor)
+                            * 0.5 * (1. + (std::f64::consts::PI * progress).cos());
+                }
+            }
+        }
     }
     if !adamw || config.decay_steps == 0 {
         return 1.;
@@ -599,6 +724,46 @@ mod tests {
         assert!((parameters[0].value.double_value(&[0, 0]) - 0.798101).abs() < 1e-6);
         assert!((parameters[1].value.double_value(&[0]) - 0.8).abs() < 1e-6);
         assert_eq!(parameters[0].updates, 2);
+    }
+
+    #[test]
+    fn extension_preserves_lr_and_survives_serialized_resume() -> Result<()> {
+        let old = OptimizerConfig {
+            dit_warmup_steps: 500,
+            decay_steps: 125_000,
+            ..Default::default()
+        };
+        // Verify old manifests still load without the optional field.
+        let old: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&old)?)?;
+        let mut request = old.clone();
+        request.decay_extension = Some(DecayExtension {
+            end_step: 1_232_000,
+            min_lr_factor: 0.01,
+            anchor: None,
+        });
+        for completed in [250, 67_835, 125_000, 146_320] {
+            let extended = old.resume_config(&request, true, completed)?;
+            let start = completed.max(old.dit_warmup_steps);
+            let old_lr = lr_multiplier(&old, true, start - 1);
+            assert!((lr_multiplier(&extended, true, start - 1) - old_lr).abs() < 1e-12);
+            assert!((lr_multiplier(&extended, true, start) - old_lr).abs() < 1e-9);
+            assert!(lr_multiplier(&extended, true, start) <= old_lr + 1e-12);
+            assert!((lr_multiplier(&extended, true, 1_231_999) - 0.01).abs() < 1e-12);
+            assert!((lr_multiplier(&extended, true, 1_500_000) - 0.01).abs() < 1e-12);
+            let persisted: OptimizerConfig = serde_json::from_str(&serde_json::to_string(&extended)?)?;
+            let resumed = persisted.resume_config(&request, true, 200_000)?;
+            assert_eq!(resumed, extended);
+            assert_eq!(lr_multiplier(&resumed, true, 200_000), lr_multiplier(&extended, true, 200_000));
+            assert!(extended.resume_config(&old, true, 200_000).is_err());
+            let mut bad = request.clone();
+            bad.muon_lr *= 2.;
+            assert!(extended.resume_config(&bad, true, 200_000).is_err());
+        }
+        let fresh = request.fresh_config(true)?;
+        assert_eq!(lr_multiplier(&fresh, true, 499), 1.);
+        assert!((lr_multiplier(&fresh, true, 1_231_999) - 0.01).abs() < 1e-12);
+        assert!(request.fresh_config(false).is_err());
+        Ok(())
     }
 
     #[test]

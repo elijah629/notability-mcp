@@ -118,10 +118,17 @@ adamw_beta2 = 0.95
 adamw_epsilon = 1e-8
 adamw_weight_decay = 0.01
 
-# DiT learning-rate schedule
+# Original schedule retained for checkpoint compatibility.
 dit_warmup_steps = 500
 decay_steps = 125000
 min_lr_factor = 0.1
+
+# Resume at the exact checkpoint LR; persist the resolved anchor.
+# 1,232,000 updates at nominal batch 128 = 70% of 225.28M exposures.
+# Keep training.steps = 0 so reaching the target does not stop training.
+[dit.optimizer.decay_extension]
+end_step = 1232000
+min_lr_factor = 0.01
 
 [evaluation]
 checkpoint = "runs/dit-relast-rope-w512-l16-b128"

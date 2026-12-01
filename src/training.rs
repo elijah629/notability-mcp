@@ -619,14 +619,27 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, compute: Compute, log: &mu
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
                 && saved.accumulation_steps == manifest.accumulation_steps
-                && saved.optimizer.matches_for_resume(&manifest.optimizer, manifest.dit_adamw)
                 && saved.dit_adamw == manifest.dit_adamw,
             "resume requires the original corpus, data selection, model, batch size, accumulation, seed, and optimizer settings"
         );
         manifest.step = saved.step;
-        manifest.optimizer = saved.optimizer.clone();
+        manifest.optimizer = saved.optimizer.resume_config(
+            &manifest.optimizer, manifest.dit_adamw, saved.step,
+        )?;
+        if let Some(extension) = &manifest.optimizer.decay_extension {
+            if let Some(anchor) = &extension.anchor {
+                log.line(format_args!(
+                    "DiT LR extension: anchor update {} factor {:.8}, Muon {:.9}, AdamW {:.9}; end update {} factor {:.8}",
+                    anchor.step, anchor.factor,
+                    manifest.optimizer.muon_lr * anchor.factor,
+                    manifest.optimizer.adamw_lr * anchor.factor,
+                    extension.end_step, extension.min_lr_factor
+                ))?;
+            }
+        }
         Some(cp)
     } else {
+        manifest.optimizer = manifest.optimizer.fresh_config(manifest.dit_adamw)?;
         None
     };
 

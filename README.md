@@ -112,6 +112,23 @@ The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
 These settings are optional in existing TOML files. See `diffmath.toml` for the current run's settings.
 The VAE uses Muon + RMSprop. DiT resume requires an AdamW checkpoint.
 
+The checked-in DiT configuration extends the original 125,000-update cosine
+schedule to 1,232,000 updates (nominally 157.696M exposures at effective batch
+128). The optional `[dit.optimizer.decay_extension]` table keeps the original
+optimizer settings intact. On the first `--resume` with this table, the scheduler
+anchors at the LR from the saved completed update (or the end of warmup if
+earlier), then decays continuously to 1% of the original peak. The resolved
+anchor is saved in the existing checkpoint manifest. Subsequent resumes with
+the same table retain that anchor. The original model and optimizer tensors,
+update counters, batch plan and latent cache are restored normally. Do not
+edit the original warmup, decay, peak LR or floor fields. Further extensions
+must increase the endpoint and cannot raise the current LR. A fresh DiT run
+with the table uses the full extended horizon after warmup.
+Training still runs until interrupted when `dit.training.steps = 0`.
+Older binaries do not understand the new manifest field once an extended
+checkpoint has been saved; keep a backup of the original checkpoint if you
+need to roll back.
+
 ## Fine-tune DiT symbol legibility
 
 DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `dit.symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. When the vocabularies differ, the loss uses the VAE's symbol IDs and skips symbols absent from its vocabulary. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
