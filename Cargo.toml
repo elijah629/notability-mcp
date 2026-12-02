@@ -39,8 +39,6 @@ burn = { version = "=0.22.1", default-features = false, features = ["ndarray"] }
 [profile.release]
 opt-level = 3
 lto = "fat"
-codegen-units = 1
 panic = "abort"
 debug = false
 strip = "symbols"
-incremental = false
