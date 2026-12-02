@@ -133,7 +133,9 @@ need to roll back.
 
 ## Fine-tune DiT symbol legibility
 
-DiT training uses the frozen VAE recognizer to score symbol identities in predicted clean latents. The default `dit.symbol_weight = 0.05` enables this loss and logs it as `dit_symbol`. When the vocabularies differ, the loss uses the VAE's symbol IDs and skips symbols absent from its vocabulary. Set the weight to zero to recover the original loss. Existing DiT checkpoints can resume with this setting and reuse their frozen VAE. Compare `diffusion`, `dit_symbol`, and generated ink separately because the total loss now includes an additional term.
+DiT training can use the frozen VAE recognizer to score predicted clean latents. The checked-in config uses `dit.symbol_weight = 0.02` for symbol identities and `dit.structure_weight = 0.02` for the mean of the RelAST relation and depth losses. The training log reports these as `dit_symbol`, `dit_relation`, and `dit_depth`. The symbol loss skips tokens absent from the VAE vocabulary. Both losses skip padding and examples with dropped conditioning.
+
+Resume an existing DiT run with `nix run .#pipeline -- train_dit --resume`. Resume reuses the model, optimizer state, latent cache, and embedded VAE. The recognition losses support eager packed training (`dit.hip_graph = false`). The checked-in config uses four microbatches per pass and 128 examples per update. Compare the logged diffusion component and generated formulas across runs because the recognition terms change the total loss.
 
 ## Evaluate and sample
 

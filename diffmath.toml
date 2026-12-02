@@ -71,9 +71,9 @@ vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 # Group four 16-example microbatches into each GPU pass; effective batch stays 128.
 microbatch_pack = 4
-# Eager execution baseline: graph capture and padding reduced measured throughput.
 hip_graph = false
-symbol_weight = 0.0
+symbol_weight = 0.02
+structure_weight = 0.02
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
 # Queue one complete effective batch to avoid starving four-way packs.

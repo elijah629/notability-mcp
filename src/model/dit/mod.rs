@@ -216,7 +216,7 @@ impl MathDit {
         tables: &Tables<'_>,
         groups: &[usize],
         total_rows: usize,
-    ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+    ) -> Loss {
         let (prediction, nll) = self.predict(input, tables);
         let (error, mask) = Self::masked_error(input, &prediction);
         let [batch, positions, channels] = input.clean.dims();
@@ -237,7 +237,12 @@ impl MathDit {
             let diffusion = (error / (count * channels as f64).clamp_min(1.)).sum() * weight;
             let length_nll = nll.reshape(shape).mean_dim(1).sum() * weight;
             let total = diffusion.clone() + length_nll.clone() * self.length_weight;
-            return (total, diffusion, length_nll);
+            return Loss {
+                prediction,
+                diffusion,
+                length_nll,
+                total,
+            };
         }
         let mut start = 0;
         let (diffusion, length_nll) = groups
@@ -255,7 +260,12 @@ impl MathDit {
             })
             .expect("packed inputs contain at least one microbatch");
         let total = diffusion.clone() + length_nll.clone() * self.length_weight;
-        (total, diffusion, length_nll)
+        Loss {
+            prediction,
+            diffusion,
+            length_nll,
+            total,
+        }
     }
 
     fn masked_error(input: &Inputs, prediction: &Tensor<3>) -> (Tensor<3>, Tensor<2>) {

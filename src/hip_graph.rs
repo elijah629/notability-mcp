@@ -350,8 +350,12 @@ impl PackedReplay {
             let compute = || -> Result<Output> {
                 let weights = ModelWeights::new(model.weights, true, model.bf16);
                 let net = MathDit::load(&weights, model.config, model.vocabulary, model.device)?;
-                let (total, diffusion, length_nll) =
-                    net.grouped_loss(&stable, tables, groups, rows);
+                let crate::model::dit::Loss {
+                    total,
+                    diffusion,
+                    length_nll,
+                    ..
+                } = net.grouped_loss(&stable, tables, groups, rows);
                 weights.accumulate(total.clone().backward());
                 Ok(Output {
                     loss: Loss {

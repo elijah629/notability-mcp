@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
     checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
-    config::{Config, Stage},
+    config::{Config, Dit, Stage},
     corpus::{self, BatchSource, InkBatch},
     hip_graph::{self, PackedReplay},
     model::{
@@ -280,7 +280,7 @@ impl Net {
         frozen: Option<&FrozenVae<'_>>,
         step: usize,
         train: bool,
-        symbol_weight: f64,
+        dit: &Dit,
         device: &Device,
         tables: &mut TableCache,
     ) -> (Loss, usize) {
@@ -306,8 +306,7 @@ impl Net {
                 batch.points,
             ),
         };
-        let [rows, length, _] = clean.dims();
-        let tokens = tree.dims()[1];
+        let rows = clean.dims()[0];
         let inputs = dit_inputs(
             LatentBatch {
                 clean,
@@ -323,34 +322,8 @@ impl Net {
         );
         let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables.get(&inputs, || Ok(net)).expect("loaded DiT model");
-        let out = net.forward(&inputs, &table);
-        let mut total = out.total;
-        let mut metrics = vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)];
-        if symbol_weight > 0. {
-            let latent = out.prediction.narrow(1, 0, length) * vae.std.clone().unsqueeze::<3>()
-                + vae.mean.clone().unsqueeze::<3>();
-            let targets = inputs.tree.narrow(1, 0, tokens).select_dim::<2>(2, 0);
-            let targets = if let Some(ids) = &vae.symbols {
-                ids.clone()
-                    .select(0, targets.reshape([rows * tokens]))
-                    .reshape([rows, tokens])
-            } else {
-                targets
-            };
-            let conditioned = inputs
-                .counts
-                .greater_elem(0.)
-                .bool_and(inputs.condition_drop.bool_not());
-            let symbol = vae.model.symbol_loss(
-                latent,
-                inputs.valid.narrow(1, 0, length),
-                targets,
-                conditioned,
-            );
-            total = total + symbol.clone() * symbol_weight;
-            metrics.push(("dit_symbol", symbol));
-        }
-        (Loss { total, metrics }, rows)
+        let loss = passes::dit_loss(net.forward(&inputs, &table), &inputs, vae, dit, &[rows], rows);
+        (loss, rows)
     }
 }
 
@@ -603,7 +576,7 @@ fn validation(
     step: usize,
     base_seed: u64,
     cache: Option<&LatentCache>,
-    symbol_weight: f64,
+    dit: &Dit,
     device: &Device,
 ) -> Result<String> {
     let mut metrics = Metrics::default();
@@ -622,7 +595,7 @@ fn validation(
             frozen,
             step,
             false,
-            symbol_weight,
+            dit,
             device,
             &mut tables,
         );
@@ -931,6 +904,12 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
     log.line(format_args!("Training execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
+    if stage == Stage::Dit {
+        log.line(format_args!(
+            "DiT recognition weights: symbol {}, structure {}",
+            dit.symbol_weight, dit.structure_weight
+        ))?;
+    }
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {
@@ -1000,7 +979,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                     frozen.as_ref(),
                     step,
                     true,
-                    dit.symbol_weight,
+                    dit,
                     &device,
                     &mut tables,
                 );
@@ -1080,7 +1059,15 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 else {
                     unreachable!("packed training requires a DiT model");
                 };
-                (passes::forward_packed(dit_model, &inputs, &table, &groups, rows), 1.)
+                let loss = passes::dit_loss(
+                    dit_model.grouped_loss(&inputs, &table, &groups, rows),
+                    &inputs,
+                    frozen.as_ref().expect("DiT requires the frozen VAE"),
+                    dit,
+                    &groups,
+                    rows,
+                );
+                (loss, 1.)
             };
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
             if report {
@@ -1162,7 +1149,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 update,
                 cfg.evaluation.seed,
                 valid_cache.as_ref(),
-                dit.symbol_weight,
+                dit,
                 &gpu.device,
             )?;
             log.line(format_args!(
@@ -1256,7 +1243,7 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
         manifest.step,
         eval.seed,
         None,
-        cfg.dit.symbol_weight,
+        &cfg.dit,
         &gpu.device,
     )?;
     println!("{}  step {}  {metrics}", eval.split, manifest.step);
