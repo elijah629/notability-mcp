@@ -13,7 +13,9 @@ use anyhow::{Context, Result, ensure};
 use burn::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 use crate::{checkpoint::{Entry, Parameters, flat}, model::is_auxiliary, training::timing};
-pub use schedule::{DecayAnchor, DecayExtension, OptimizerConfig};
+pub use schedule::OptimizerConfig;
+#[cfg(test)]
+pub use schedule::{DecayAnchor, DecayExtension};
 use schedule::lr_multiplier;
 
 // Bound fusion fan-in and temporary workspace. All operations within a group
