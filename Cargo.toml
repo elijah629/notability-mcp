@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# Persistent kernel and autotuning caches speed up repeated training launches.
+default = ["persistent-cache"]
+persistent-cache = ["burn/persistence"]
+# Optional native optimizer support for comparison experiments; unused in normal training.
+burn-native-optim = ["burn/optim"]
+
 [dependencies]
 anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -21,9 +28,7 @@ burn = { version = "=0.22.1", default-features = false, features = [
     "autodiff",
     "fusion",
     "autotune",
-    "extension",
-    "persistence",
-    "optim"
+    "extension"
 ] }
 burn-backend = { version = "=0.22.1", default-features = false }
 burn-cubecl = { version = "=0.22.1", default-features = false }
