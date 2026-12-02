@@ -18,6 +18,7 @@ pub type InkBatch = (Tensor<3>, Tensor<3, Int>, Tensor<1>);
 use crate::relast::{Row, encode, parse, symbol_count};
 
 const SCHEMA: u32 = 2;
+const LENGTH_BUCKET_BATCHES: usize = 32;
 const INKML: &str = "http://www.w3.org/2003/InkML";
 pub const SPLITS: &[&str] = &["train", "valid", "test", "synthetic", "symbols"];
 pub const TRAIN_SPLITS: &[&str] = &["train", "synthetic", "symbols"];
@@ -485,7 +486,10 @@ impl BatchSource {
         self.batch_order.extend(0..batches);
         if shuffle {
             let mut rng = StdRng::seed_from_u64(self.seed.wrapping_add(epoch as u64));
-            for bucket in self.plan.chunks_mut(self.batch_size * 32) {
+            for bucket in self
+                .plan
+                .chunks_mut(self.batch_size * LENGTH_BUCKET_BATCHES)
+            {
                 bucket.shuffle(&mut rng);
             }
             self.batch_order.shuffle(&mut rng);
@@ -511,6 +515,23 @@ impl BatchSource {
 
     pub fn batch_len(&mut self, step: usize, shuffled: bool) -> usize {
         self.batch_range(step, shuffled).len()
+    }
+
+    pub fn packed_batch_order(
+        &mut self,
+        update: std::ops::Range<usize>,
+        pack: usize,
+    ) -> Vec<usize> {
+        let mut order: Vec<_> = update.collect();
+        let full = order.len() / pack * pack;
+        if pack > 1 && full > pack {
+            // Batches in the same source bucket draw from a similar range of
+            // ink lengths. Group them before uploading any batch tensors.
+            let bucket_size = self.batch_size * LENGTH_BUCKET_BATCHES;
+            order[..full]
+                .sort_by_cached_key(|&index| self.batch_range(index, true).start / bucket_size);
+        }
+        order
     }
 
     pub fn batch(&mut self, step: usize, device: &Device, shuffled: bool) -> Result<InkBatch> {
@@ -589,4 +610,34 @@ impl BatchSource {
 
 fn placeholders(size: usize) -> String {
     vec!["?"; size].join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_batch_order_keeps_update_members_and_tail() {
+        let ids: Vec<_> = (0..128).collect();
+        let mut source = BatchSource {
+            db: Connection::open_in_memory().unwrap(),
+            plan: ids.clone(),
+            ids,
+            batch_order: vec![96, 1, 64, 32, 97, 2, 65, 33, 0],
+            vocabulary: HashMap::new(),
+            batch_size: 1,
+            seed: 0,
+            epoch: Some((0, true)),
+        };
+
+        assert_eq!(
+            source.packed_batch_order(0..9, 2),
+            [1, 5, 3, 7, 2, 6, 0, 4, 8]
+        );
+        assert_eq!(source.packed_batch_order(0..3, 2), [0, 1, 2]);
+        assert_eq!(
+            source.packed_batch_order(0..9, 1),
+            (0..9).collect::<Vec<_>>()
+        );
+    }
 }

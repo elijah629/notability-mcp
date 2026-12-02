@@ -1,6 +1,8 @@
 mod denoiser;
 mod graph;
 
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use anyhow::Result;
 use burn::{prelude::*, tensor::ops::PadMode};
 
@@ -112,10 +114,56 @@ pub struct Loss {
     pub total: Tensor<1>,
 }
 
-pub struct Tables {
-    denoiser: Positions,
+pub struct Tables<'a> {
+    denoiser: &'a Positions,
+    conditioning: &'a ConditioningPositions,
+}
+
+struct ConditioningPositions {
     graph: Tensor<3>,
     null_mask: Tensor<2, Bool>,
+}
+
+#[derive(Default)]
+pub struct TableCache {
+    denoiser: BTreeMap<usize, Positions>,
+    conditioning: BTreeMap<usize, ConditioningPositions>,
+}
+
+impl TableCache {
+    pub fn get<'model>(
+        &mut self,
+        input: &Inputs,
+        model: impl FnOnce() -> Result<&'model MathDit>,
+    ) -> Result<Tables<'_>> {
+        let length = input.clean.dims()[1];
+        let tokens = input.tree.dims()[1];
+        let denoiser = self.denoiser.entry(length);
+        let conditioning = self.conditioning.entry(tokens);
+        let (denoiser, conditioning) = match (denoiser, conditioning) {
+            (Entry::Occupied(denoiser), Entry::Occupied(conditioning)) => {
+                return Ok(Tables {
+                    denoiser: denoiser.into_mut(),
+                    conditioning: conditioning.into_mut(),
+                });
+            }
+            entries => entries,
+        };
+        let model = model()?;
+        let device = input.clean.device();
+        let denoiser = denoiser.or_insert_with(|| model.denoiser.positions(length, &device));
+        let conditioning = conditioning.or_insert_with(|| {
+            let range = indices(tokens * 2, &device);
+            ConditioningPositions {
+                graph: model.graph.positions(range.clone()),
+                null_mask: range.equal_elem(0).unsqueeze_dim::<2>(0),
+            }
+        });
+        Ok(Tables {
+            denoiser,
+            conditioning,
+        })
+    }
 }
 
 impl MathDit {
@@ -146,18 +194,7 @@ impl MathDit {
         })
     }
 
-    pub fn tables(&self, input: &Inputs) -> Tables {
-        let device = input.clean.device();
-        let length = input.tree.dims()[1] * 2;
-        let range = indices(length, &device);
-        Tables {
-            denoiser: self.denoiser.positions(input.clean.dims()[1], &device),
-            graph: self.graph.positions(range.clone()),
-            null_mask: range.equal_elem(0).unsqueeze_dim::<2>(0),
-        }
-    }
-
-    pub fn forward(&self, input: &Inputs, tables: &Tables) -> Loss {
+    pub fn forward(&self, input: &Inputs, tables: &Tables<'_>) -> Loss {
         let (prediction, nll) = self.predict(input, tables);
         let (error, mask) = Self::masked_error(input, &prediction);
         let diffusion = error.sum() / (mask.sum() * input.clean.dims()[2] as f64).clamp_min(1.);
@@ -174,7 +211,7 @@ impl MathDit {
     pub fn grouped_loss(
         &self,
         input: &Inputs,
-        tables: &Tables,
+        tables: &Tables<'_>,
         groups: &[usize],
         total_rows: usize,
     ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
@@ -226,11 +263,11 @@ impl MathDit {
         (error, mask)
     }
 
-    fn predict(&self, input: &Inputs, tables: &Tables) -> (Tensor<3>, Tensor<1>) {
+    fn predict(&self, input: &Inputs, tables: &Tables<'_>) -> (Tensor<3>, Tensor<1>) {
         let encoding = self.graph.forward(
             input.tree.clone(),
             input.counts.clone(),
-            tables.graph.clone(),
+            tables.conditioning.graph.clone(),
         );
         let [batch, keys, width] = encoding.features.dims();
         let drop = input.condition_drop.clone();
@@ -246,7 +283,7 @@ impl MathDit {
         );
         let graph_valid = encoding.valid.mask_where(
             drop.clone().unsqueeze_dim::<2>(1).expand([batch, keys]),
-            tables.null_mask.clone().expand([batch, keys]),
+            tables.conditioning.null_mask.clone().expand([batch, keys]),
         );
         let counts = input.counts.clone().mask_fill(drop, 0.);
         let angle = (input.time.clone() * std::f64::consts::FRAC_PI_2).reshape([batch, 1, 1]);
@@ -261,7 +298,7 @@ impl MathDit {
                 time: input.time.clone(),
                 counts,
             },
-            &tables.denoiser,
+            tables.denoiser,
         );
         let distance = (input.point_counts.clone().log() - encoding.location)
             * encoding.log_scale.clone().neg().exp();

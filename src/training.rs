@@ -25,7 +25,7 @@ use crate::{
     hip_graph::{self, PackedReplay},
     model::{
         Loss, ModelConfig,
-        dit::{Inputs, MathDit, SampleOptions, Tables},
+        dit::{Inputs, MathDit, SampleOptions, TableCache},
         vae::MathVae,
     },
     optim::{Optimizer, OptimizerConfig},
@@ -278,7 +278,7 @@ impl Net {
         train: bool,
         symbol_weight: f64,
         device: &Device,
-        tables: &mut BTreeMap<(usize, usize), Tables>,
+        tables: &mut TableCache,
     ) -> (Loss, usize) {
         let Self::Dit(net) = self else {
             let (Self::Vae(net), Batch::Ink((ink, tree, _))) = (self, batch) else {
@@ -318,10 +318,8 @@ impl Net {
             net.condition_dropout(),
         );
         let inputs = if train { inputs.bucketed() } else { inputs };
-        let table = tables
-            .entry((inputs.clean.dims()[1], inputs.tree.dims()[1]))
-            .or_insert_with(|| net.tables(&inputs));
-        let out = net.forward(&inputs, table);
+        let table = tables.get(&inputs, || Ok(net)).expect("loaded DiT model");
+        let out = net.forward(&inputs, &table);
         let mut total = out.total;
         let mut metrics = vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)];
         if symbol_weight > 0. {
@@ -526,7 +524,7 @@ fn validation(
     device: &Device,
 ) -> Result<String> {
     let mut metrics = Metrics::default();
-    let mut tables = BTreeMap::new();
+    let mut tables = TableCache::default();
     let batches = max_batches.min(source.batches());
     for i in 0..batches {
         let index = i * source.batches() / batches;
@@ -585,6 +583,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         dit.validate()?;
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
+    let pack = if stage == Stage::Dit {
+        dit.microbatch_pack
+    } else {
+        1
+    };
     cfg.model(stage).validate()?;
     if latest.exists() != resume {
         if resume {
@@ -813,8 +816,20 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         let device = gpu.device.clone();
         let pin = stage == Stage::Vae || dit.pin_prefetched_batches;
         let cache = train_cache.take();
-        Some(Prefetch::new(first, depth, move |index| {
-            if let Some(cache) = &cache {
+        let mut ordered = Vec::new().into_iter();
+        Some(Prefetch::new(first, depth, move |slot| {
+            let index = if pack == 1 {
+                slot
+            } else {
+                if ordered.len() == 0 {
+                    let end = slot
+                        .checked_add(accumulation_steps)
+                        .context("prefetch index overflow")?;
+                    ordered = source.packed_batch_order(slot..end, pack).into_iter();
+                }
+                ordered.next().expect("planned batch")
+            };
+            let batch = if let Some(cache) = &cache {
                 cache
                     .batch(&source.batch_ids(index, true), &device, pin)
                     .map(Batch::Latent)
@@ -822,13 +837,14 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 source
                     .batch_with_staging(index, &device, true, pin)
                     .map(Batch::Ink)
-            }
+            }?;
+            Ok((index, batch))
         }))
     } else {
         None
     };
     let mut saved_step = manifest.step;
-    let mut tables = BTreeMap::new();
+    let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
     let mut start = Instant::now();
     let mut examples = 0;
@@ -857,32 +873,34 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         let compute = ModelWeights::new(&weights, true, gpu.bf16);
         let mut net = None;
         let mut gradients = BTreeMap::new();
-        let mut load_batch = |index| -> Result<Batch> {
-            Ok(if let Some(prefetch) = &prefetch {
-                prefetch.next(index)?
-            } else if let Some(cache) = &train_cache {
+        let ordered = (pack > 1 && prefetch.is_none())
+            .then(|| source.packed_batch_order(batches.clone(), pack));
+        let mut load_batch = |slot| -> Result<(usize, Batch)> {
+            if let Some(prefetch) = &prefetch {
+                return prefetch.next(slot);
+            }
+            let index = ordered
+                .as_ref()
+                .map_or(slot, |order| order[slot - batches.start]);
+            let batch = if let Some(cache) = &train_cache {
                 Batch::Latent(cache.batch(&source.batch_ids(index, true), &device, false)?)
             } else {
                 Batch::Ink(source.batch(index, &device, true)?)
-            })
-        };
-        let pack = if stage == Stage::Dit {
-            dit.microbatch_pack
-        } else {
-            1
+            };
+            Ok((index, batch))
         };
         let replay = hip_graph && !profile;
         for start in batches.clone().step_by(pack) {
-            let range = start..start.saturating_add(pack).min(batches.end);
-            let more_packs = range.end < batches.end;
+            let pack_size = pack.min(batches.end - start);
+            let more_packs = start + pack_size < batches.end;
             let mut at = Instant::now();
-            let (loss, weight) = if range.len() == 1 {
+            let (loss, weight) = if pack_size == 1 {
                 if replay {
                     graph.discard();
                 }
-                let batch = load_batch(start)?;
+                let (index, batch) = load_batch(start)?;
                 at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
-                seed(&device, training.seed, start + 1);
+                seed(&device, training.seed, index + 1);
                 let (loss, count) = Net::for_update(&mut net, &compute, &manifest, &device)?.loss(
                     batch,
                     frozen.as_ref(),
@@ -894,17 +912,17 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 );
                 (loss, count as f64 / rows as f64)
             } else {
-                let batches = range
-                    .map(|index| Ok((index, load_batch(index)?)))
+                let batches = (start..start + pack_size)
+                    .map(&mut load_batch)
                     .collect::<Result<Vec<_>>>()?;
                 at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
-                let mut groups = Vec::with_capacity(batches.len());
+                let mut groups = Vec::with_capacity(pack_size);
                 let inputs = Inputs::pack(
                     batches
                         .into_iter()
                         .map(|(index, batch)| {
                             let Batch::Latent(batch) = batch else {
-                                unreachable!()
+                                unreachable!("packed training requires cached latents");
                             };
                             groups.push(batch.clean.dims()[0]);
                             seed(&device, training.seed, index + 1);
@@ -918,17 +936,13 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                         })
                         .collect(),
                 );
-                let table = match tables.entry((inputs.clean.dims()[1], inputs.tree.dims()[1])) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let Net::Dit(dit) =
-                            Net::for_update(&mut net, &compute, &manifest, &device)?
-                        else {
-                            unreachable!()
-                        };
-                        entry.insert(dit.tables(&inputs))
-                    }
-                };
+                let table = tables.get(&inputs, || {
+                    let Net::Dit(dit) = Net::for_update(&mut net, &compute, &manifest, &device)?
+                    else {
+                        unreachable!("packed training requires a DiT model");
+                    };
+                    Ok(dit)
+                })?;
                 if replay {
                     let model = hip_graph::Model {
                         weights: &weights,
@@ -940,7 +954,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                     if let Some((loss, next)) = graph.run(
                         &model,
                         &inputs,
-                        table,
+                        &table,
                         &groups,
                         rows,
                         report,
@@ -956,11 +970,12 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                         continue;
                     }
                 }
-                let Net::Dit(net) = Net::for_update(&mut net, &compute, &manifest, &device)? else {
-                    unreachable!()
+                let Net::Dit(dit_model) = Net::for_update(&mut net, &compute, &manifest, &device)?
+                else {
+                    unreachable!("packed training requires a DiT model");
                 };
                 let (total, diffusion, length_nll) =
-                    net.grouped_loss(&inputs, table, &groups, rows);
+                    dit_model.grouped_loss(&inputs, &table, &groups, rows);
                 (
                     Loss {
                         total,

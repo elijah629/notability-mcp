@@ -186,7 +186,7 @@ impl PackedReplay {
         &mut self,
         model: &Model<'_, '_>,
         inputs: &Inputs,
-        tables: &Tables,
+        tables: &Tables<'_>,
         groups: &[usize],
         rows: usize,
         report: bool,

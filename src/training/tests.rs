@@ -117,7 +117,8 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
         noise: Tensor::full([2, 15, 16], 0.25, device),
     };
     let input = inputs();
-    let loss = dit.forward(&input, &dit.tables(&input)).total;
+    let mut tables = TableCache::default();
+    let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total;
     eprintln!("DiT forward submitted");
     let expected = loss.clone().try_into_scalar::<f32>()?;
     eprintln!("DiT forward readback passed");
@@ -128,7 +129,7 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
         let input = inputs().bucketed();
         assert_eq!(input.clean.dims(), [2, 16, 16]);
         assert_eq!(input.tree.dims(), [2, 16, 4]);
-        let loss = dit.forward(&input, &dit.tables(&input)).total;
+        let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total;
         let actual = loss.clone().try_into_scalar::<f32>()?;
         assert!(
             (actual - expected).abs() < 0.002,
@@ -153,13 +154,13 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
     };
     let mut expected_total = 0.;
     for input in [inputs().bucketed(), shorter().bucketed()] {
-        let loss = dit.forward(&input, &dit.tables(&input)).total * 0.5;
+        let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total * 0.5;
         expected_total += loss.clone().try_into_scalar::<f32>()?;
         weights.accumulate(loss.backward());
     }
     let expected = weights.finish();
     let packed = Inputs::pack(vec![inputs(), shorter()]);
-    let (loss, _, _) = dit.grouped_loss(&packed, &dit.tables(&packed), &[2, 2], 4);
+    let (loss, _, _) = dit.grouped_loss(&packed, &tables.get(&packed, || Ok(&dit))?, &[2, 2], 4);
     assert!((loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
     weights.accumulate(loss.backward());
     let packed = weights.finish();
