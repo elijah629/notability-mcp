@@ -1,0 +1,98 @@
+[runtime]
+precision = "fp32"
+fast_fp32_matmul = false
+memory_efficient_attention = false
+
+[data]
+archive = "data/mathwriting-2024.tgz"
+database = "data/mathwriting.sqlite"
+prepare_splits = ["train", "valid", "test"]
+train_splits = ["train"]
+train_fraction = 1.0
+max_points = 512
+max_tokens = 192
+point_spacing = 0.022
+
+[vae]
+accumulation_steps = 16
+
+[vae.training]
+run = "runs/vae-paper-z256"
+# 100 passes over the current 229,808-example training split at effective batch 128.
+steps = 179538
+batch_size = 8
+seed = 42
+log_every = 25
+save_every = 1000
+validate_every = 1000
+validation_batches = 16
+
+[vae.model]
+paper_vae = true
+width = 256
+latent = 256
+heads = 4
+layers = 3
+gmm_weight = 0.1
+pen_weight = 1.0
+pen_focal_gamma = 2.0
+kl_weight = 0.000001
+kl_warmup = 0
+ctc_weight = 1.0
+
+[vae.optimizer]
+full_adamw = true
+adamw_lr = 0.00015
+adamw_beta2 = 0.999
+warmup_start_factor = 0.0
+dit_warmup_steps = 5000
+decay_steps = 179538
+min_lr_factor = 0.06666666666666667
+
+[dit]
+vae_checkpoint = "runs/vae-paper-z256/latest.safetensors"
+# 4 examples per microbatch * 256 microbatches = 1,024 examples per update.
+accumulation_steps = 256
+microbatch_pack = 4
+hip_graph = false
+cache_latents = true
+prefetch_batches = 16
+pin_prefetched_batches = true
+latent_stats_batches = 64
+latent_std_floor = 0.05
+
+[dit.training]
+run = "runs/dit-paper-w768-l16-z256"
+steps = 220000
+batch_size = 4
+seed = 42
+log_every = 25
+save_every = 500
+validate_every = 1000
+validation_batches = 16
+
+[dit.model]
+paper_dit = true
+width = 768
+latent = 256
+heads = 12
+layers = 16
+diffusion_timesteps = 1000
+dit_rope = true
+condition_dropout = 0.1
+length_weight = 0.0
+
+[dit.optimizer]
+full_adamw = true
+adamw_lr = 0.0003
+adamw_beta2 = 0.999
+warmup_start_factor = 0.0
+dit_warmup_steps = 20000
+decay_steps = 220000
+min_lr_factor = 0.01
+
+[evaluation]
+checkpoint = "runs/dit-paper-w768-l16-z256"
+split = "valid"
+batch_size = 8
+seed = 2026

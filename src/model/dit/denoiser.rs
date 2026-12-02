@@ -4,7 +4,10 @@ use burn::{
     tensor::{FloatDType, activation},
 };
 
-use crate::{checkpoint::{Init, ModelWeights}, training::timing};
+use crate::{
+    checkpoint::{Init, ModelWeights},
+    training::timing,
+};
 
 use super::super::{
     ModelConfig,
@@ -17,7 +20,7 @@ use super::super::{
 
 struct Block {
     self_attention: Attention,
-    cross_attention: Attention,
+    cross_attention: Option<Attention>,
     feed_forward: FeedForward,
     modulation: Linear,
 }
@@ -28,6 +31,7 @@ impl Block {
         path: &str,
         width: usize,
         heads: usize,
+        cross_attention: bool,
         device: &Device,
     ) -> Result<Self> {
         Ok(Self {
@@ -39,14 +43,18 @@ impl Block {
                 true,
                 device,
             )?,
-            cross_attention: Attention::load(
-                archive,
-                &format!("{path}.cross_attn"),
-                width,
-                heads,
-                false,
-                device,
-            )?,
+            cross_attention: cross_attention
+                .then(|| {
+                    Attention::load(
+                        archive,
+                        &format!("{path}.cross_attn"),
+                        width,
+                        heads,
+                        false,
+                        device,
+                    )
+                })
+                .transpose()?,
             feed_forward: FeedForward::load(
                 archive,
                 &format!("{path}.ff"),
@@ -58,7 +66,7 @@ impl Block {
                 archive,
                 &format!("{path}.modulation"),
                 width,
-                width * 9,
+                width * if cross_attention { 9 } else { 6 },
                 true,
                 device,
             )?,
@@ -66,29 +74,57 @@ impl Block {
     }
 
     fn forward(&self, x: Tensor<3>, context: &BlockContext<'_>) -> Tensor<3> {
-        let modulation = timing::measure("modulation", || self
-            .modulation
-            .forward(context.condition.clone())
-            .unsqueeze_dim::<3>(1));
-        let [
-            shift,
-            scale,
-            gate,
-            cross_shift,
-            cross_scale,
-            cross_gate,
-            ff_shift,
-            ff_scale,
-            ff_gate,
-        ] = chunks(modulation, 2);
+        let modulation = timing::measure("modulation", || {
+            self.modulation
+                .forward(context.condition.clone())
+                .unsqueeze_dim::<3>(1)
+        });
+        let (shift, scale, gate, cross_modulation, ff_shift, ff_scale, ff_gate) =
+            if self.cross_attention.is_some() {
+                let [
+                    shift,
+                    scale,
+                    gate,
+                    cross_shift,
+                    cross_scale,
+                    cross_gate,
+                    ff_shift,
+                    ff_scale,
+                    ff_gate,
+                ] = chunks(modulation, 2);
+                (
+                    shift,
+                    scale,
+                    gate,
+                    Some((cross_shift, cross_scale, cross_gate)),
+                    ff_shift,
+                    ff_scale,
+                    ff_gate,
+                )
+            } else {
+                let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = chunks(modulation, 2);
+                (shift, scale, gate, None, ff_shift, ff_scale, ff_gate)
+            };
         let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
-        let x = timing::measure("self_attention", || x + gate
-            * self.self_attention.self_attend(y, context.self_mask, context.rotary));
-        let y = timing::measure("affine_norm", || affine_norm(x.clone(), cross_shift, cross_scale));
-        let x = timing::measure("cross_attention", || x + cross_gate
-            * self.cross_attention.forward(y, context.graph.clone(), context.graph_mask));
+        let x = timing::measure("self_attention", || {
+            x + gate
+                * self
+                    .self_attention
+                    .self_attend(y, context.self_mask, context.rotary)
+        });
+        let x = match (&self.cross_attention, cross_modulation, context.graph) {
+            (Some(attention), Some((shift, scale, gate)), Some((graph, mask))) => {
+                let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
+                timing::measure("cross_attention", || {
+                    x + gate * attention.forward(y, graph.clone(), mask)
+                })
+            }
+            _ => x,
+        };
         let y = timing::measure("affine_norm", || affine_norm(x.clone(), ff_shift, ff_scale));
-        timing::measure("feed_forward", || x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate))
+        timing::measure("feed_forward", || {
+            x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate)
+        })
     }
 }
 
@@ -98,9 +134,8 @@ fn affine_norm(x: Tensor<3>, shift: Tensor<3>, scale: Tensor<3>) -> Tensor<3> {
 }
 
 struct BlockContext<'a> {
-    graph: &'a Tensor<3>,
+    graph: Option<(&'a Tensor<3>, &'a AttentionMask)>,
     self_mask: &'a AttentionMask,
-    graph_mask: &'a AttentionMask,
     condition: &'a Tensor<2>,
     rotary: Option<&'a Rotary>,
 }
@@ -128,6 +163,7 @@ pub struct Denoiser {
     positional_convolution: Option<Convolution>,
     count_scale: Tensor<1>,
     blocks: Vec<Block>,
+    cross_attention: bool,
     width: usize,
     heads: usize,
     steps: usize,
@@ -148,6 +184,7 @@ impl Denoiser {
     pub fn load(
         archive: &ModelWeights<'_, '_>,
         config: &ModelConfig,
+        graph_width: usize,
         device: &Device,
     ) -> Result<Self> {
         let (width, latent, heads) = (
@@ -161,7 +198,14 @@ impl Denoiser {
             config.dit_rope,
         );
         Ok(Self {
-            input: Linear::load(archive, "model.input", latent + width, width, true, device)?,
+            input: Linear::load(
+                archive,
+                "model.input",
+                latent + graph_width,
+                width,
+                true,
+                device,
+            )?,
             output: Linear::load(archive, "model.output", width, latent, true, device)?,
             condition: FeedForward::load(archive, "model.condition", width, width, device)?,
             positional_convolution: dit_rope
@@ -169,8 +213,18 @@ impl Denoiser {
                 .transpose()?,
             count_scale: archive.get("model.count_scale", [1], Init::Zero)?,
             blocks: (0..layers)
-                .map(|i| Block::load(archive, &format!("model.blocks.{i}"), width, heads, device))
+                .map(|i| {
+                    Block::load(
+                        archive,
+                        &format!("model.blocks.{i}"),
+                        width,
+                        heads,
+                        !config.paper_dit,
+                        device,
+                    )
+                })
                 .collect::<Result<_>>()?,
+            cross_attention: !config.paper_dit,
             width,
             heads,
             steps: diffusion_timesteps,
@@ -241,12 +295,15 @@ impl Denoiser {
         };
         let mut x = (x + pos) * valid_values;
         let self_mask = AttentionMask::new(input.valid.clone(), dtype);
-        let graph_mask = AttentionMask::new(input.graph_valid.clone(), dtype);
-        let graph = input.graph.clone().cast(dtype);
+        let graph = self.cross_attention.then(|| {
+            (
+                input.graph.clone().cast(dtype),
+                AttentionMask::new(input.graph_valid.clone(), dtype),
+            )
+        });
         let context = BlockContext {
-            graph: &graph,
+            graph: graph.as_ref().map(|(graph, mask)| (graph, mask)),
             self_mask: &self_mask,
-            graph_mask: &graph_mask,
             condition: &condition,
             rotary: positions.rope.as_ref(),
         };

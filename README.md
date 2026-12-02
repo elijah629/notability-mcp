@@ -2,6 +2,21 @@
 
 Generate handwritten math from LaTeX as ordered pen trajectories. The Rust implementation ports the RelAST, MathVAE, and MathDiT pipeline from the original implementation of the [DiffMath paper](https://arxiv.org/pdf/2606.19939). It trains on [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting).
 
+## Train the paper-scale recipe
+
+From the repository root, train the fresh VAE first, then train the DiT with its frozen checkpoint.
+
+```sh
+export DIFFMATH_CONFIG=diffmath-paper.toml
+nix run .#pipeline -- train_vae
+nix run .#pipeline -- train_dit
+nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
+```
+
+Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. The paper-scale recipe uses an independent VAE and DiT checkpoint, 256 latent channels, and a 768-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, clean-latent MSE, and FP32 AdamW. It uses accumulated effective batches of 128 for the VAE and 1,024 for the DiT. DiT microbatches are packed four per GPU pass.
+
+The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. It decodes the highest-weight coordinate mixture per point and estimates the sampling length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
+
 ## Train on the Radeon RX 9070 XT
 
 Run these commands from the repository root. The checked-in [diffmath.toml](diffmath.toml) contains separate model, optimizer, and training settings under `[vae.*]` and `[dit.*]`. The stages share the runtime and MathWriting database. The `[dit]` table also sets the frozen VAE and batch accumulation.
@@ -41,7 +56,7 @@ The `vae.training.steps` and `dit.training.steps` limits count all updates, incl
 
 Set `quiet = true` under `[vae.training]` or `[dit.training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
-To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight logical microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
+To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight logical microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. Use `vae.accumulation_steps` to configure VAE accumulation, which defaults to one.
 
 For cached DiT training with zero symbol loss weight, `dit.microbatch_pack` controls how many logical microbatches share a forward and backward pass. The RX 9070 XT config groups four microbatches per pass (64 examples), with two passes per optimizer update. Packing preserves per-microbatch loss weighting and random draws and can be changed when resuming. Use one for devices with less VRAM.
 

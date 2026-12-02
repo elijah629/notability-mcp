@@ -612,8 +612,12 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let accumulation_steps = if stage == Stage::Dit {
         dit.accumulation_steps
     } else {
-        1
+        cfg.vae.accumulation_steps
     };
+    ensure!(
+        accumulation_steps > 0 && training.batch_size.checked_mul(accumulation_steps).is_some(),
+        "invalid effective training batch size"
+    );
     data.validate_training()?;
     training.validate()?;
     if stage == Stage::Dit {
@@ -787,17 +791,19 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         None
     };
     log.line(format_args!(
-        "{}  {}  {} expressions  batch {} × {}  step {}  Muon + {}",
+        "{}  {}  {} expressions  batch {} × {}  step {}  {}",
         stage.name(),
         gpu.description(),
         source.len(),
         training.batch_size,
         accumulation_steps,
         manifest.step,
-        if manifest.dit_adamw {
+        if manifest.optimizer.full_adamw {
             "AdamW"
+        } else if manifest.dit_adamw {
+            "Muon + AdamW"
         } else {
-            "RMSprop"
+            "Muon + RMSprop"
         }
     ))?;
     catch_interrupts()?;

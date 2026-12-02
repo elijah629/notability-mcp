@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paper_vae: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paper_dit: bool,
+    #[serde(skip_serializing_if = "is_one")]
+    pub gmm_weight: f64,
+    #[serde(skip_serializing_if = "is_one")]
+    pub ctc_weight: f64,
     pub width: i64,
     pub latent: i64,
     pub heads: i64,
@@ -28,6 +36,10 @@ pub struct ModelConfig {
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
+            paper_vae: false,
+            paper_dit: false,
+            gmm_weight: 1.,
+            ctc_weight: 1.,
             width: 192,
             latent: 32,
             heads: 6,
@@ -51,6 +63,10 @@ impl Default for ModelConfig {
     }
 }
 
+fn is_one(value: &f64) -> bool {
+    *value == 1.
+}
+
 impl ModelConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -65,10 +81,12 @@ impl ModelConfig {
             "model.latent, model.layers, and model.diffusion_timesteps must be positive"
         );
         ensure!(
-            !self.dit_rope || (self.width / self.heads) % 2 == 0,
-            "model.dit_rope requires an even attention head width"
+            !(self.dit_rope || self.paper_vae) || (self.width / self.heads) % 2 == 0,
+            "RoPE requires an even attention head width"
         );
         for (name, value) in [
+            ("gmm_weight", self.gmm_weight),
+            ("ctc_weight", self.ctc_weight),
             ("coord_beta", self.coord_beta),
             ("tangent_beta", self.tangent_beta),
             ("tangent_weight", self.tangent_weight),

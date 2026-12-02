@@ -80,12 +80,12 @@ pub struct Config {
 
 impl Config {
     pub fn read() -> Result<Self> {
-        let input = fs::read_to_string(CONFIG_PATH).with_context(|| {
-            format!("Read {CONFIG_PATH} from the current directory. Run from the repository root.")
-        })?;
-        toml_edit::de::from_str(&input).with_context(|| {
-            format!("Read settings from {CONFIG_PATH}. Select the action on the command line")
-        })
+        let path = std::env::var_os("DIFFMATH_CONFIG")
+            .map_or_else(|| PathBuf::from(CONFIG_PATH), PathBuf::from);
+        let input = fs::read_to_string(&path)
+            .with_context(|| format!("Read {} from the repository root", path.display()))?;
+        toml_edit::de::from_str(&input)
+            .with_context(|| format!("Read settings from {}", path.display()))
     }
 
     pub fn stage(&self, stage: Stage) -> &Training {
@@ -263,12 +263,24 @@ impl Dit {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Vae {
+    pub accumulation_steps: usize,
     pub training: Training,
     pub model: ModelConfig,
     pub optimizer: OptimizerConfig,
+}
+
+impl Default for Vae {
+    fn default() -> Self {
+        Self {
+            accumulation_steps: 1,
+            training: Training::default(),
+            model: ModelConfig::default(),
+            optimizer: OptimizerConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

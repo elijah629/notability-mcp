@@ -28,7 +28,7 @@ Usage: nix run .#pipeline -- <action>
   evaluate   Measure held-out losses
   sample '<latex>' [options]  Generate SVG ink from LaTeX
 
-Pipeline settings come from diffmath.toml.";
+Set DIFFMATH_CONFIG to select a settings file (default: diffmath.toml).";
 
 const SAMPLE_USAGE: &str = "\
 Usage: nix run .#pipeline -- sample '<latex>' [options]

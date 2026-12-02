@@ -20,6 +20,8 @@ pub struct DecayAnchor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OptimizerConfig {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_adamw: bool,
     pub muon_lr: f64,
     pub aux_lr: f64,
     pub warmup_steps: usize,
@@ -50,6 +52,7 @@ pub struct OptimizerConfig {
 impl Default for OptimizerConfig {
     fn default() -> Self {
         Self {
+            full_adamw: false,
             muon_lr: 0.003,
             aux_lr: 0.0002,
             warmup_steps: 200,
@@ -82,7 +85,7 @@ impl OptimizerConfig {
     pub fn matches_for_resume(&self, configured: &Self, adamw: bool) -> bool {
         // The checkpoint includes both auxiliary optimizers. Only one is used per stage.
         let mut saved = self.clone();
-        if adamw {
+        if adamw || configured.full_adamw {
             saved.aux_lr = configured.aux_lr;
             saved.warmup_steps = configured.warmup_steps;
             saved.rmsprop_alpha = configured.rmsprop_alpha;
@@ -259,6 +262,7 @@ impl OptimizerConfig {
 }
 
 pub(super) fn lr_multiplier(config: &OptimizerConfig, adamw: bool, step: usize) -> f64 {
+    let adamw = adamw || config.full_adamw;
     let warmup = if adamw {
         config.dit_warmup_steps
     } else {

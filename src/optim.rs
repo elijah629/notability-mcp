@@ -82,6 +82,7 @@ pub struct Optimizer {
 impl Optimizer {
     pub fn new(p: &Parameters<'_>, config: OptimizerConfig, adamw: bool,
                archive: Option<&SafeTensors<'_>>) -> Result<Self> {
+        let adamw = adamw || config.full_adamw;
         let mut states = BTreeMap::new();
         for (name, param) in p.values.borrow().iter() {
             let device = param.value.device().without_autodiff();
@@ -91,7 +92,7 @@ impl Optimizer {
                     None => Ok(Tensor::zeros(param.value.dims(), &device)),
                 }
             };
-            let muon = uses_muon(name, &param.shape, adamw);
+            let muon = !config.full_adamw && uses_muon(name, &param.shape, adamw);
             let updates = if !muon && adamw {
                 match archive {
                     Some(archive) => {
@@ -138,7 +139,7 @@ impl Optimizer {
                 momentum: state.momentum.clone(),
                 square_avg: state.square_avg.clone(),
             };
-            if uses_muon(&name, &parameter.shape, self.adamw) {
+            if !self.config.full_adamw && uses_muon(&name, &parameter.shape, self.adamw) {
                 matrices.entry((parameter.shape[0], parameter.shape[1])).or_default().push(item);
             } else {
                 let key = if self.adamw {
