@@ -8,6 +8,8 @@ use burn::{
 
 use crate::checkpoint::{Init, ModelWeights};
 
+use super::attention_softmax;
+
 pub(crate) struct Linear {
     weight: Tensor<2>,
     bias: Option<Tensor<1>>,
@@ -216,12 +218,7 @@ impl Attention {
             let scores =
                 q.matmul(k.transpose()).cast(FloatDType::F32) * (head_width as f64).sqrt().recip();
             let scores = scores.mask_fill(mask.excluded.clone(), f32::NEG_INFINITY);
-            let max = scores.clone().detach().max_dim(3);
-            let exp = (scores - max).exp();
-            // Backpropagate through a row-sized reciprocal instead of through
-            // a division broadcast over the full attention score matrix.
-            let inv_sum = exp.clone().sum_dim(3).recip();
-            (exp * inv_sum).cast(dtype).matmul(v)
+            attention_softmax::forward(scores).cast(dtype).matmul(v)
         } else {
             module::attention(
                 q,

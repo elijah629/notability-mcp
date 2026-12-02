@@ -108,6 +108,7 @@ pub fn is_auxiliary(name: &str) -> bool {
     .any(|suffix| name == *suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
 }
 
+mod attention_softmax;
 pub mod dit;
 mod layers;
 pub mod vae;
