@@ -380,6 +380,79 @@ fn dit_inputs(
     }
 }
 
+fn packed_batch_order(
+    source: &mut BatchSource,
+    cache: Option<&LatentCache>,
+    update: std::ops::Range<usize>,
+    pack: usize,
+) -> Result<Vec<usize>> {
+    let mut order = source.packed_batch_order(update, pack);
+    let Some(cache) = cache.filter(|_| pack == 2 && order.len() >= 4) else {
+        return Ok(order);
+    };
+    let full = order.len() / 2 * 2;
+    let batch_rows = source.batch_len(order[0], true);
+    if order[..full]
+        .iter()
+        .any(|&index| source.batch_len(index, true) != batch_rows)
+    {
+        return Ok(order);
+    }
+    let mut shapes = order[..full]
+        .iter()
+        .map(|&index| {
+            let (length, tokens) = cache.batch_shape(&source.batch_ids(index, true))?;
+            Ok(Inputs::bucket_shape(length, tokens))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let combined = |a: (usize, usize), b: (usize, usize)| (a.0.max(b.0), a.1.max(b.1));
+    let fits =
+        |shape: (usize, usize), limit: (usize, usize)| shape.0 <= limit.0 && shape.1 <= limit.1;
+    let attention_cells = |(length, tokens): (usize, usize)| {
+        let graph = tokens * 2;
+        length * length + length * graph + graph * graph
+    };
+    for left in (0..full).step_by(2) {
+        for right in (left + 2..full).step_by(2) {
+            let before = [
+                combined(shapes[left], shapes[left + 1]),
+                combined(shapes[right], shapes[right + 1]),
+            ];
+            let total_before = (before[0].0 + before[1].0, before[0].1 + before[1].1);
+            // Keep each new pack within an existing shape. Do not pay for less
+            // attention padding by projecting more sequence or graph positions.
+            let swap = [(left + 1, right), (left + 1, right + 1)]
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    let partner = if b == right { right + 1 } else { right };
+                    let after = [
+                        combined(shapes[left], shapes[b]),
+                        combined(shapes[a], shapes[partner]),
+                    ];
+                    let total_after = (after[0].0 + after[1].0, after[0].1 + after[1].1);
+                    if fits(total_after, total_before)
+                        && after
+                            .iter()
+                            .all(|&shape| before.iter().any(|&limit| fits(shape, limit)))
+                    {
+                        Some((after.into_iter().map(attention_cells).sum::<usize>(), a, b))
+                    } else {
+                        None
+                    }
+                })
+                .min();
+            if let Some((cost, a, b)) = swap
+                && cost < before.into_iter().map(attention_cells).sum::<usize>()
+            {
+                shapes.swap(a, b);
+                order.swap(a, b);
+            }
+        }
+    }
+    Ok(order)
+}
+
 fn seed(device: &Device, base: u64, key: usize) {
     let mut value = base.wrapping_add((key as u64).wrapping_mul(0x9e3779b97f4a7c15));
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -825,7 +898,8 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                     let end = slot
                         .checked_add(accumulation_steps)
                         .context("prefetch index overflow")?;
-                    ordered = source.packed_batch_order(slot..end, pack).into_iter();
+                    ordered = packed_batch_order(&mut source, cache.as_ref(), slot..end, pack)?
+                        .into_iter();
                 }
                 ordered.next().expect("planned batch")
             };
@@ -874,7 +948,8 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         let mut net = None;
         let mut gradients = BTreeMap::new();
         let ordered = (pack > 1 && prefetch.is_none())
-            .then(|| source.packed_batch_order(batches.clone(), pack));
+            .then(|| packed_batch_order(&mut source, train_cache.as_ref(), batches.clone(), pack))
+            .transpose()?;
         let mut load_batch = |slot| -> Result<(usize, Batch)> {
             if let Some(prefetch) = &prefetch {
                 return prefetch.next(slot);

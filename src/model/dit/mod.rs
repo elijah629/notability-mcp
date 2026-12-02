@@ -37,11 +37,11 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn bucketed(self) -> Self {
-        let (length, tokens) = self.bucket_shape();
+        let (length, tokens) = self.padded_shape();
         self.pad_to(length, tokens)
     }
 
-    fn bucket_shape(&self) -> (usize, usize) {
+    pub(crate) fn bucket_shape(length: usize, tokens: usize) -> (usize, usize) {
         // Keep the original batch plan and seed shapes. Only pad the DiT
         // kernel dimensions, and limit padding for short sequences.
         fn extra(length: usize, tile: usize) -> usize {
@@ -49,9 +49,11 @@ impl Inputs {
             if extra <= length / 8 { extra } else { 0 }
         }
 
-        let length = self.clean.dims()[1];
-        let tokens = self.tree.dims()[1];
         (length + extra(length, 8), tokens + extra(tokens, 4))
+    }
+
+    fn padded_shape(&self) -> (usize, usize) {
+        Self::bucket_shape(self.clean.dims()[1], self.tree.dims()[1])
     }
 
     fn pad_to(mut self, length: usize, tokens: usize) -> Self {
@@ -79,7 +81,7 @@ impl Inputs {
     }
 
     pub fn pack(inputs: Vec<Self>) -> Self {
-        let (length, tokens) = inputs.iter().map(Self::bucket_shape).fold(
+        let (length, tokens) = inputs.iter().map(Self::padded_shape).fold(
             (0, 0),
             |(length, tokens), (next_length, next_tokens)| {
                 (length.max(next_length), tokens.max(next_tokens))

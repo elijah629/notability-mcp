@@ -172,6 +172,17 @@ impl LatentCache {
         Ok(path)
     }
 
+    pub fn batch_shape(&self, ids: &[i64]) -> Result<(usize, usize)> {
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql =
+            format!("SELECT max(points), max(tokens) FROM latents WHERE id IN ({placeholders})");
+        let (points, tokens): (usize, usize) = self
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(ids), |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok((points.div_ceil(4), tokens))
+    }
+
     pub fn batch(&self, ids: &[i64], device: &Device, pin: bool) -> Result<LatentBatch> {
         ensure!(!ids.is_empty(), "empty latent batch");
         let placeholders = vec!["?"; ids.len()].join(",");
