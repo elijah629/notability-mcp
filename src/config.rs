@@ -39,7 +39,7 @@ pub enum Precision {
     Fp32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Runtime {
     pub gpu_index: Option<usize>,
@@ -267,6 +267,8 @@ impl Dit {
 #[serde(default, deny_unknown_fields)]
 pub struct Vae {
     pub accumulation_steps: usize,
+    pub training_precision: Option<Precision>,
+    pub prefetch_batches: usize,
     pub training: Training,
     pub model: ModelConfig,
     pub optimizer: OptimizerConfig,
@@ -276,6 +278,8 @@ impl Default for Vae {
     fn default() -> Self {
         Self {
             accumulation_steps: 1,
+            training_precision: None,
+            prefetch_batches: 2,
             training: Training::default(),
             model: ModelConfig::default(),
             optimizer: OptimizerConfig::default(),

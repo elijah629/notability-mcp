@@ -622,6 +622,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     training.validate()?;
     if stage == Stage::Dit {
         dit.validate()?;
+    } else {
+        ensure!(
+            cfg.vae.prefetch_batches <= 32,
+            "vae.prefetch_batches must be at most 32"
+        );
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
     let pack = if stage == Stage::Dit {
@@ -756,8 +761,14 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     } else {
         None
     };
-    let gpu = runtime::rocm(&cfg.runtime)?;
-    gpu.apply_vram_limit(&cfg.runtime)?;
+    let mut runtime_config = cfg.runtime.clone();
+    if stage == Stage::Vae
+        && let Some(precision) = cfg.vae.training_precision
+    {
+        runtime_config.precision = precision;
+    }
+    let gpu = runtime::rocm(&runtime_config)?;
+    gpu.apply_vram_limit(&runtime_config)?;
     let device = gpu.device.clone().autodiff();
     seed(&device, training.seed, 0);
     let weights = Parameters::new(previous.as_ref(), "model", &device);
@@ -848,7 +859,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let depth = if stage == Stage::Dit {
         dit.prefetch_batches
     } else {
-        2
+        cfg.vae.prefetch_batches
     };
     let prefetch = if depth > 0 {
         let first = manifest
