@@ -71,8 +71,8 @@ vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 # Group two 16-example microbatches into each GPU pass.
 microbatch_pack = 2
-# Keep HIP graph capture opt-in on the shared desktop GPU.
-hip_graph = false
+# Replay repeated packed shapes on the ROCm device.
+hip_graph = true
 symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
