@@ -164,6 +164,19 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
     assert!((loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
     weights.accumulate(loss.backward());
     let packed = weights.finish();
+    // Graph replay may pad a packed input further than ordinary bucketing.
+    // Verify masking and the loss weights still produce equivalent gradients.
+    let graph_input = Inputs::pack(vec![inputs(), shorter()]).pad_to(24, 20);
+    let (graph_loss, _, _) =
+        dit.grouped_loss(&graph_input, &tables.get(&graph_input, || Ok(&dit))?, &[2, 2], 4);
+    assert!((graph_loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
+    weights.accumulate(graph_loss.backward());
+    let graph_gradients = weights.finish();
+    let graph_delta = expected.iter()
+        .map(|(name, gradient)| (gradient.clone() - graph_gradients[name].clone()).square().sum())
+        .reduce(|a, b| a + b).unwrap().sqrt().try_into_scalar::<f32>()?;
+    let reference_norm = check_gradients(&dit_master, &expected)?;
+    assert!(graph_delta / reference_norm < 0.05, "{graph_delta} / {reference_norm}");
     let delta = expected
         .iter()
         .map(|(name, gradient)| (gradient.clone() - packed[name].clone()).square().sum())

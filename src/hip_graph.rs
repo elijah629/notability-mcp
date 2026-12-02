@@ -142,6 +142,74 @@ struct Shape {
     rows: usize,
 }
 
+impl Shape {
+    fn of(inputs: &Inputs, groups: &[usize], rows: usize) -> Self {
+        Self {
+            clean: inputs.clean.dims(),
+            tree: inputs.tree.dims(),
+            groups: groups.to_vec(),
+            rows,
+        }
+    }
+
+    fn attention_cells(&self) -> u128 {
+        let latent = self.clean[1] as u128;
+        let tree = self.tree[1] as u128 * 2;
+        latent * latent + latent * tree + tree * tree
+    }
+
+    fn linear_cells(&self) -> u128 {
+        self.clean[1] as u128 + 2 * self.tree[1] as u128
+    }
+
+    // Only pad masked sequence axes. Preserve per-microbatch loss weighting,
+    // row counts, feature widths, and the random values already generated.
+    fn fits(&self, target: &Self) -> bool {
+        self.clean[0] == target.clean[0]
+            && self.clean[2] == target.clean[2]
+            && self.tree[0] == target.tree[0]
+            && self.tree[2] == target.tree[2]
+            && self.rows == target.rows
+            && self.groups == target.groups
+            && self.clean[1] <= target.clean[1]
+            && self.tree[1] <= target.tree[1]
+            && target.linear_cells() * 100 <= self.linear_cells() * 120
+            && target.attention_cells() * 100 <= self.attention_cells() * 135
+    }
+
+    fn rounded(&self, latent_tile: usize, tree_tile: usize) -> Self {
+        let mut target = self.clone();
+        target.clean[1] = self.clean[1].div_ceil(latent_tile) * latent_tile;
+        target.tree[1] = self.tree[1].div_ceil(tree_tile) * tree_tile;
+        target
+    }
+}
+
+// Select a representative shape using actual observed frequency rather
+// than whichever exact shape happens to appear four times first. Prefer
+// broad coverage, discounting each replay candidate for added GPU work.
+fn hot_shape(observed: &BTreeMap<Shape, usize>) -> Option<Shape> {
+    let mut candidates = std::collections::BTreeSet::new();
+    for shape in observed.keys() {
+        candidates.insert(shape.clone());
+        for (latent, tree) in [(8, 4), (16, 8), (16, 4), (8, 8)] {
+            let target = shape.rounded(latent, tree);
+            if shape.fits(&target) {
+                candidates.insert(target);
+            }
+        }
+    }
+    candidates.into_iter().max_by_key(|target| {
+        let score = observed.iter().filter(|(shape, _)| shape.fits(target))
+            .map(|(shape, count)| {
+                // Discount by attention padding; exact matches score 1000.
+                let cost = target.attention_cells().max(1);
+                (*count as u128) * 1000 * shape.attention_cells() / cost
+            }).sum::<u128>();
+        (score, std::cmp::Reverse(target.attention_cells()))
+    })
+}
+
 struct Output {
     loss: Loss,
     gradients: Gradients,
@@ -160,6 +228,10 @@ pub struct PackedReplay {
     capture: Option<Capture>,
     candidate: Option<Shape>,
     observations: BTreeMap<Shape, usize>,
+    observed_passes: usize,
+    preferred: Option<Shape>,
+    eligible: usize,
+    padded: usize,
     last_shape: Option<Shape>,
     rejected: bool,
     attempts: usize,
@@ -179,10 +251,46 @@ pub struct Model<'a, 'w> {
 impl PackedReplay {
     pub fn report(&self, log: &mut RunLog) -> Result<()> {
         log.line(format_args!(
-            "HIP graph stats: attempts {} replays {} captures {} shape changes {} rejected {}",
-            self.attempts, self.hits, self.captures, self.shape_changes, self.rejected
+            "HIP graph stats: attempts {} replays {} captures {} shape changes {} eligible {} padded {} rejected {}",
+            self.attempts, self.hits, self.captures, self.shape_changes, self.eligible, self.padded, self.rejected
         ))?;
         Ok(())
+    }
+
+    // The input is padded only when it can use the selected graph, and only
+    // within the cost limits above. Eager misses retain their original shape.
+    pub fn prepare_inputs(&mut self, inputs: Inputs, groups: &[usize], rows: usize, log: &mut RunLog) -> Result<Inputs> {
+        if self.rejected {
+            return Ok(inputs);
+        }
+        let shape = Shape::of(&inputs, groups, rows);
+        if self.preferred.is_none() {
+            *self.observations.entry(shape.clone()).or_default() += 1;
+            self.observed_passes += 1;
+            if self.observed_passes >= 96 {
+                self.preferred = hot_shape(&self.observations);
+                if let Some(target) = &self.preferred {
+                    let eligible = self.observations.iter()
+                        .filter(|(shape, _)| shape.fits(target))
+                        .map(|(_, count)| *count).sum::<usize>();
+                    log.line(format_args!(
+                        "HIP graph selected hot shape {:?}, tree tokens {}, observed coverage {}/{}",
+                        target.clean, target.tree[1], eligible, self.observed_passes
+                    ))?;
+                }
+                self.observations.clear();
+            }
+        }
+        let Some(target) = &self.preferred else { return Ok(inputs); };
+        if !shape.fits(target) {
+            return Ok(inputs);
+        }
+        self.eligible += 1;
+        if &shape == target {
+            return Ok(inputs);
+        }
+        self.padded += 1;
+        Ok(inputs.pad_to(target.clean[1], target.tree[1]))
     }
 
     pub fn fixed_weights(&self) -> Option<&FixedWeights> {
@@ -192,7 +300,6 @@ impl PackedReplay {
     pub fn discard(&mut self) {
         self.capture = None;
         self.candidate = None;
-        self.observations.clear();
         self.last_shape = None;
     }
 
@@ -218,20 +325,16 @@ impl PackedReplay {
         // Autodiff records the gradient tape, but the underlying ROCm device
         // owns the stream and implements Burn's graph lifecycle operations.
         let graph_device = model.device.clone().without_autodiff();
-        let shape = Shape {
-            clean: inputs.clean.dims(),
-            tree: inputs.tree.dims(),
-            groups: groups.to_vec(),
-            rows,
-        };
+        let shape = Shape::of(inputs, groups, rows);
         if self.last_shape.as_ref() != Some(&shape) {
             self.shape_changes += 1;
             self.last_shape = Some(shape.clone());
         }
-        // Retain only one captured workspace to bound VRAM usage. A shape
-        // miss executes eagerly without evicting the captured hot shape.
-        // Count nonconsecutive occurrences; shuffled handwriting batches
-        // seldom contain three identical consecutive shapes.
+        // Keep one workspace live. Shape selection and bounded padding are
+        // performed before position tables are looked up.
+        if self.preferred.as_ref() != Some(&shape) {
+            return Ok(None);
+        }
         let first_replay = self.capture.is_none();
         let capture = if let Some(capture) = &self.capture {
             if self.candidate.as_ref() != Some(&shape) {
@@ -240,16 +343,7 @@ impl PackedReplay {
             refresh_inputs(&capture.inputs, inputs)?;
             capture
         } else {
-            if self.observations.len() >= 64 && !self.observations.contains_key(&shape) {
-                self.observations.clear();
-            }
-            let seen = self.observations.entry(shape.clone()).or_default();
-            *seen += 1;
-            if *seen < 4 {
-                return Ok(None);
-            }
             self.candidate = Some(shape);
-            self.observations.clear();
             let _pause = prefetch.map(Prefetch::pause_uploads);
             let stable = snapshot_inputs(inputs)?;
             let fixed_weights = FixedWeights::new(model.weights)?;
@@ -353,5 +447,41 @@ impl PackedReplay {
             .map(|(name, gradient)| Ok((name.clone(), output(gradient)?)))
             .collect::<Result<_>>()?;
         Ok(Some((loss, gradients)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(latent: usize, tree: usize) -> Shape {
+        Shape { clean: [32, latent, 192], tree: [32, tree, 4], groups: vec![16, 16], rows: 128 }
+    }
+
+    #[test]
+    fn hot_shape_covers_nearby_shapes_with_bounded_padding() {
+        let observed = BTreeMap::from([
+            (shape(56, 16), 20), (shape(64, 16), 20),
+            (shape(64, 20), 20), (shape(128, 48), 1),
+        ]);
+        let target = hot_shape(&observed).unwrap();
+        let coverage = observed.iter().filter(|(s, _)| s.fits(&target))
+            .map(|(_, count)| *count).sum::<usize>();
+        assert!(coverage >= 40);
+        assert!(!shape(128, 48).fits(&target));
+    }
+
+    #[test]
+    fn padding_never_changes_batch_or_loss_groups() {
+        let source = shape(56, 16);
+        assert!(source.fits(&shape(64, 16)));
+        assert!(!source.fits(&shape(80, 32)));
+        assert!(!source.fits(&shape(48, 16)));
+        let mut target = shape(64, 16);
+        target.rows = 127;
+        assert!(!source.fits(&target));
+        target.rows = 128;
+        target.groups = vec![15, 17];
+        assert!(!source.fits(&target));
     }
 }

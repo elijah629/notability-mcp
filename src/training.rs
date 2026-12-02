@@ -1015,6 +1015,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                         })
                         .collect(),
                 );
+                let inputs = if replay {
+                    graph.prepare_inputs(inputs, &groups, rows, log)?
+                } else {
+                    inputs
+                };
                 let table = tables.get(&inputs, || {
                     let Net::Dit(dit) = Net::for_update(&mut net, &compute, &manifest, &device)?
                     else {

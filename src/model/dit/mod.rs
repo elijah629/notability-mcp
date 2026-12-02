@@ -56,7 +56,7 @@ impl Inputs {
         Self::bucket_shape(self.clean.dims()[1], self.tree.dims()[1])
     }
 
-    fn pad_to(mut self, length: usize, tokens: usize) -> Self {
+    pub(crate) fn pad_to(mut self, length: usize, tokens: usize) -> Self {
         let positions = length - self.clean.dims()[1];
         let tokens = tokens - self.tree.dims()[1];
         if positions > 0 {
