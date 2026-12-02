@@ -923,7 +923,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let mut saved_step = manifest.step;
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
-    log.line(format_args!("DiT execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
+    log.line(format_args!("Training execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {

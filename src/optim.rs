@@ -5,6 +5,9 @@ mod muon;
 mod rmsprop;
 mod schedule;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use burn::prelude::*;
@@ -29,7 +32,6 @@ struct Item {
     gradient: Tensor<1>,
     momentum: Tensor<1>,
     square_avg: Option<Tensor<1>>,
-    updates: usize,
 }
 
 struct Update {
@@ -133,7 +135,6 @@ impl Optimizer {
                 gradient,
                 momentum: state.momentum.clone(),
                 square_avg: state.square_avg.clone(),
-                updates: state.updates,
             };
             if uses_muon(&name, &parameter.shape, self.adamw) {
                 matrices.entry((parameter.shape[0], parameter.shape[1])).or_default().push(item);

@@ -134,7 +134,7 @@ fn refresh_inputs(destination: &Inputs, source: &Inputs) -> Result<()> {
     input_fields!(refresh)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Shape {
     clean: [usize; 3],
     tree: [usize; 3],
@@ -159,7 +159,8 @@ struct Capture {
 pub struct PackedReplay {
     capture: Option<Capture>,
     candidate: Option<Shape>,
-    consecutive: usize,
+    observations: BTreeMap<Shape, usize>,
+    last_shape: Option<Shape>,
     rejected: bool,
     attempts: usize,
     hits: usize,
@@ -191,7 +192,8 @@ impl PackedReplay {
     pub fn discard(&mut self) {
         self.capture = None;
         self.candidate = None;
-        self.consecutive = 0;
+        self.observations.clear();
+        self.last_shape = None;
     }
 
     pub fn run<T>(
@@ -222,24 +224,32 @@ impl PackedReplay {
             groups: groups.to_vec(),
             rows,
         };
-        let first_replay = self.capture.is_none() || self.candidate.as_ref() != Some(&shape);
-        let capture = if let Some(capture) = &self.capture
-            && self.candidate.as_ref() == Some(&shape)
-        {
+        if self.last_shape.as_ref() != Some(&shape) {
+            self.shape_changes += 1;
+            self.last_shape = Some(shape.clone());
+        }
+        // Retain only one captured workspace to bound VRAM usage. A shape
+        // miss executes eagerly without evicting the captured hot shape.
+        // Count nonconsecutive occurrences; shuffled handwriting batches
+        // seldom contain three identical consecutive shapes.
+        let first_replay = self.capture.is_none();
+        let capture = if let Some(capture) = &self.capture {
+            if self.candidate.as_ref() != Some(&shape) {
+                return Ok(None);
+            }
             refresh_inputs(&capture.inputs, inputs)?;
             capture
         } else {
-            if self.candidate.as_ref() != Some(&shape) {
-                // A captured workspace cannot be evicted by CubeCL while its
-                // graph lives. Release it before computing a different shape.
-                self.shape_changes += 1;
-                self.discard();
-                self.candidate = Some(shape);
+            if self.observations.len() >= 64 && !self.observations.contains_key(&shape) {
+                self.observations.clear();
             }
-            self.consecutive += 1;
-            if self.consecutive < 3 {
+            let seen = self.observations.entry(shape.clone()).or_default();
+            *seen += 1;
+            if *seen < 4 {
                 return Ok(None);
             }
+            self.candidate = Some(shape);
+            self.observations.clear();
             let _pause = prefetch.map(Prefetch::pause_uploads);
             let stable = snapshot_inputs(inputs)?;
             let fixed_weights = FixedWeights::new(model.weights)?;
