@@ -391,10 +391,10 @@ fn packed_batch_order(
     pack: usize,
 ) -> Result<Vec<usize>> {
     let mut order = source.packed_batch_order(update, pack);
-    let Some(cache) = cache.filter(|_| pack == 2 && order.len() >= 4) else {
+    let Some(cache) = cache.filter(|_| pack > 1 && order.len() / pack >= 2) else {
         return Ok(order);
     };
-    let full = order.len() / 2 * 2;
+    let full = order.len() / pack * pack;
     let batch_rows = source.batch_len(order[0], true);
     if order[..full]
         .iter()
@@ -410,45 +410,51 @@ fn packed_batch_order(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let combined = |a: (usize, usize), b: (usize, usize)| (a.0.max(b.0), a.1.max(b.1));
+    let combined = |group: &[(usize, usize)]| {
+        group.iter().fold((0, 0), |(l, t), &(a, b)| (l.max(a), t.max(b)))
+    };
     let fits =
         |shape: (usize, usize), limit: (usize, usize)| shape.0 <= limit.0 && shape.1 <= limit.1;
     let attention_cells = |(length, tokens): (usize, usize)| {
         let graph = tokens * 2;
         length * length + length * graph + graph * graph
     };
-    for left in (0..full).step_by(2) {
-        for right in (left + 2..full).step_by(2) {
-            let before = [
-                combined(shapes[left], shapes[left + 1]),
-                combined(shapes[right], shapes[right + 1]),
-            ];
-            let total_before = (before[0].0 + before[1].0, before[0].1 + before[1].1);
-            // Keep each new pack within an existing shape. Do not pay for less
-            // attention padding by projecting more sequence or graph positions.
-            let swap = [(left + 1, right), (left + 1, right + 1)]
-                .into_iter()
-                .filter_map(|(a, b)| {
-                    let partner = if b == right { right + 1 } else { right };
-                    let after = [
-                        combined(shapes[left], shapes[b]),
-                        combined(shapes[a], shapes[partner]),
-                    ];
-                    let total_after = (after[0].0 + after[1].0, after[0].1 + after[1].1);
-                    if fits(total_after, total_before)
-                        && after
-                            .iter()
-                            .all(|&shape| before.iter().any(|&limit| fits(shape, limit)))
-                    {
-                        Some((after.into_iter().map(attention_cells).sum::<usize>(), a, b))
-                    } else {
-                        None
+    // Generalize the two-microbatch pairing heuristic to any pack size.
+    // Only exchange whole equal-row microbatches inside this optimizer update.
+    // A swap must not increase either total padded axis or introduce a
+    // larger workspace than one of the original packs.
+    for left in (0..full).step_by(pack) {
+        for right in (left + pack..full).step_by(pack) {
+            loop {
+                let before = [
+                    combined(&shapes[left..left + pack]),
+                    combined(&shapes[right..right + pack]),
+                ];
+                let total_before = (before[0].0 + before[1].0, before[0].1 + before[1].1);
+                let cost_before = before.into_iter().map(attention_cells).sum::<usize>();
+                let mut best = None;
+                for a in left..left + pack {
+                    for b in right..right + pack {
+                        shapes.swap(a, b);
+                        let after = [
+                            combined(&shapes[left..left + pack]),
+                            combined(&shapes[right..right + pack]),
+                        ];
+                        shapes.swap(a, b);
+                        let total_after = (after[0].0 + after[1].0, after[0].1 + after[1].1);
+                        let cost = after.into_iter().map(attention_cells).sum::<usize>();
+                        if cost < cost_before
+                            && fits(total_after, total_before)
+                            && after.iter().all(|&shape| before.iter().any(|&limit| fits(shape, limit)))
+                        {
+                            let candidate = (cost, a, b);
+                            if best.is_none_or(|previous| candidate < previous) {
+                                best = Some(candidate);
+                            }
+                        }
                     }
-                })
-                .min();
-            if let Some((cost, a, b)) = swap
-                && cost < before.into_iter().map(attention_cells).sum::<usize>()
-            {
+                }
+                let Some((_, a, b)) = best else { break; };
                 shapes.swap(a, b);
                 order.swap(a, b);
             }
