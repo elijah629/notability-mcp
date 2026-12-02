@@ -585,12 +585,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         dit.validate()?;
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
-    ensure!(
-        !hip_graph
-            || (cfg.runtime.require_hard_vram_limit
-                && cfg.runtime.vram_limit_gib.is_some_and(|limit| limit <= 13)),
-        "DiT HIP graph replay requires a hard VRAM limit of 13 GiB or less"
-    );
     cfg.model(stage).validate()?;
     if latest.exists() != resume {
         if resume {
