@@ -110,7 +110,6 @@ impl Inputs {
 }
 
 pub struct Loss {
-    pub prediction: Tensor<3>,
     pub diffusion: Tensor<1>,
     pub length_nll: Tensor<1>,
     pub total: Tensor<1>,
@@ -203,7 +202,6 @@ impl MathDit {
         let length_nll = nll.mean();
         let total = diffusion.clone() + length_nll.clone() * self.length_weight;
         Loss {
-            prediction,
             diffusion,
             length_nll,
             total,
@@ -216,7 +214,7 @@ impl MathDit {
         tables: &Tables<'_>,
         groups: &[usize],
         total_rows: usize,
-    ) -> Loss {
+    ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
         let (prediction, nll) = self.predict(input, tables);
         let (error, mask) = Self::masked_error(input, &prediction);
         let [batch, positions, channels] = input.clean.dims();
@@ -237,12 +235,7 @@ impl MathDit {
             let diffusion = (error / (count * channels as f64).clamp_min(1.)).sum() * weight;
             let length_nll = nll.reshape(shape).mean_dim(1).sum() * weight;
             let total = diffusion.clone() + length_nll.clone() * self.length_weight;
-            return Loss {
-                prediction,
-                diffusion,
-                length_nll,
-                total,
-            };
+            return (total, diffusion, length_nll);
         }
         let mut start = 0;
         let (diffusion, length_nll) = groups
@@ -260,12 +253,7 @@ impl MathDit {
             })
             .expect("packed inputs contain at least one microbatch");
         let total = diffusion.clone() + length_nll.clone() * self.length_weight;
-        Loss {
-            prediction,
-            diffusion,
-            length_nll,
-            total,
-        }
+        (total, diffusion, length_nll)
     }
 
     fn masked_error(input: &Inputs, prediction: &Tensor<3>) -> (Tensor<3>, Tensor<2>) {

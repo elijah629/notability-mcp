@@ -91,7 +91,6 @@ Use a new DiT run directory:
 ```toml
 [dit]
 vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
-symbol_weight = 0.05
 
 [dit.training]
 run = "runs/dit-structural"
@@ -131,11 +130,11 @@ Older binaries do not understand the new manifest field once an extended
 checkpoint has been saved; keep a backup of the original checkpoint if you
 need to roll back.
 
-## Fine-tune DiT symbol legibility
+## DiT training objective
 
-DiT training can use the frozen VAE recognizer to score predicted clean latents. The checked-in config uses `dit.symbol_weight = 0.02` for symbol identities and `dit.structure_weight = 0.02` for the mean of the RelAST relation and depth losses. The training log reports these as `dit_symbol`, `dit_relation`, and `dit_depth`. The symbol loss skips tokens absent from the VAE vocabulary. Both losses skip padding and examples with dropped conditioning.
+The denoiser uses masked MSE on the predicted clean latent, with RelAST conditioning, a symbol-count prior, 1,000 cosine timesteps, and 10% conditioning dropout. The separate sequence-length head learns from detached graph features and supplies a point count at sampling time. Its NLL appears in the logged total. Symbol and layout recognition losses belong to VAE training.
 
-Resume an existing DiT run with `nix run .#pipeline -- train_dit --resume`. Resume reuses the model, optimizer state, latent cache, and embedded VAE. The recognition losses support eager packed training (`dit.hip_graph = false`). The checked-in config uses four microbatches per pass and 128 examples per update. Compare the logged diffusion component and generated formulas across runs because the recognition terms change the total loss.
+The local run uses BF16 on ROCm, four-way microbatch packing, 128 examples per update, and the checkpoint's Muon and AdamW schedule. The paper reports a PyTorch FP32 AdamW recipe with a larger effective batch. See [DiffMath §3.5 and Appendix B.1](https://arxiv.org/html/2606.19939v1#S3.SS5).
 
 ## Evaluate and sample
 

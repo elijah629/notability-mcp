@@ -174,32 +174,6 @@ impl MathVae {
         )
     }
 
-    pub fn recognition_losses(
-        &self,
-        latent: Tensor<3>,
-        valid: Tensor<2, Bool>,
-        tree: Tensor<3, Int>,
-        symbol_ids: Tensor<2, Int>,
-        tokens: Tensor<2, Bool>,
-        reduce: impl Fn(Tensor<2>, Tensor<2, Bool>) -> Tensor<1>,
-    ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
-        let (symbols, relations, depths) = self.recognize(latent, valid, tree.dims()[1]);
-        let known = symbol_ids
-            .clone()
-            .greater_elem(1)
-            .bool_and(tokens.clone());
-        let symbol = reduce(classification(symbols, symbol_ids), known);
-        let relation = reduce(
-            classification(relations, tree.clone().select_dim::<2>(2, 1)),
-            tokens.clone(),
-        );
-        let depth = reduce(
-            classification(depths, tree.select_dim::<2>(2, 2).clamp_max(48)),
-            tokens,
-        );
-        (symbol, relation, depth)
-    }
-
     pub fn loss(&self, ink: Tensor<3>, tree: Tensor<3, Int>, train: bool, step: usize) -> Loss {
         let cfg = &self.config;
         let [b, p, _] = ink.dims();
@@ -248,11 +222,16 @@ impl MathVae {
             zmask.clone(),
             width,
         );
+        let (symbols, relations, depths) = self.recognize(z, zmask, tree.dims()[1]);
         let ids = tree.clone().select_dim::<2>(2, 0);
         let tokens = ids.clone().not_equal_elem(0);
-        let (sym, rel, dep) = self.recognition_losses(z, zmask, tree, ids, tokens, |loss, valid| {
-            mean_masked(loss, valid, 1)
-        });
+        let sym = classification(symbols, ids.clone(), ids.greater_elem(1));
+        let rel = classification(
+            relations,
+            tree.clone().select_dim::<2>(2, 1),
+            tokens.clone(),
+        );
+        let dep = classification(depths, tree.select_dim::<2>(2, 2).clamp_max(48), tokens);
         let warmup = cfg.kl_warmup.max(1) as usize;
         let kl_scale = step.saturating_add(1).min(warmup) as f64 / warmup as f64;
         let total = coord.clone()
@@ -304,9 +283,9 @@ fn mean_masked<const D: usize>(
         / (weights.sum() * channels as f64).clamp_min(1.)
 }
 
-fn classification(logits: Tensor<3>, labels: Tensor<2, Int>) -> Tensor<2> {
-    activation::log_softmax(logits.cast(FloatDType::F32), 2)
+fn classification(logits: Tensor<3>, labels: Tensor<2, Int>, valid: Tensor<2, Bool>) -> Tensor<1> {
+    let loss = activation::log_softmax(logits.cast(FloatDType::F32), 2)
         .gather(2, labels.unsqueeze_dim::<3>(2))
-        .neg()
-        .squeeze_dim::<2>(2)
+        .neg();
+    mean_masked(loss, valid, 1)
 }

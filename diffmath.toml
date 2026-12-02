@@ -71,9 +71,8 @@ vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 # Group four 16-example microbatches into each GPU pass; effective batch stays 128.
 microbatch_pack = 4
+# Eager execution baseline: graph capture and padding reduced measured throughput.
 hip_graph = false
-symbol_weight = 0.02
-structure_weight = 0.02
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
 # Queue one complete effective batch to avoid starving four-way packs.
@@ -83,7 +82,7 @@ latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [dit.training]
-run = "runs/dit-relast-rope-w512-l16-b128"
+run = "runs/dit-diffmath-restored"
 steps = 0
 batch_size = 16
 seed = 42
@@ -139,7 +138,7 @@ end_step = 106336
 min_lr_factor = 0.1
 
 [evaluation]
-checkpoint = "runs/dit-relast-rope-w512-l16-b128"
+checkpoint = "runs/dit-diffmath-restored"
 split = "valid"
 batch_size = 16
 # max_batches = 32

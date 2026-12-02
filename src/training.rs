@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
     checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
-    config::{Config, Dit, Stage},
+    config::{Config, Stage},
     corpus::{self, BatchSource, InkBatch},
     hip_graph::{self, PackedReplay},
     model::{
@@ -129,7 +129,6 @@ struct FrozenVae<'a> {
     weights: Parameters<'a>,
     mean: Tensor<1>,
     std: Tensor<1>,
-    symbols: Option<Tensor<1, Int>>,
 }
 
 impl<'a> FrozenVae<'a> {
@@ -165,26 +164,11 @@ impl<'a> FrozenVae<'a> {
                 checkpoint::float(archive, "latent.std", [channels], device)?,
             )
         };
-        let symbols = (manifest.tokens != metadata.tokens).then(|| {
-            let vocab: HashMap<_, _> = metadata
-                .tokens
-                .iter()
-                .map(String::as_str)
-                .zip(0_i64..)
-                .collect();
-            let ids: Vec<_> = manifest
-                .tokens
-                .iter()
-                .map(|s| vocab.get(s.as_str()).copied().unwrap_or(1))
-                .collect();
-            Tensor::from_data(TensorData::new(ids, [manifest.tokens.len()]), device)
-        });
         Ok(Self {
             model,
             weights,
             mean,
             std,
-            symbols,
         })
     }
 
@@ -208,10 +192,6 @@ impl<'a> FrozenVae<'a> {
             weights,
             mean: self.mean.clone().without_autodiff(),
             std: self.std.clone().without_autodiff(),
-            symbols: self
-                .symbols
-                .as_ref()
-                .map(|ids| ids.clone().without_autodiff()),
         })
     }
 }
@@ -280,7 +260,6 @@ impl Net {
         frozen: Option<&FrozenVae<'_>>,
         step: usize,
         train: bool,
-        dit: &Dit,
         device: &Device,
         tables: &mut TableCache,
     ) -> (Loss, usize) {
@@ -322,7 +301,11 @@ impl Net {
         );
         let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables.get(&inputs, || Ok(net)).expect("loaded DiT model");
-        let loss = passes::dit_loss(net.forward(&inputs, &table), &inputs, vae, dit, &[rows], rows);
+        let out = net.forward(&inputs, &table);
+        let loss = Loss {
+            total: out.total,
+            metrics: vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)],
+        };
         (loss, rows)
     }
 }
@@ -576,7 +559,6 @@ fn validation(
     step: usize,
     base_seed: u64,
     cache: Option<&LatentCache>,
-    dit: &Dit,
     device: &Device,
 ) -> Result<String> {
     let mut metrics = Metrics::default();
@@ -595,7 +577,6 @@ fn validation(
             frozen,
             step,
             false,
-            dit,
             device,
             &mut tables,
         );
@@ -904,12 +885,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
     log.line(format_args!("Training execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
-    if stage == Stage::Dit {
-        log.line(format_args!(
-            "DiT recognition weights: symbol {}, structure {}",
-            dit.symbol_weight, dit.structure_weight
-        ))?;
-    }
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {
@@ -979,7 +954,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                     frozen.as_ref(),
                     step,
                     true,
-                    dit,
                     &device,
                     &mut tables,
                 );
@@ -1059,15 +1033,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 else {
                     unreachable!("packed training requires a DiT model");
                 };
-                let loss = passes::dit_loss(
-                    dit_model.grouped_loss(&inputs, &table, &groups, rows),
-                    &inputs,
-                    frozen.as_ref().expect("DiT requires the frozen VAE"),
-                    dit,
-                    &groups,
-                    rows,
-                );
-                (loss, 1.)
+                (passes::forward_packed(dit_model, &inputs, &table, &groups, rows), 1.)
             };
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
             if report {
@@ -1149,7 +1115,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 update,
                 cfg.evaluation.seed,
                 valid_cache.as_ref(),
-                dit,
                 &gpu.device,
             )?;
             log.line(format_args!(
@@ -1243,7 +1208,6 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
         manifest.step,
         eval.seed,
         None,
-        &cfg.dit,
         &gpu.device,
     )?;
     println!("{}  step {}  {metrics}", eval.split, manifest.step);

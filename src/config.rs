@@ -198,8 +198,6 @@ pub struct Dit {
     pub accumulation_steps: usize,
     pub microbatch_pack: usize,
     pub hip_graph: bool,
-    pub symbol_weight: f64,
-    pub structure_weight: f64,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
     pub pin_prefetched_batches: bool,
@@ -217,8 +215,6 @@ impl Default for Dit {
             accumulation_steps: 1,
             microbatch_pack: 1,
             hip_graph: false,
-            symbol_weight: 0.05,
-            structure_weight: 0.,
             cache_latents: false,
             prefetch_batches: 2,
             pin_prefetched_batches: false,
@@ -241,18 +237,6 @@ impl Dit {
         ensure!(
             !self.hip_graph || self.microbatch_pack > 1,
             "dit.hip_graph requires packed cached DiT training"
-        );
-        ensure!(
-            self.symbol_weight.is_finite() && self.symbol_weight >= 0.,
-            "dit.symbol_weight must be finite and nonnegative"
-        );
-        ensure!(
-            self.structure_weight.is_finite() && self.structure_weight >= 0.,
-            "dit.structure_weight must be finite and nonnegative"
-        );
-        ensure!(
-            !self.hip_graph || (self.symbol_weight == 0. && self.structure_weight == 0.),
-            "dit.hip_graph requires zero DiT symbol and structure loss weights"
         );
         ensure!(
             self.prefetch_batches <= 32,
