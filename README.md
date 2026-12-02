@@ -13,7 +13,7 @@ nix run .#pipeline -- train_dit
 nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
 ```
 
-Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. This recipe uses independent checkpoints, 256 latent channels, and a 640-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, and clean-latent MSE. It uses the main paper's DiT budget of 200,000 updates at an effective batch of 256, with four microbatches packed per GPU pass.
+Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. This recipe uses independent checkpoints, 256 latent channels, and a 640-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, and clean-latent MSE. It uses the main paper's DiT budget of 200,000 updates at an effective batch of 256, with two microbatches packed per GPU pass to reduce peak VRAM use.
 
 Both stages use BF16 model compute with FP32 losses and AdamW state. The VAE uses an effective batch of 128 and prefetches eight batches in pinned host memory. Set `[vae].training_precision` to `"fp32"` to use full FP32 compute for VAE training, including on resume.
 

@@ -53,9 +53,9 @@ min_lr_factor = 0.06666666666666667
 
 [dit]
 vae_checkpoint = "runs/vae-paper-z256/latest.safetensors"
-# Four 8-example microbatches per pass, 32 microbatches per update (256 examples).
+# Two 8-example microbatches per pass, 32 microbatches per update (256 examples).
 accumulation_steps = 32
-microbatch_pack = 4
+microbatch_pack = 2
 hip_graph = false
 cache_latents = true
 prefetch_batches = 16
