@@ -110,6 +110,7 @@ pub fn is_auxiliary(name: &str) -> bool {
 
 mod attention_softmax;
 pub mod dit;
+mod fixed_norm;
 mod layers;
 pub mod vae;
 

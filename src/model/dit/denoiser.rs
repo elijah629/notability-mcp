@@ -8,6 +8,7 @@ use crate::checkpoint::{Init, ModelWeights};
 
 use super::super::{
     ModelConfig,
+    fixed_norm::fixed_norm,
     layers::{
         Attention, AttentionMask, Convolution, FeedForward, Linear, Rotary, chunks, frequencies,
         indices, sinusoidal,
@@ -98,13 +99,6 @@ impl Block {
 fn affine_norm(x: Tensor<3>, shift: Tensor<3>, scale: Tensor<3>) -> Tensor<3> {
     let dtype = FloatDType::from(shift.dtype());
     shift + fixed_norm(x).cast(dtype) * (scale + 1.)
-}
-
-fn fixed_norm(x: Tensor<3>) -> Tensor<3> {
-    let x = x.cast(FloatDType::F32);
-    let centered = x.clone() - x.mean_dim(2);
-    let inv_std = (centered.clone().square().mean_dim(2) + 1e-5).powf_scalar(-0.5);
-    centered * inv_std
 }
 
 struct BlockContext<'a> {
