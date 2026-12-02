@@ -72,7 +72,7 @@ The DiT can cache FP32 VAE latents and RelAST inputs in `latents-<hash>.sqlite` 
 
 Set `profile_every` to a positive update interval to log synchronized batch, forward, backward, and optimizer timings. Checkpoint saves and validation report their wall time separately.
 
-The checked-in config budgets 13 GiB of total AMDGPU VRAM. It subtracts current card usage and a 0.5 GiB reserve and applies the remaining budget through cgroup v2 `dmem.max`. Run training in a dedicated cgroup with `dmem` delegated, or with a sufficiently low limit already set. If the kernel limit is unavailable, training exits before loading weights. A separate monitor stops training at 12.5 GiB of total card usage as desktop usage changes. Resume from the last published checkpoint after a stop.
+The checked-in config budgets 13 GiB of AMDGPU VRAM. At startup, the trainer subtracts existing card usage and applies the remaining budget to the training cgroup through `dmem.max`. Other programs can change their GPU usage independently after startup. Run training in a dedicated cgroup with `dmem` delegated, or with a sufficiently low limit already set. If the kernel limit is unavailable, training exits before loading weights.
 
 ## Retrain DiT with direct structural conditioning
 

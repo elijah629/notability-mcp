@@ -690,7 +690,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         None
     };
     let gpu = runtime::rocm(&cfg.runtime)?;
-    let _vram_watch = gpu.watch_vram(&cfg.runtime)?;
+    gpu.apply_vram_limit(&cfg.runtime)?;
     let device = gpu.device.clone().autodiff();
     seed(&device, training.seed, 0);
     let weights = Parameters::new(previous.as_ref(), "model", &device);

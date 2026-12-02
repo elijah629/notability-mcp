@@ -1,12 +1,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -57,27 +51,22 @@ impl Gpu {
         description
     }
 
-    pub fn watch_vram(&self, config: &Runtime) -> Result<Option<VramWatch>> {
-        ensure!(
-            !config.require_hard_vram_limit || config.vram_limit_gib.is_some(),
-            "runtime.require_hard_vram_limit requires runtime.vram_limit_gib"
-        );
-        config.vram_limit_gib
-            .map(|limit| {
-                ensure!(limit > 0, "runtime.vram_limit_gib must be positive");
-                let path = self
-                    .memory_used
-                    .clone()
-                    .context("VRAM monitoring requires AMDGPU sysfs counters")?;
-                let cutoff = (u64::from(limit) << 30) - (1 << 29);
-                if config.require_hard_vram_limit {
-                    enforce_dmem_limit(&path, cutoff).context(
-                        "Hard VRAM limit unavailable. Run training in a dedicated cgroup v2 with the dmem controller delegated or a sufficiently low dmem.max already set",
-                    )?;
-                }
-                VramWatch::start(path, cutoff)
-            })
-            .transpose()
+    pub fn apply_vram_limit(&self, config: &Runtime) -> Result<()> {
+        let Some(limit) = config.vram_limit_gib else {
+            ensure!(
+                !config.require_hard_vram_limit,
+                "runtime.require_hard_vram_limit requires runtime.vram_limit_gib"
+            );
+            return Ok(());
+        };
+        ensure!(limit > 0, "runtime.vram_limit_gib must be positive");
+        let path = self
+            .memory_used
+            .as_deref()
+            .context("VRAM budgeting requires the AMDGPU sysfs usage counter")?;
+        enforce_dmem_limit(path, u64::from(limit) << 30).context(
+            "Hard VRAM limit unavailable. Run training in a dedicated cgroup v2 with the dmem controller delegated or a sufficiently low dmem.max already set",
+        )
     }
 }
 
@@ -104,7 +93,7 @@ fn enforce_dmem_limit(vram_path: &Path, cutoff: u64) -> Result<()> {
     let available = cutoff
         .checked_sub(vram_used(vram_path)?)
         .filter(|bytes| *bytes > 0)
-        .context("GPU already exceeds the VRAM stop threshold")?;
+        .context("GPU usage is already at or above the VRAM limit")?;
     for group in leaf.ancestors().take_while(|group| *group != root) {
         if let Ok(maximum) = fs::read_to_string(group.join("dmem.max"))
             && let Some(cap) = dmem_cap(&maximum, &region)
@@ -143,72 +132,9 @@ fn dmem_cap(contents: &str, region: &str) -> Option<u64> {
     })
 }
 
-pub struct VramWatch {
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl VramWatch {
-    fn start(path: PathBuf, cutoff: u64) -> Result<Self> {
-        let used = vram_used(&path)?;
-        ensure!(used < cutoff, "GPU already exceeds the VRAM stop threshold");
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let worker = thread::Builder::new()
-            .name("diffmath-vram".into())
-            .spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
-                    match vram_used(&path) {
-                        Ok(used) if used < cutoff => {}
-                        Ok(used) => {
-                            eprintln!("diffmath: stopping at {used} bytes of total GPU VRAM use");
-                            std::process::exit(1);
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "diffmath: stopping because VRAM monitoring failed: {error:#}"
-                            );
-                            std::process::exit(1);
-                        }
-                    }
-                    thread::park_timeout(Duration::from_millis(25));
-                }
-            })?;
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for VramWatch {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.stop.store(true, Ordering::Relaxed);
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
-    }
-}
-
 fn vram_used(path: &Path) -> Result<u64> {
     let value = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     value.trim().parse().context("parse AMDGPU VRAM usage")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vram_watch_refuses_to_start_at_cutoff() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let usage = dir.path().join("mem_info_vram_used");
-        fs::write(&usage, "1024\n")?;
-        assert!(VramWatch::start(usage.clone(), 1024).is_err());
-        drop(VramWatch::start(usage, 1025)?);
-        Ok(())
-    }
 }
 
 pub fn rocm(config: &Runtime) -> Result<Gpu> {
