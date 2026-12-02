@@ -65,8 +65,7 @@ latent_std_floor = 0.05
 
 [dit.training]
 run = "runs/dit-paper-w640-l16-z256"
-# Run until interrupted, including after the cosine schedule reaches its floor.
-steps = 0
+steps = 700000
 batch_size = 8
 seed = 42
 log_every = 25
@@ -95,8 +94,8 @@ decay_steps = 200000
 min_lr_factor = 0.01
 
 [dit.optimizer.decay_extension]
-# 880,000 updates * 256 examples = 225.28M exposures, matching Appendix B.1.
-end_step = 880000
+# Match the training cap so cosine decay reaches its floor on the final update.
+end_step = 700000
 min_lr_factor = 0.01
 
 [evaluation]
