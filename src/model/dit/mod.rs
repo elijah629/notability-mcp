@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use anyhow::Result;
 use burn::{prelude::*, tensor::ops::PadMode};
 
-use crate::checkpoint::{Init, ModelWeights};
+use crate::{checkpoint::{Init, ModelWeights}, training::timing};
 
 use self::{
     denoiser::{Denoiser, DenoiserInput, Positions},
@@ -266,11 +266,11 @@ impl MathDit {
     }
 
     fn predict(&self, input: &Inputs, tables: &Tables<'_>) -> (Tensor<3>, Tensor<1>) {
-        let encoding = self.graph.forward(
+        let encoding = timing::measure("graph_encoder", || self.graph.forward(
             input.tree.clone(),
             input.counts.clone(),
             tables.conditioning.graph.clone(),
-        );
+        ));
         let [batch, keys, width] = encoding.features.dims();
         let drop = input.condition_drop.clone();
         let graph = encoding.features.mask_where(
@@ -291,7 +291,7 @@ impl MathDit {
         let angle = (input.time.clone() * std::f64::consts::FRAC_PI_2).reshape([batch, 1, 1]);
         let noisy = angle.clone().cos().clamp_min(0.) * input.clean.clone()
             + angle.sin() * input.noise.clone();
-        let prediction = self.denoiser.forward(
+        let prediction = timing::measure("denoiser_total", || self.denoiser.forward(
             &DenoiserInput {
                 noisy,
                 valid: input.valid.clone(),
@@ -301,7 +301,7 @@ impl MathDit {
                 counts,
             },
             tables.denoiser,
-        );
+        ));
         let distance = (input.point_counts.clone().log() - encoding.location)
             * encoding.log_scale.clone().neg().exp();
         (prediction, distance.square() * 0.5 + encoding.log_scale)

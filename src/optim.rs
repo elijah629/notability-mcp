@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use burn::prelude::*;
 use safetensors::{Dtype, SafeTensors};
-use crate::{checkpoint::{Entry, Parameters, flat}, model::is_auxiliary};
+use crate::{checkpoint::{Entry, Parameters, flat}, model::is_auxiliary, training::timing};
 pub use schedule::{DecayAnchor, DecayExtension, OptimizerConfig};
 use schedule::lr_multiplier;
 
@@ -166,17 +166,18 @@ impl Optimizer {
         let config = &self.config;
         for (shape, group) in matrices {
             for items in group.chunks(GROUP_LIMIT) {
-                apply(muon::step(items, shape, config, config.muon_lr * scale, clip.clone()))?;
+                let next = timing::measure("muon_math", || muon::step(items, shape, config, config.muon_lr * scale, clip.clone()));
+                timing::measure("optimizer_writeback", || apply(next))?;
             }
         }
         for ((updates, decay), group) in auxiliary {
             for items in group.chunks(GROUP_LIMIT) {
                 let next = if self.adamw {
-                    adamw::step(items, config, config.adamw_lr * scale, clip.clone(), updates, decay)
+                    timing::measure("adamw_math", || adamw::step(items, config, config.adamw_lr * scale, clip.clone(), updates, decay))
                 } else {
-                    rmsprop::step(items, config, config.aux_lr * scale, clip.clone())
+                    timing::measure("rmsprop_math", || rmsprop::step(items, config, config.aux_lr * scale, clip.clone()))
                 };
-                apply(next)?;
+                timing::measure("optimizer_writeback", || apply(next))?;
             }
         }
         Ok(())

@@ -4,7 +4,7 @@ use burn::{
     tensor::{FloatDType, activation},
 };
 
-use crate::checkpoint::{Init, ModelWeights};
+use crate::{checkpoint::{Init, ModelWeights}, training::timing};
 
 use super::super::{
     ModelConfig,
@@ -66,10 +66,10 @@ impl Block {
     }
 
     fn forward(&self, x: Tensor<3>, context: &BlockContext<'_>) -> Tensor<3> {
-        let modulation = self
+        let modulation = timing::measure("modulation", || self
             .modulation
             .forward(context.condition.clone())
-            .unsqueeze_dim::<3>(1);
+            .unsqueeze_dim::<3>(1));
         let [
             shift,
             scale,
@@ -81,18 +81,14 @@ impl Block {
             ff_scale,
             ff_gate,
         ] = chunks(modulation, 2);
-        let y = affine_norm(x.clone(), shift, scale);
-        let x = x + gate
-            * self
-                .self_attention
-                .self_attend(y, context.self_mask, context.rotary);
-        let y = affine_norm(x.clone(), cross_shift, cross_scale);
-        let x = x + cross_gate
-            * self
-                .cross_attention
-                .forward(y, context.graph.clone(), context.graph_mask);
-        let y = affine_norm(x.clone(), ff_shift, ff_scale);
-        x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate)
+        let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
+        let x = timing::measure("self_attention", || x + gate
+            * self.self_attention.self_attend(y, context.self_mask, context.rotary));
+        let y = timing::measure("affine_norm", || affine_norm(x.clone(), cross_shift, cross_scale));
+        let x = timing::measure("cross_attention", || x + cross_gate
+            * self.cross_attention.forward(y, context.graph.clone(), context.graph_mask));
+        let y = timing::measure("affine_norm", || affine_norm(x.clone(), ff_shift, ff_scale));
+        timing::measure("feed_forward", || x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate))
     }
 }
 

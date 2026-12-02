@@ -290,6 +290,8 @@ pub struct Training {
     pub validate_every: usize,
     pub validation_batches: usize,
     pub profile_every: usize,
+    /// Optional intrusive per-operation synchronized timing interval.
+    pub profile_detail_every: usize,
 }
 
 impl Default for Training {
@@ -305,6 +307,7 @@ impl Default for Training {
             validate_every: 1_000,
             validation_batches: 16,
             profile_every: 0,
+            profile_detail_every: 0,
         }
     }
 }

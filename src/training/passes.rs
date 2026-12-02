@@ -10,5 +10,6 @@ pub(super) fn forward_packed(model: &MathDit, inputs: &Inputs, tables: &Tables<'
 
 pub(super) fn backward(weights: &ModelWeights<'_, '_>, loss: Loss, weight: f64) {
     let total = if weight == 1. { loss.total } else { loss.total * weight };
-    weights.accumulate(total.backward());
+    let gradients = timing::measure("autodiff_backward", || total.backward());
+    timing::measure("gradient_accumulate", || weights.accumulate(gradients));
 }

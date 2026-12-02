@@ -37,6 +37,7 @@ use crate::{
 const VERSION: usize = 1;
 
 mod passes;
+pub(crate) mod timing;
 mod update;
 
 #[cfg(test)]
@@ -941,13 +942,21 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             batches.clone().map(|i| source.batch_len(i, true)).sum()
         };
         let report = update == 1 || update.is_multiple_of(training.log_every);
-        let profile = training.profile_every != 0 && update.is_multiple_of(training.profile_every);
+        let detail = training.profile_detail_every != 0
+            && update.is_multiple_of(training.profile_detail_every);
+        let profile = detail || (training.profile_every != 0 && update.is_multiple_of(training.profile_every));
+        let profile_wall = Instant::now();
         let mut metrics = Metrics::default();
         let mut elapsed = [0.; 4];
         if profile {
             graph.discard();
             device.sync()?;
         }
+        let profile_start = Instant::now();
+        if detail {
+            timing::begin(&device);
+        }
+        let mut profile_shapes = Vec::new();
         let compute = ModelWeights::new(&weights, true, gpu.bf16);
         let mut net = None;
         let mut gradients = BTreeMap::new();
@@ -996,7 +1005,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                     .collect::<Result<Vec<_>>>()?;
                 at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
                 let mut groups = Vec::with_capacity(pack_size);
-                let inputs = Inputs::pack(
+                let inputs = timing::measure("input_pack", || Inputs::pack(
                     batches
                         .into_iter()
                         .map(|(index, batch)| {
@@ -1014,12 +1023,19 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                             )
                         })
                         .collect(),
-                );
+                ));
+                if profile {
+                    let [batch, latent, _] = inputs.clean.dims();
+                    profile_shapes.push(format!("{batch}x{latent}x{}", inputs.tree.dims()[1]));
+                }
                 let inputs = if replay {
                     graph.prepare_inputs(inputs, &groups, rows, log)?
                 } else {
                     inputs
                 };
+                if detail && net.is_none() {
+                    timing::measure("model_load", || Net::for_update(&mut net, &compute, &manifest, &device).map(|_| ()))?;
+                }
                 let table = tables.get(&inputs, || {
                     let Net::Dit(dit) = Net::for_update(&mut net, &compute, &manifest, &device)?
                     else {
@@ -1062,7 +1078,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             };
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
             if report {
-                metrics.add(&loss, weight);
+                timing::measure("metrics", || metrics.add(&loss, weight));
             }
             passes::backward(&compute, loss, weight);
             if !gradients.is_empty() {
@@ -1071,17 +1087,20 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             profile_boundary(profile, &device, at, &mut elapsed[2])?;
         }
         let at = Instant::now();
-        let grads = if gradients.is_empty() {
+        let grads = timing::measure("gradient_unpack", || if gradients.is_empty() {
             compute.finish()
         } else {
             gradients
-        };
+        });
         drop(net);
         drop(compute);
         let (norm, metric_data) = update::apply(
             &mut optimizer, &weights, grads, &mut metrics, step, update, graph.fixed_weights(),
         )?;
         profile_boundary(profile, &device, at, &mut elapsed[3])?;
+        let profile_ms = profile_start.elapsed().as_secs_f64() * 1000.;
+        let profile_wall_ms = profile_wall.elapsed().as_secs_f64() * 1000.;
+        let detail_line = if detail { Some(timing::finish()?) } else { None };
         manifest.step = update;
         examples += rows;
         if let Some(values) = metric_data {
@@ -1097,7 +1116,10 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         if profile {
             let [batch, forward, backward, optimizer] = elapsed;
             let total: f64 = elapsed.into_iter().sum();
-            log.line(format_args!("profile step {update} (ms, synchronized)  total {total:.2}  rows {rows}  microbatches {accumulation_steps}  pack {pack}  batch_wait {batch:.2}  forward {forward:.2}  backward {backward:.2}  optimizer {optimizer:.2}"))?;
+            log.line(format_args!("profile step {update} (ms, synchronized)  total {total:.2}  rows {rows}  microbatches {accumulation_steps}  pack {pack}  batch_wait {batch:.2}  forward {forward:.2}  backward {backward:.2}  optimizer {optimizer:.2}  wall {profile_ms:.2}  pre_sync {:.2}  unaccounted {:.2}  shapes {}", profile_wall_ms - profile_ms, profile_ms - total, profile_shapes.join(",")))?;
+        }
+        if let Some(detail_line) = detail_line {
+            log.line(format_args!("profile detail {update} (synchronized, nested spans; ms/count)  {detail_line}"))?;
         }
         if hip_graph && (update.is_multiple_of(100) || update == 1) {
             graph.report(log)?;

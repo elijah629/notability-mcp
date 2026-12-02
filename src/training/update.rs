@@ -7,8 +7,11 @@ pub(super) fn apply(
     grads: hip_graph::Gradients, metrics: &mut Metrics,
     step: usize, update: usize, fixed: Option<&FixedWeights>,
 ) -> Result<(f64, Option<TensorData>)> {
-    let norm = Optimizer::gradient_norm(&grads)?;
-    let clip = optimizer.clip_factor(norm.clone());
+    let (norm, clip) = timing::measure("gradient_norm_clip", || -> Result<_> {
+        let norm = Optimizer::gradient_norm(&grads)?;
+        let clip = optimizer.clip_factor(norm.clone());
+        Ok((norm, clip))
+    })?;
     let mut read = Transaction::default().register(norm);
     if let Some(values) = metrics.values.take() {
         read = read.register(values);
