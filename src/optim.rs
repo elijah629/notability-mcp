@@ -457,7 +457,8 @@ impl Optimizer {
         gradients: BTreeMap<String, Tensor<1>>,
         clip: Tensor<1>,
         step: usize,
-    ) {
+        fixed: Option<&crate::hip_graph::FixedWeights>,
+    ) -> Result<()> {
         let scale = lr_multiplier(&self.config, self.adamw, step);
         let mut weights = p.values.borrow_mut();
         for (name, gradient) in gradients {
@@ -532,8 +533,13 @@ impl Optimizer {
                     weight
                 }
             };
-            parameter.value = value;
+            if let Some(fixed) = fixed {
+                fixed.update(&name, value)?;
+            } else {
+                parameter.value = value;
+            }
         }
+        Ok(())
     }
 
     pub fn entries(&self, p: &Parameters<'_>) -> Result<Vec<(String, Entry)>> {

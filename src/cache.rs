@@ -3,7 +3,10 @@ use std::{
     collections::HashMap,
     fs::File,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        mpsc::{self, Receiver},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -250,6 +253,7 @@ impl LatentCache {
 pub struct Prefetch<T> {
     receiver: Option<Receiver<(usize, Result<T>)>>,
     worker: Option<JoinHandle<()>>,
+    upload: Arc<Mutex<()>>,
 }
 
 impl<T: Send + 'static> Prefetch<T> {
@@ -259,9 +263,14 @@ impl<T: Send + 'static> Prefetch<T> {
         mut produce: impl FnMut(usize) -> Result<T> + Send + 'static,
     ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(depth);
+        let upload = Arc::new(Mutex::new(()));
+        let upload_worker = upload.clone();
         let worker = thread::spawn(move || {
             for index in first.. {
-                let result = produce(index);
+                let result = {
+                    let _upload = upload_worker.lock().unwrap();
+                    produce(index)
+                };
                 let failed = result.is_err();
                 if sender.send((index, result)).is_err() || failed {
                     break;
@@ -271,6 +280,7 @@ impl<T: Send + 'static> Prefetch<T> {
         Self {
             receiver: Some(receiver),
             worker: Some(worker),
+            upload,
         }
     }
 
@@ -283,6 +293,10 @@ impl<T: Send + 'static> Prefetch<T> {
             .context("batch prefetch worker exited")?;
         ensure!(actual == index, "prefetch batch index mismatch");
         result
+    }
+
+    pub fn pause_uploads(&self) -> MutexGuard<'_, ()> {
+        self.upload.lock().unwrap()
     }
 }
 

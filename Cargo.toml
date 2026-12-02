@@ -21,9 +21,13 @@ burn = { version = "=0.22.1", default-features = false, features = [
     "autodiff",
     "fusion",
     "autotune",
+    "extension",
     "persistence",
     "optim"
 ] }
+burn-backend = { version = "=0.22.1", default-features = false }
+burn-cubecl = { version = "=0.22.1", default-features = false }
+burn-dispatch = { version = "=0.22.1", default-features = false }
 burn-std = "=0.22.1"
 safetensors = "0.8"
 tempfile = "3"

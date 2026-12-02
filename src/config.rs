@@ -197,6 +197,7 @@ pub struct Dit {
     pub vae_checkpoint: Option<PathBuf>,
     pub accumulation_steps: usize,
     pub microbatch_pack: usize,
+    pub hip_graph: bool,
     pub symbol_weight: f64,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
@@ -214,6 +215,7 @@ impl Default for Dit {
             vae_checkpoint: None,
             accumulation_steps: 1,
             microbatch_pack: 1,
+            hip_graph: false,
             symbol_weight: 0.05,
             cache_latents: false,
             prefetch_batches: 2,
@@ -233,6 +235,10 @@ impl Dit {
         ensure!(
             self.microbatch_pack == 1 || (self.cache_latents && self.symbol_weight == 0.),
             "packing requires a latent cache and a zero DiT symbol loss weight"
+        );
+        ensure!(
+            !self.hip_graph || self.microbatch_pack > 1,
+            "dit.hip_graph requires packed cached DiT training"
         );
         ensure!(
             self.symbol_weight.is_finite() && self.symbol_weight >= 0.,

@@ -2,6 +2,7 @@ mod cache;
 mod checkpoint;
 mod config;
 mod corpus;
+mod hip_graph;
 mod model;
 mod optim;
 mod relast;

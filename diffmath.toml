@@ -72,6 +72,8 @@ vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 # Group four 16-example microbatches into each GPU pass.
 microbatch_pack = 4
+# Opt in to HIP replay for repeated packed shapes under the hard VRAM limit.
+hip_graph = false
 symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true

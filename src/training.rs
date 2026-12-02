@@ -22,6 +22,7 @@ use crate::{
     checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
     config::{Config, Stage},
     corpus::{self, BatchSource, InkBatch},
+    hip_graph::{self, PackedReplay},
     model::{
         Loss, ModelConfig,
         dit::{Inputs, MathDit, SampleOptions, Tables},
@@ -257,6 +258,18 @@ impl Net {
         })
     }
 
+    fn for_update<'a>(
+        net: &'a mut Option<Self>,
+        weights: &ModelWeights<'_, '_>,
+        manifest: &Manifest,
+        device: &Device,
+    ) -> Result<&'a Self> {
+        if net.is_none() {
+            *net = Some(Self::load(weights, manifest, device)?);
+        }
+        Ok(net.as_ref().expect("loaded training model"))
+    }
+
     fn loss(
         &self,
         batch: Batch,
@@ -292,7 +305,6 @@ impl Net {
         let [rows, length, _] = clean.dims();
         let tokens = tree.dims()[1];
         let inputs = dit_inputs(
-            net,
             LatentBatch {
                 clean,
                 valid,
@@ -302,6 +314,8 @@ impl Net {
             },
             train,
             device,
+            net.diffusion_steps(),
+            net.condition_dropout(),
         );
         let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables
@@ -338,15 +352,21 @@ impl Net {
     }
 }
 
-fn dit_inputs(net: &MathDit, batch: LatentBatch, train: bool, device: &Device) -> Inputs {
+fn dit_inputs(
+    batch: LatentBatch,
+    train: bool,
+    device: &Device,
+    diffusion_steps: usize,
+    condition_dropout: f64,
+) -> Inputs {
     let rows = batch.clean.dims()[0];
-    let steps = net.diffusion_steps() as f64;
+    let steps = diffusion_steps as f64;
     let time =
         (Tensor::random([rows], Distribution::Uniform(0., steps), device).floor() + 1.) / steps;
     let noise = Tensor::random(batch.clean.dims(), Distribution::Normal(0., 1.), device);
     let condition_drop = if train {
         Tensor::<1>::random([rows], Distribution::Uniform(0., 1.), device)
-            .lower_elem(net.condition_dropout())
+            .lower_elem(condition_dropout)
     } else {
         Tensor::<1, Bool>::full([rows], false, device)
     };
@@ -564,6 +584,13 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     if stage == Stage::Dit {
         dit.validate()?;
     }
+    let hip_graph = stage == Stage::Dit && dit.hip_graph;
+    ensure!(
+        !hip_graph
+            || (cfg.runtime.require_hard_vram_limit
+                && cfg.runtime.vram_limit_gib.is_some_and(|limit| limit <= 13)),
+        "DiT HIP graph replay requires a hard VRAM limit of 13 GiB or less"
+    );
     cfg.model(stage).validate()?;
     if latest.exists() != resume {
         if resume {
@@ -808,6 +835,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     };
     let mut saved_step = manifest.step;
     let mut tables = BTreeMap::new();
+    let mut graph = PackedReplay::default();
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {
@@ -829,14 +857,12 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         let mut metrics = Metrics::default();
         let mut elapsed = [0.; 4];
         if profile {
+            graph.discard();
             device.sync()?;
         }
-        let at = Instant::now();
         let compute = ModelWeights::new(&weights, true, gpu.bf16);
-        let net = Net::load(&compute, &manifest, &device)?;
-        if profile {
-            elapsed[1] += at.elapsed().as_secs_f64() * 1000.;
-        }
+        let mut net = None;
+        let mut gradients = BTreeMap::new();
         let mut load_batch = |index| -> Result<Batch> {
             Ok(if let Some(prefetch) = &prefetch {
                 prefetch.next(index)?
@@ -846,19 +872,24 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 Batch::Ink(source.batch(index, &device, true)?)
             })
         };
-        let pack = if matches!(net, Net::Dit(_)) {
+        let pack = if stage == Stage::Dit {
             dit.microbatch_pack
         } else {
             1
         };
+        let replay = hip_graph && !profile;
         for start in batches.clone().step_by(pack) {
             let range = start..start.saturating_add(pack).min(batches.end);
+            let more_packs = range.end < batches.end;
             let mut at = Instant::now();
             let (loss, weight) = if range.len() == 1 {
+                if replay {
+                    graph.discard();
+                }
                 let batch = load_batch(start)?;
                 at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
                 seed(&device, training.seed, start + 1);
-                let (loss, count) = net.loss(
+                let (loss, count) = Net::for_update(&mut net, &compute, &manifest, &device)?.loss(
                     batch,
                     frozen.as_ref(),
                     step,
@@ -869,7 +900,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 );
                 (loss, count as f64 / rows as f64)
             } else {
-                let Net::Dit(net) = &net else { unreachable!() };
                 let batches = range
                     .map(|index| Ok((index, load_batch(index)?)))
                     .collect::<Result<Vec<_>>>()?;
@@ -884,13 +914,57 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                             };
                             groups.push(batch.clean.dims()[0]);
                             seed(&device, training.seed, index + 1);
-                            dit_inputs(net, batch, true, &device)
+                            dit_inputs(
+                                batch,
+                                true,
+                                &device,
+                                manifest.model.diffusion_timesteps as usize,
+                                manifest.model.condition_dropout,
+                            )
                         })
                         .collect(),
                 );
-                let table = tables
-                    .entry((inputs.clean.dims()[1], inputs.tree.dims()[1]))
-                    .or_insert_with(|| net.tables(&inputs));
+                let table = match tables.entry((inputs.clean.dims()[1], inputs.tree.dims()[1])) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let Net::Dit(dit) =
+                            Net::for_update(&mut net, &compute, &manifest, &device)?
+                        else {
+                            unreachable!()
+                        };
+                        entry.insert(dit.tables(&inputs))
+                    }
+                };
+                if replay {
+                    let model = hip_graph::Model {
+                        weights: &weights,
+                        config: &manifest.model,
+                        vocabulary: manifest.tokens.len(),
+                        device: &device,
+                        bf16: gpu.bf16,
+                    };
+                    if let Some((loss, next)) = graph.run(
+                        &model,
+                        &inputs,
+                        table,
+                        &groups,
+                        rows,
+                        report,
+                        more_packs,
+                        prefetch.as_ref(),
+                        log,
+                    )? {
+                        if let Some(loss) = loss {
+                            metrics.add(&loss, 1.);
+                        }
+                        merge_gradients(&mut gradients, compute.finish());
+                        merge_gradients(&mut gradients, next);
+                        continue;
+                    }
+                }
+                let Net::Dit(net) = Net::for_update(&mut net, &compute, &manifest, &device)? else {
+                    unreachable!()
+                };
                 let (total, diffusion, length_nll) =
                     net.grouped_loss(&inputs, table, &groups, rows);
                 (
@@ -911,10 +985,17 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 (loss.total * weight).backward()
             };
             compute.accumulate(grads_for_batch);
+            if !gradients.is_empty() {
+                merge_gradients(&mut gradients, compute.finish());
+            }
             profile_boundary(profile, &device, at, &mut elapsed[2])?;
         }
         let at = Instant::now();
-        let grads = compute.finish();
+        let grads = if gradients.is_empty() {
+            compute.finish()
+        } else {
+            gradients
+        };
         drop(net);
         drop(compute);
         let norm = Optimizer::gradient_norm(&grads)?;
@@ -932,10 +1013,10 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 Poll::Ready(data) => Some(data?),
                 Poll::Pending => None,
             };
-            optimizer.step(&weights, grads, clip, step);
+            optimizer.step(&weights, grads, clip, step, graph.fixed_weights())?;
             match ready {
-                Some(data) => Ok(data),
-                None => read.await,
+                Some(data) => Ok::<_, anyhow::Error>(data),
+                None => Ok(read.await?),
             }
         })?
         .into_iter();
@@ -980,6 +1061,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             && update.is_multiple_of(training.validate_every)
             && !STOP.load(Ordering::Relaxed)
         {
+            graph.discard();
             let at = Instant::now();
             let compute = ModelWeights::new(&weights, false, gpu.bf16);
             let net = Net::load(&compute, &manifest, &gpu.device)?;
@@ -1016,6 +1098,20 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         )?;
     }
     Ok(())
+}
+
+fn merge_gradients(total: &mut hip_graph::Gradients, next: hip_graph::Gradients) {
+    if total.is_empty() {
+        *total = next;
+        return;
+    }
+    for (name, gradient) in next {
+        let gradient = match total.remove(&name) {
+            Some(previous) => previous + gradient,
+            None => gradient,
+        };
+        total.insert(name, gradient);
+    }
 }
 
 fn profile_boundary(
