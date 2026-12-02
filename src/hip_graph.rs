@@ -200,6 +200,9 @@ impl PackedReplay {
         if self.rejected {
             return Ok(None);
         }
+        // Autodiff records the gradient tape, but the underlying ROCm device
+        // owns the stream and implements Burn's graph lifecycle operations.
+        let graph_device = model.device.clone().without_autodiff();
         let shape = Shape {
             clean: inputs.clean.dims(),
             tree: inputs.tree.dims(),
@@ -241,7 +244,7 @@ impl PackedReplay {
                 })
             };
             let record = || -> Result<(DispatchGraph, Output)> {
-                let dispatch = model.device.as_dispatch();
+                let dispatch = graph_device.as_dispatch();
                 Dispatch::graph_prepare(dispatch)?;
                 for _ in 0..3 {
                     if let Err(error) = compute().and_then(|output| {
@@ -281,7 +284,7 @@ impl PackedReplay {
         // replay within this update are copied below. Before the next update's
         // replay, Dispatch drains the pending optimizer and metric consumers.
         if let Err(error) =
-            unsafe { Dispatch::graph_replay(model.device.as_dispatch(), &capture.graph) }
+            unsafe { Dispatch::graph_replay(graph_device.as_dispatch(), &capture.graph) }
         {
             self.rejected = true;
             self.discard();
