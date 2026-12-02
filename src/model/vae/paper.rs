@@ -176,7 +176,8 @@ impl PaperHeads {
             * log_sy.clone().neg().exp();
         let rho = correlation.tanh() * 0.999;
         let variance = rho.clone().square().neg() + 1.;
-        let quadratic = (x.square() + y.square() - x * y * rho * 2.) / variance.clone();
+        let squared = x.clone().square() + y.clone().square();
+        let quadratic = (squared - x * y * rho * 2.) / variance.clone();
         let log_pdf = (quadratic + variance.log()) * -0.5
             - log_sx
             - log_sy
