@@ -119,6 +119,7 @@ pub struct Positions {
     rope: Option<Rotary>,
     sequence: Option<Tensor<3>>,
     alignment: Tensor<2>,
+    time_frequencies: Tensor<2>,
 }
 
 pub struct DenoiserInput {
@@ -136,7 +137,6 @@ pub struct Denoiser {
     condition: FeedForward,
     positional_convolution: Option<Convolution>,
     count_scale: Tensor<1>,
-    time_frequencies: Tensor<2>,
     blocks: Vec<Block>,
     width: usize,
     heads: usize,
@@ -178,7 +178,6 @@ impl Denoiser {
                 .then(|| Convolution::load(archive, "model.position", width, 3, 1, false))
                 .transpose()?,
             count_scale: archive.get("model.count_scale", [1], Init::Zero)?,
-            time_frequencies: frequencies(width / 2, width / 2 - 1, device).unsqueeze_dim::<2>(0),
             blocks: (0..layers)
                 .map(|i| Block::load(archive, &format!("model.blocks.{i}"), width, heads, device))
                 .collect::<Result<_>>()?,
@@ -192,6 +191,8 @@ impl Denoiser {
 
     pub fn positions(&self, length: usize, device: &Device) -> Positions {
         let alignment = indices(length, device).unsqueeze_dim::<2>(0);
+        let half = self.width / 2;
+        let time_frequencies = frequencies(half, half - 1, device).unsqueeze_dim::<2>(0);
         let (rope, sequence) = if self.positional_convolution.is_some() {
             (
                 Some(Rotary::new(length, self.width / self.heads, device)),
@@ -201,7 +202,7 @@ impl Denoiser {
             (
                 None,
                 Some(
-                    sinusoidal(indices(length, device), self.time_frequencies.clone())
+                    sinusoidal(indices(length, device), time_frequencies.clone())
                         .unsqueeze_dim::<3>(0)
                         .cast(self.input.dtype()),
                 ),
@@ -211,13 +212,14 @@ impl Denoiser {
             rope,
             sequence,
             alignment,
+            time_frequencies,
         }
     }
 
     pub fn forward(&self, input: &DenoiserInput, positions: &Positions) -> Tensor<3> {
         let time_features = sinusoidal(
             input.time.clone() * self.steps as f64,
-            self.time_frequencies.clone(),
+            positions.time_frequencies.clone(),
         );
         let scale = self.count_scale.clone().tanh()
             * (input.time.clone().neg() + 1.)

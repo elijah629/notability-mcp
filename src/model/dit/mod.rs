@@ -188,6 +188,18 @@ impl MathDit {
             .sum_dim(1)
             .reshape([batch]);
         let count = mask.sum_dim(1).reshape([batch]);
+        if let Some(&rows) = groups.first()
+            && groups.iter().all(|&size| size == rows)
+        {
+            let shape = [groups.len(), rows];
+            let error = error.reshape(shape).sum_dim(1);
+            let count = count.reshape(shape).sum_dim(1);
+            let weight = rows as f64 / total_rows as f64;
+            let diffusion = (error / (count * channels as f64).clamp_min(1.)).sum() * weight;
+            let length_nll = nll.reshape(shape).mean_dim(1).sum() * weight;
+            let total = diffusion.clone() + length_nll.clone() * self.length_weight;
+            return (total, diffusion, length_nll);
+        }
         let mut start = 0;
         let (diffusion, length_nll) = groups
             .iter()

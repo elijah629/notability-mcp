@@ -28,7 +28,6 @@ pub(super) struct GraphEncoder {
     attention: Attention,
     length_first: Linear,
     length_last: Linear,
-    frequencies: Tensor<2>,
 }
 
 pub(super) struct Encoding {
@@ -40,7 +39,9 @@ pub(super) struct Encoding {
 
 impl GraphEncoder {
     pub(super) fn positions(&self, range: Tensor<1>) -> Tensor<3> {
-        sinusoidal(range, self.frequencies.clone())
+        let half = self.symbol.weight.val().dims()[1] / 2;
+        let frequencies = frequencies(half, half - 1, &range.device()).unsqueeze_dim::<2>(0);
+        sinusoidal(range, frequencies)
             .unsqueeze_dim::<3>(0)
             .cast(self.parent_projection.dtype())
     }
@@ -107,7 +108,6 @@ impl GraphEncoder {
                 true,
                 device,
             )?,
-            frequencies: frequencies(width / 2, width / 2 - 1, device).unsqueeze_dim::<2>(0),
         })
     }
 

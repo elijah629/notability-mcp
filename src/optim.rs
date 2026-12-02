@@ -432,15 +432,19 @@ impl Optimizer {
 
     pub fn gradient_norm(gradients: &BTreeMap<String, Tensor<1>>) -> Result<Tensor<1>> {
         ensure!(!gradients.is_empty(), "backward pass produced no gradients");
-        Ok(Tensor::cat(
-            gradients
-                .values()
-                .map(|g| g.clone().square().sum())
-                .collect(),
-            0,
-        )
-        .sum()
-        .sqrt())
+        let mut squares: Vec<_> = gradients
+            .values()
+            .map(|g| g.clone().square().sum())
+            .collect();
+        // CubeCL unrolls a range check for each input of a fused concatenation.
+        // Bound that kernel's fan-in as the number of parameters grows.
+        while squares.len() > 1 {
+            squares = squares
+                .chunks(16)
+                .map(|group| Tensor::cat(group.to_vec(), 0).sum())
+                .collect();
+        }
+        Ok(squares.pop().expect("nonempty gradients").sqrt())
     }
 
     pub fn step(

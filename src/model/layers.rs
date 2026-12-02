@@ -300,31 +300,30 @@ pub(super) fn chunks<const N: usize>(input: Tensor<3>, axis: usize) -> [Tensor<3
 }
 
 pub(crate) struct Rotary {
-    sin: Tensor<4>,
-    cos: Tensor<4>,
+    signed_sin: Tensor<5>,
+    cos: Tensor<5>,
 }
 
 impl Rotary {
     pub(crate) fn new(length: usize, width: usize, device: &Device) -> Self {
         let phase = indices(length, device).unsqueeze_dim::<2>(1)
             * frequencies(width / 2, width / 2, device).unsqueeze_dim::<2>(0);
+        let sin = phase.clone().sin().reshape([1, 1, length, 1, width / 2]);
         Self {
-            sin: phase.clone().sin().unsqueeze(),
-            cos: phase.cos().unsqueeze(),
+            signed_sin: Tensor::cat(vec![sin.clone().neg(), sin], 3),
+            cos: phase.cos().reshape([1, 1, length, 1, width / 2]),
         }
     }
 
     fn forward(&self, input: Tensor<4>) -> Tensor<4> {
-        let input = input.cast(FloatDType::F32);
-        let [batch, heads, length, width] = input.dims();
-        let half = width / 2;
-        let real = input.clone().slice_dim(3, 0..half);
-        let imag = input.slice_dim(3, half..width);
-        let first = real.clone() * self.cos.clone() - imag.clone() * self.sin.clone();
-        let second = imag * self.cos.clone() + real * self.sin.clone();
-        // Attention checkpoints use split-half projections and interleaved
-        // rotary outputs. Keep that layout for both query and key.
-        Tensor::stack::<5>(vec![first, second], 4).reshape([batch, heads, length, width])
+        let shape @ [batch, heads, length, width] = input.dims();
+        let halves = input
+            .reshape([batch, heads, length, 2, width / 2])
+            .cast(FloatDType::F32);
+        // Applying the same channel permutation to Q and K preserves their
+        // dot product. Keep the projected split-half layout through rotary.
+        (halves.clone() * self.cos.clone() + halves.flip([3]) * self.signed_sin.clone())
+            .reshape(shape)
     }
 }
 pub(crate) fn indices(length: usize, device: &Device) -> Tensor<1> {
