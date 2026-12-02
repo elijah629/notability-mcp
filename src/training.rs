@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
+    future::{Future, poll_fn},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
     time::Instant,
 };
 
@@ -916,16 +918,35 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         drop(net);
         drop(compute);
         let norm = Optimizer::gradient_norm(&grads)?;
+        let clip = optimizer.clip_factor(norm.clone());
         let mut read = Transaction::default().register(norm);
         if let Some(values) = metrics.values.take() {
             read = read.register(values);
         }
-        let mut data = read.try_execute()?.into_iter();
+        // Poll once to submit the read, then queue the optimizer while the GPU
+        // finishes backward and transfers the scalar. If validation fails,
+        // return before advancing the step or publishing a checkpoint.
+        let mut read = std::pin::pin!(read.execute_async());
+        let mut data = burn_std::future::block_on(async {
+            let ready = match poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await {
+                Poll::Ready(data) => Some(data?),
+                Poll::Pending => None,
+            };
+            optimizer.step(&weights, grads, clip, step);
+            match ready {
+                Some(data) => Ok(data),
+                None => read.await,
+            }
+        })?
+        .into_iter();
         let norm = data
             .next()
             .context("missing gradient norm")?
             .as_slice::<f32>()?[0] as f64;
-        optimizer.step(&weights, grads, norm, step)?;
+        ensure!(
+            norm.is_finite(),
+            "non-finite gradient norm at step {update}"
+        );
         profile_boundary(profile, &device, at, &mut elapsed[3])?;
         manifest.step = update;
         examples += rows;

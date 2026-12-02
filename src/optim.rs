@@ -447,25 +447,23 @@ impl Optimizer {
         Ok(squares.pop().expect("nonempty gradients").sqrt())
     }
 
+    pub fn clip_factor(&self, norm: Tensor<1>) -> Tensor<1> {
+        ((norm + 1e-6).recip() * self.config.max_grad_norm).clamp_max(1.)
+    }
+
     pub fn step(
         &mut self,
         p: &Parameters<'_>,
         gradients: BTreeMap<String, Tensor<1>>,
-        norm: f64,
+        clip: Tensor<1>,
         step: usize,
-    ) -> Result<()> {
-        ensure!(
-            norm.is_finite(),
-            "non-finite gradient norm at step {}",
-            step + 1
-        );
-        let clip = (self.config.max_grad_norm / (norm + 1e-6)).min(1.);
+    ) {
         let scale = lr_multiplier(&self.config, self.adamw, step);
         let mut weights = p.values.borrow_mut();
         for (name, gradient) in gradients {
             let parameter = weights.get_mut(&name).unwrap();
             let weight = parameter.value.clone().without_autodiff();
-            let gradient = gradient * clip;
+            let gradient = gradient * clip.clone();
             let state = self.states.get_mut(&name).unwrap();
             let value = match state {
                 State::Muon(state) => {
@@ -536,7 +534,6 @@ impl Optimizer {
             };
             parameter.value = value;
         }
-        Ok(())
     }
 
     pub fn entries(&self, p: &Parameters<'_>) -> Result<Vec<(String, Entry)>> {

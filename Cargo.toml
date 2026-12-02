@@ -24,6 +24,7 @@ burn = { version = "=0.22.1", default-features = false, features = [
     "persistence",
     "optim"
 ] }
+burn-std = "=0.22.1"
 safetensors = "0.8"
 tempfile = "3"
 toml_edit = { version = "0.25", features = ["serde"] }
