@@ -68,7 +68,6 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
     let vae_master = Parameters::new(None, "model", device);
     let weights = ModelWeights::new(&vae_master, true, true);
     let vae = MathVae::load(&weights, &config, 8, device)?;
-    let mut gradients = BTreeMap::new();
     for microbatch in 0..2 {
         seed(device, 6, microbatch);
         let points: Vec<_> = (0..64)
@@ -84,9 +83,9 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
         let ink = Tensor::from_data(TensorData::new(points, [2, 32, 4]), device);
         let loss = vae.loss(ink, tree(7), true, 1).total;
         assert!(loss.clone().try_into_scalar::<f32>()?.is_finite());
-        weights.accumulate((loss * 0.5).backward(), &mut gradients);
+        weights.accumulate((loss * 0.5).backward());
     }
-    check_gradients(&vae_master, &gradients)?;
+    check_gradients(&vae_master, &weights.finish())?;
     eprintln!("Repeated VAE backward passed");
 
     let dit_master = Parameters::new(None, "model", device);
@@ -117,15 +116,14 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
         time: Tensor::from_data([0.3, 0.75], device),
         noise: Tensor::full([2, 15, 16], 0.25, device),
     };
-    let mut gradients = BTreeMap::new();
     let input = inputs();
     let loss = dit.forward(&input, &dit.tables(&input)).total;
     eprintln!("DiT forward submitted");
     let expected = loss.clone().try_into_scalar::<f32>()?;
     eprintln!("DiT forward readback passed");
-    weights.accumulate((loss * 0.5).backward(), &mut gradients);
+    weights.accumulate((loss * 0.5).backward());
     eprintln!("DiT backward submitted");
-    let first_norm = check_gradients(&dit_master, &gradients)?;
+    let first_norm = check_gradients(&dit_master, &weights.finish())?;
     for _ in 0..2 {
         let input = inputs().bucketed();
         assert_eq!(input.clean.dims(), [2, 16, 16]);
@@ -136,13 +134,44 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
             (actual - expected).abs() < 0.002,
             "unbucketed {expected}, bucketed {actual}"
         );
-        weights.accumulate((loss * 0.5).backward(), &mut gradients);
+        weights.accumulate((loss * 0.5).backward());
     }
-    let total_norm = check_gradients(&dit_master, &gradients)?;
+    let total_norm = check_gradients(&dit_master, &weights.finish())?;
     assert!(
-        (total_norm / first_norm - 3.).abs() < 0.06,
+        (total_norm / first_norm - 2.).abs() < 0.06,
         "{first_norm}, {total_norm}"
     );
     eprintln!("Repeated DiT backward and masked shape comparison passed");
+
+    let shorter = || {
+        let mut input = inputs();
+        input.clean = input.clean.narrow(1, 0, 11);
+        input.noise = input.noise.narrow(1, 0, 11) * 0.5;
+        input.valid = input.valid.narrow(1, 0, 11);
+        input.tree = input.tree.narrow(1, 0, 13);
+        input
+    };
+    let mut expected_total = 0.;
+    for input in [inputs().bucketed(), shorter().bucketed()] {
+        let loss = dit.forward(&input, &dit.tables(&input)).total * 0.5;
+        expected_total += loss.clone().try_into_scalar::<f32>()?;
+        weights.accumulate(loss.backward());
+    }
+    let expected = weights.finish();
+    let packed = Inputs::pack(vec![inputs(), shorter()]);
+    let (loss, _, _) = dit.grouped_loss(&packed, &dit.tables(&packed), &[2, 2], 4);
+    assert!((loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
+    weights.accumulate(loss.backward());
+    let packed = weights.finish();
+    let delta = expected
+        .iter()
+        .map(|(name, gradient)| (gradient.clone() - packed[name].clone()).square().sum())
+        .reduce(|a, b| a + b)
+        .unwrap()
+        .sqrt()
+        .try_into_scalar::<f32>()?;
+    let expected_norm = check_gradients(&dit_master, &expected)?;
+    assert!(delta / expected_norm < 0.05, "{delta} / {expected_norm}");
+    eprintln!("Packed DiT loss and gradients match separate microbatches");
     Ok(())
 }

@@ -43,6 +43,8 @@ pub enum Precision {
 #[serde(default, deny_unknown_fields)]
 pub struct Runtime {
     pub gpu_index: Option<usize>,
+    pub vram_limit_gib: Option<u32>,
+    pub require_hard_vram_limit: bool,
     pub precision: Precision,
     pub fast_fp32_matmul: bool,
     pub memory_efficient_attention: bool,
@@ -52,6 +54,8 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             gpu_index: None,
+            vram_limit_gib: None,
+            require_hard_vram_limit: false,
             precision: Precision::Auto,
             fast_fp32_matmul: true,
             memory_efficient_attention: false,
@@ -192,6 +196,7 @@ pub struct Dit {
     pub optimizer: OptimizerConfig,
     pub vae_checkpoint: Option<PathBuf>,
     pub accumulation_steps: usize,
+    pub microbatch_pack: usize,
     pub symbol_weight: f64,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
@@ -208,6 +213,7 @@ impl Default for Dit {
             optimizer: OptimizerConfig::default(),
             vae_checkpoint: None,
             accumulation_steps: 1,
+            microbatch_pack: 1,
             symbol_weight: 0.05,
             cache_latents: false,
             prefetch_batches: 2,
@@ -220,6 +226,14 @@ impl Default for Dit {
 
 impl Dit {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.microbatch_pack > 0 && self.microbatch_pack <= self.accumulation_steps,
+            "dit.microbatch_pack must be between 1 and dit.accumulation_steps"
+        );
+        ensure!(
+            self.microbatch_pack == 1 || (self.cache_latents && self.symbol_weight == 0.),
+            "packing requires a latent cache and a zero DiT symbol loss weight"
+        );
         ensure!(
             self.symbol_weight.is_finite() && self.symbol_weight >= 0.,
             "dit.symbol_weight must be finite and nonnegative"

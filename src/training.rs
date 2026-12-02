@@ -289,26 +289,18 @@ impl Net {
         };
         let [rows, length, _] = clean.dims();
         let tokens = tree.dims()[1];
-        let steps = net.diffusion_steps() as f64;
-        let time =
-            (Tensor::random([rows], Distribution::Uniform(0., steps), device).floor() + 1.) / steps;
-        let noise = Tensor::random(clean.dims(), Distribution::Normal(0., 1.), device);
-        let condition_drop = if train {
-            Tensor::<1>::random([rows], Distribution::Uniform(0., 1.), device)
-                .lower_elem(net.condition_dropout())
-        } else {
-            Tensor::<1, Bool>::full([rows], false, device)
-        };
-        let inputs = Inputs {
-            clean,
-            valid,
-            tree,
-            counts,
-            point_counts,
-            condition_drop,
-            time,
-            noise,
-        };
+        let inputs = dit_inputs(
+            net,
+            LatentBatch {
+                clean,
+                valid,
+                tree,
+                count: counts,
+                points: point_counts,
+            },
+            train,
+            device,
+        );
         let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables
             .entry((inputs.clean.dims()[1], inputs.tree.dims()[1]))
@@ -341,6 +333,30 @@ impl Net {
             metrics.push(("dit_symbol", symbol));
         }
         (Loss { total, metrics }, rows)
+    }
+}
+
+fn dit_inputs(net: &MathDit, batch: LatentBatch, train: bool, device: &Device) -> Inputs {
+    let rows = batch.clean.dims()[0];
+    let steps = net.diffusion_steps() as f64;
+    let time =
+        (Tensor::random([rows], Distribution::Uniform(0., steps), device).floor() + 1.) / steps;
+    let noise = Tensor::random(batch.clean.dims(), Distribution::Normal(0., 1.), device);
+    let condition_drop = if train {
+        Tensor::<1>::random([rows], Distribution::Uniform(0., 1.), device)
+            .lower_elem(net.condition_dropout())
+    } else {
+        Tensor::<1, Bool>::full([rows], false, device)
+    };
+    Inputs {
+        clean: batch.clean,
+        valid: batch.valid,
+        tree: batch.tree,
+        counts: batch.count,
+        point_counts: batch.points,
+        condition_drop,
+        time,
+        noise,
     }
 }
 
@@ -674,6 +690,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         None
     };
     let gpu = runtime::rocm(&cfg.runtime)?;
+    let _vram_watch = gpu.watch_vram(&cfg.runtime)?;
     let device = gpu.device.clone().autodiff();
     seed(&device, training.seed, 0);
     let weights = Parameters::new(previous.as_ref(), "model", &device);
@@ -808,7 +825,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         let report = update == 1 || update.is_multiple_of(training.log_every);
         let profile = training.profile_every != 0 && update.is_multiple_of(training.profile_every);
         let mut metrics = Metrics::default();
-        let mut grads = BTreeMap::new();
         let mut elapsed = [0.; 4];
         if profile {
             device.sync()?;
@@ -819,42 +835,86 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         if profile {
             elapsed[1] += at.elapsed().as_secs_f64() * 1000.;
         }
-        for index in batches {
-            let at = Instant::now();
-            let batch = if let Some(prefetch) = &prefetch {
+        let mut load_batch = |index| -> Result<Batch> {
+            Ok(if let Some(prefetch) = &prefetch {
                 prefetch.next(index)?
             } else if let Some(cache) = &train_cache {
                 Batch::Latent(cache.batch(&source.batch_ids(index, true), &device, false)?)
             } else {
                 Batch::Ink(source.batch(index, &device, true)?)
+            })
+        };
+        let pack = if matches!(net, Net::Dit(_)) {
+            dit.microbatch_pack
+        } else {
+            1
+        };
+        for start in batches.clone().step_by(pack) {
+            let range = start..start.saturating_add(pack).min(batches.end);
+            let mut at = Instant::now();
+            let (loss, weight) = if range.len() == 1 {
+                let batch = load_batch(start)?;
+                at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
+                seed(&device, training.seed, start + 1);
+                let (loss, count) = net.loss(
+                    batch,
+                    frozen.as_ref(),
+                    step,
+                    true,
+                    dit.symbol_weight,
+                    &device,
+                    &mut tables,
+                );
+                (loss, count as f64 / rows as f64)
+            } else {
+                let Net::Dit(net) = &net else { unreachable!() };
+                let batches = range
+                    .map(|index| Ok((index, load_batch(index)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
+                let mut groups = Vec::with_capacity(batches.len());
+                let inputs = Inputs::pack(
+                    batches
+                        .into_iter()
+                        .map(|(index, batch)| {
+                            let Batch::Latent(batch) = batch else {
+                                unreachable!()
+                            };
+                            groups.push(batch.clean.dims()[0]);
+                            seed(&device, training.seed, index + 1);
+                            dit_inputs(net, batch, true, &device)
+                        })
+                        .collect(),
+                );
+                let table = tables
+                    .entry((inputs.clean.dims()[1], inputs.tree.dims()[1]))
+                    .or_insert_with(|| net.tables(&inputs));
+                let (total, diffusion, length_nll) =
+                    net.grouped_loss(&inputs, table, &groups, rows);
+                (
+                    Loss {
+                        total,
+                        metrics: vec![("diffusion", diffusion), ("length_nll", length_nll)],
+                    },
+                    1.,
+                )
             };
-            let mut at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
-            seed(&device, training.seed, index + 1);
-            let (loss, count) = net.loss(
-                batch,
-                frozen.as_ref(),
-                step,
-                true,
-                dit.symbol_weight,
-                &device,
-                &mut tables,
-            );
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
-            let weight = count as f64 / rows as f64;
             if report {
                 metrics.add(&loss, weight);
             }
-            let grads_for_batch = if accumulation_steps == 1 {
+            let grads_for_batch = if weight == 1. {
                 loss.total.backward()
             } else {
                 (loss.total * weight).backward()
             };
-            compute.accumulate(grads_for_batch, &mut grads);
+            compute.accumulate(grads_for_batch);
             profile_boundary(profile, &device, at, &mut elapsed[2])?;
         }
+        let at = Instant::now();
+        let grads = compute.finish();
         drop(net);
         drop(compute);
-        let at = Instant::now();
         let norm = Optimizer::gradient_norm(&grads)?;
         let mut read = Transaction::default().register(norm);
         if let Some(values) = metrics.values.take() {
@@ -882,7 +942,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         if profile {
             let [batch, forward, backward, optimizer] = elapsed;
             let total: f64 = elapsed.into_iter().sum();
-            log.line(format_args!("profile step {update} (ms, synchronized)  total {total:.2}  rows {rows}  microbatches {accumulation_steps}  batch_wait {batch:.2}  forward {forward:.2}  backward {backward:.2}  optimizer {optimizer:.2}"))?;
+            log.line(format_args!("profile step {update} (ms, synchronized)  total {total:.2}  rows {rows}  microbatches {accumulation_steps}  pack {pack}  batch_wait {batch:.2}  forward {forward:.2}  backward {backward:.2}  optimizer {optimizer:.2}"))?;
         }
         if update.is_multiple_of(training.save_every) {
             save(

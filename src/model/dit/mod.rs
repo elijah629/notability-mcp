@@ -34,7 +34,12 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub fn bucketed(mut self) -> Self {
+    pub fn bucketed(self) -> Self {
+        let (length, tokens) = self.bucket_shape();
+        self.pad_to(length, tokens)
+    }
+
+    fn bucket_shape(&self) -> (usize, usize) {
         // Keep the original batch plan and seed shapes. Only pad the DiT
         // kernel dimensions, and limit padding for short sequences.
         fn extra(length: usize, tile: usize) -> usize {
@@ -42,8 +47,14 @@ impl Inputs {
             if extra <= length / 8 { extra } else { 0 }
         }
 
-        let positions = extra(self.clean.dims()[1], 8);
-        let tokens = extra(self.tree.dims()[1], 4);
+        let length = self.clean.dims()[1];
+        let tokens = self.tree.dims()[1];
+        (length + extra(length, 8), tokens + extra(tokens, 4))
+    }
+
+    fn pad_to(mut self, length: usize, tokens: usize) -> Self {
+        let positions = length - self.clean.dims()[1];
+        let tokens = tokens - self.tree.dims()[1];
         if positions > 0 {
             let empty = Tensor::full(
                 [self.valid.dims()[0], positions],
@@ -63,6 +74,34 @@ impl Inputs {
                 .pad([(0, 0), (0, tokens), (0, 0)], PadMode::Constant(0.));
         }
         self
+    }
+
+    pub fn pack(inputs: Vec<Self>) -> Self {
+        let (length, tokens) = inputs.iter().map(Self::bucket_shape).fold(
+            (0, 0),
+            |(length, tokens), (next_length, next_tokens)| {
+                (length.max(next_length), tokens.max(next_tokens))
+            },
+        );
+        let inputs: Vec<_> = inputs
+            .into_iter()
+            .map(|input| input.pad_to(length, tokens))
+            .collect();
+        macro_rules! cat {
+            ($field:ident) => {
+                Tensor::cat(inputs.iter().map(|input| input.$field.clone()).collect(), 0)
+            };
+        }
+        Self {
+            clean: cat!(clean),
+            valid: cat!(valid),
+            tree: cat!(tree),
+            counts: cat!(counts),
+            point_counts: cat!(point_counts),
+            condition_drop: cat!(condition_drop),
+            time: cat!(time),
+            noise: cat!(noise),
+        }
     }
 }
 
@@ -119,6 +158,63 @@ impl MathDit {
     }
 
     pub fn forward(&self, input: &Inputs, tables: &Tables) -> Loss {
+        let (prediction, nll) = self.predict(input, tables);
+        let (error, mask) = Self::masked_error(input, &prediction);
+        let diffusion = error.sum() / (mask.sum() * input.clean.dims()[2] as f64).clamp_min(1.);
+        let length_nll = nll.mean();
+        let total = diffusion.clone() + length_nll.clone() * self.length_weight;
+        Loss {
+            prediction,
+            diffusion,
+            length_nll,
+            total,
+        }
+    }
+
+    pub fn grouped_loss(
+        &self,
+        input: &Inputs,
+        tables: &Tables,
+        groups: &[usize],
+        total_rows: usize,
+    ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+        let (prediction, nll) = self.predict(input, tables);
+        let (error, mask) = Self::masked_error(input, &prediction);
+        let [batch, positions, channels] = input.clean.dims();
+        // Reduce to one value per row before slicing. Each slice's backward
+        // otherwise scatters into a full copy of the packed activation shape.
+        let error = error
+            .reshape([batch, positions * channels])
+            .sum_dim(1)
+            .reshape([batch]);
+        let count = mask.sum_dim(1).reshape([batch]);
+        let mut start = 0;
+        let (diffusion, length_nll) = groups
+            .iter()
+            .map(|&rows| {
+                let weight = rows as f64 / total_rows as f64;
+                let diffusion = error.clone().narrow(0, start, rows).sum()
+                    / (count.clone().narrow(0, start, rows).sum() * channels as f64).clamp_min(1.);
+                let length_nll = nll.clone().narrow(0, start, rows).mean();
+                start += rows;
+                (diffusion * weight, length_nll * weight)
+            })
+            .reduce(|(diffusion, nll), (next_diffusion, next_nll)| {
+                (diffusion + next_diffusion, nll + next_nll)
+            })
+            .expect("packed inputs contain at least one microbatch");
+        let total = diffusion.clone() + length_nll.clone() * self.length_weight;
+        (total, diffusion, length_nll)
+    }
+
+    fn masked_error(input: &Inputs, prediction: &Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let mask = input.valid.clone().float();
+        let error = (prediction.clone() - input.clean.clone()).square()
+            * mask.clone().unsqueeze_dim::<3>(2);
+        (error, mask)
+    }
+
+    fn predict(&self, input: &Inputs, tables: &Tables) -> (Tensor<3>, Tensor<1>) {
         let encoding = self.graph.forward(
             input.tree.clone(),
             input.counts.clone(),
@@ -155,21 +251,9 @@ impl MathDit {
             },
             &tables.denoiser,
         );
-        let mask = input.valid.clone().float();
-        let diffusion = ((prediction.clone() - input.clean.clone()).square()
-            * mask.clone().unsqueeze_dim::<3>(2))
-        .sum()
-            / (mask.sum() * input.clean.dims()[2] as f64).clamp_min(1.);
         let distance = (input.point_counts.clone().log() - encoding.location)
             * encoding.log_scale.clone().neg().exp();
-        let length_nll = (distance.square() * 0.5 + encoding.log_scale).mean();
-        let total = diffusion.clone() + length_nll.clone() * self.length_weight;
-        Loss {
-            prediction,
-            diffusion,
-            length_nll,
-            total,
-        }
+        (prediction, distance.square() * 0.5 + encoding.log_scale)
     }
 }
 

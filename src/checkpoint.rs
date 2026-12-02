@@ -158,7 +158,12 @@ pub struct Parameters<'a> {
     device: Device,
 }
 
-type Gradient = Box<dyn Fn(&mut Gradients, &mut BTreeMap<String, Tensor<1>>)>;
+enum GradientWork<'a> {
+    Collect(&'a mut Gradients),
+    Finish(&'a mut BTreeMap<String, Tensor<1>>),
+}
+
+type Gradient = Box<dyn FnMut(GradientWork<'_>)>;
 
 /// The model holds reusable autodiff leaves for one optimizer update. The
 /// archive and optimizer only see the original FP32 parameter names and shapes.
@@ -215,30 +220,56 @@ impl<'p, 'a> ModelWeights<'p, 'a> {
         let value = value.autodiff().require_grad();
         let leaf = value.clone();
         let names = names.map(|name| name.strip_prefix("model.").unwrap_or(name).to_owned());
-        bindings.borrow_mut().push(Box::new(move |grads, total| {
-            if let Some(gradient) = leaf.grad_remove(grads) {
-                for (name, gradient) in names.iter().zip(unpack(gradient.cast(FloatDType::F32))) {
-                    let gradient = match total.remove(name) {
+        let mut accumulated = None;
+        bindings.borrow_mut().push(Box::new(move |work| match work {
+            GradientWork::Collect(grads) => {
+                if let Some(gradient) = leaf.grad_remove(grads) {
+                    let gradient = gradient.cast(FloatDType::F32);
+                    accumulated = Some(match accumulated.take() {
                         Some(previous) => previous + gradient,
                         None => gradient,
-                    };
-                    total.insert(name.clone(), gradient);
+                    });
+                }
+            }
+            GradientWork::Finish(total) => {
+                if let Some(gradient) = accumulated.take() {
+                    for (name, gradient) in names.iter().zip(unpack(gradient)) {
+                        let gradient = match total.remove(name) {
+                            Some(previous) => previous + gradient,
+                            None => gradient,
+                        };
+                        total.insert(name.clone(), gradient);
+                    }
                 }
             }
         }));
         value
     }
 
-    pub fn accumulate(&self, mut gradients: Gradients, total: &mut BTreeMap<String, Tensor<1>>) {
+    pub fn accumulate(&self, mut gradients: Gradients) {
         for binding in self
             .bindings
             .as_ref()
             .expect("training weights")
-            .borrow()
-            .iter()
+            .borrow_mut()
+            .iter_mut()
         {
-            binding(&mut gradients, total);
+            binding(GradientWork::Collect(&mut gradients));
         }
+    }
+
+    pub fn finish(&self) -> BTreeMap<String, Tensor<1>> {
+        let mut total = BTreeMap::new();
+        for binding in self
+            .bindings
+            .as_ref()
+            .expect("training weights")
+            .borrow_mut()
+            .iter_mut()
+        {
+            binding(GradientWork::Finish(&mut total));
+        }
+        total
     }
 }
 

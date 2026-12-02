@@ -43,11 +43,20 @@ impl Linear {
     }
 
     pub(crate) fn forward<const D: usize>(&self, input: Tensor<D>) -> Tensor<D> {
-        module::linear(
-            input.cast(self.dtype()),
-            self.weight.clone(),
-            self.bias.clone(),
-        )
+        let input = input.cast(self.dtype());
+        if D > 2 && self.dtype() == FloatDType::BF16 {
+            let mut output = input.dims();
+            let rows = output[..D - 1].iter().product::<usize>();
+            let features = output[D - 1];
+            output[D - 1] = self.weight.dims()[1];
+            return module::linear(
+                input.reshape([rows, features]),
+                self.weight.clone(),
+                self.bias.clone(),
+            )
+            .reshape(output);
+        }
+        module::linear(input, self.weight.clone(), self.bias.clone())
     }
 
     pub(crate) fn dtype(&self) -> FloatDType {

@@ -41,7 +41,9 @@ The `vae.training.steps` and `dit.training.steps` limits count all updates, incl
 
 Set `quiet = true` under `[vae.training]` or `[dit.training]` to hide routine terminal output. Training still writes the full run log, and errors still appear in the terminal.
 
-To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight sequential microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
+To train the DiT with a larger effective batch, set `dit.accumulation_steps`. For example, `dit.training.batch_size = 16` and `dit.accumulation_steps = 8` use eight logical microbatches for up to 128 expressions per optimizer update. Training limits, learning-rate schedules, saves, and validation count optimizer updates. Keep the same accumulation setting when resuming. The VAE takes one optimizer update per batch.
+
+For cached DiT training with zero symbol loss weight, `dit.microbatch_pack` controls how many logical microbatches share a forward and backward pass. The RX 9070 XT config groups four microbatches per pass (64 examples), with two passes per optimizer update. Packing preserves per-microbatch loss weighting and random draws and can be changed when resuming. Use one for devices with less VRAM.
 
 The checked-in config uses BF16 mixed precision, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
@@ -69,6 +71,8 @@ Mixed-precision training uses BF16 projections, convolutions, attention matmuls,
 The DiT can cache FP32 VAE latents and RelAST inputs in `latents-<hash>.sqlite` files in the run directory. The cache is built atomically. The prefetch worker follows the deterministic batch plan and uploads future batches on a separate GPU stream. `dit.pin_prefetched_batches` enables pinned host staging for those uploads. Set `dit.cache_latents = false` to encode with the VAE during training.
 
 Set `profile_every` to a positive update interval to log synchronized batch, forward, backward, and optimizer timings. Checkpoint saves and validation report their wall time separately.
+
+The checked-in config budgets 13 GiB of total AMDGPU VRAM. It subtracts current card usage and a 0.5 GiB reserve and applies the remaining budget through cgroup v2 `dmem.max`. Run training in a dedicated cgroup with `dmem` delegated, or with a sufficiently low limit already set. If the kernel limit is unavailable, training exits before loading weights. A separate monitor stops training at 12.5 GiB of total card usage as desktop usage changes. Resume from the last published checkpoint after a stop.
 
 ## Retrain DiT with direct structural conditioning
 
