@@ -14,59 +14,76 @@ max_tokens = 192
 point_spacing = 0.022
 
 [vae]
-accumulation_steps = 16
+accumulation_steps = 1
 training_precision = "bf16"
 prefetch_batches = 8
 
 [vae.training]
-run = "runs/vae-paper-z256"
-# 100 passes over the current 229,808-example training split at effective batch 128.
+run = "runs/vae-stroke-w384-z256"
+# About 100 passes over 229,808 examples at an effective batch of 128.
 steps = 179538
-batch_size = 8
+batch_size = 128
 seed = 42
 log_every = 25
-save_every = 1000
+save_every = 500
 validate_every = 1000
 validation_batches = 16
 
 [vae.model]
-paper_vae = true
-width = 256
+paper_vae = false
+width = 384
 latent = 256
-heads = 4
-layers = 3
-gmm_weight = 0.1
-pen_weight = 1.0
+heads = 6
+layers = 16
+
+coord_beta = 0.06
+tangent_beta = 0.02
+tangent_weight = 0.5
+pen_weight = 0.25
+pen_positive_weight = 3.0
 pen_focal_gamma = 2.0
-kl_weight = 0.000001
-kl_warmup = 0
-ctc_weight = 1.0
+kl_weight = 0.0001
+kl_warmup = 1000
+symbol_weight = 0.05
+relation_weight = 0.04
+depth_weight = 0.01
 
 [vae.optimizer]
-full_adamw = true
-adamw_lr = 0.00015
-adamw_beta2 = 0.999
-warmup_start_factor = 0.0
-dit_warmup_steps = 5000
-decay_steps = 179538
-min_lr_factor = 0.06666666666666667
+# Muon: hidden weight matrices
+muon_lr = 0.003
+muon_momentum = 0.95
+muon_weight_decay = 0.01
+muon_nesterov = true
+muon_bf16 = true
+muon_ns_steps = 5
+muon_ns_coefficients = [3.4445, -4.775, 2.0315]
+muon_epsilon = 1e-7
+
+warmup_start_factor = 0.1
+max_grad_norm = 1.0
+
+aux_lr = 0.0002
+warmup_steps = 200
+rmsprop_alpha = 0.99
+rmsprop_momentum = 0.9
+rmsprop_epsilon = 1e-8
 
 [dit]
-vae_checkpoint = "runs/vae-paper-z256/latest.safetensors"
-# Two 8-example microbatches per pass, 32 microbatches per update (256 examples).
+vae_checkpoint = "runs/vae-stroke-w384-z256/latest.safetensors"
+# Four 10-example microbatches per pass, eight passes per update (320 examples).
 accumulation_steps = 32
-microbatch_pack = 2
+microbatch_pack = 4
 hip_graph = false
 cache_latents = true
-prefetch_batches = 16
+prefetch_batches = 20
 pin_prefetched_batches = true
 latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [dit.training]
-run = "runs/dit-paper-w640-l16-z256"
+run = "runs/dit-paper-w384-l8-z256-stroke"
 steps = 700000
-batch_size = 8
+batch_size = 10
 seed = 42
 log_every = 25
 save_every = 500
@@ -75,10 +92,10 @@ validation_batches = 16
 
 [dit.model]
 paper_dit = true
-width = 640
+width = 384
 latent = 256
-heads = 10
-layers = 16
+heads = 6
+layers = 8
 diffusion_timesteps = 1000
 dit_rope = true
 condition_dropout = 0.1
@@ -99,7 +116,7 @@ end_step = 700000
 min_lr_factor = 0.01
 
 [evaluation]
-checkpoint = "runs/dit-paper-w640-l16-z256"
+checkpoint = "runs/dit-paper-w384-l8-z256-stroke"
 split = "valid"
 batch_size = 8
 seed = 2026

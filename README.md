@@ -4,7 +4,7 @@ Generate handwritten math from LaTeX as ordered pen trajectories. The Rust imple
 
 ## Train the DiffMath recipe
 
-From the repository root, train the fresh VAE first, then train the DiT with its frozen checkpoint.
+From the repository root, train the stroke VAE first, then train the DiT with its frozen checkpoint.
 
 ```sh
 export DIFFMATH_CONFIG=diffmath-paper.toml
@@ -13,11 +13,11 @@ nix run .#pipeline -- train_dit
 nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
 ```
 
-Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. This recipe uses independent checkpoints, 256 latent channels, and a 640-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, and clean-latent MSE. The DiT runs for 700,000 updates at an effective batch of 256, totaling 179.2 million example exposures. Cosine decay reaches `3e-6` on the final update. Two microbatches are packed per GPU pass to reduce peak VRAM use.
+Add `--resume` to continue an existing run. Both stages use the prepared MathWriting 2024 database and select only human-written `train` examples. The 384-wide VAE uses the stroke reconstruction objective, 256 latent channels, and one batch of 128 expressions per update for 179,538 updates.
 
-Both stages use BF16 model compute with FP32 losses and AdamW state. The VAE uses an effective batch of 128 and prefetches eight batches in pinned host memory. Set `[vae].training_precision` to `"fp32"` to use full FP32 compute for VAE training, including on resume.
+The 384-wide, 8-layer DiT uses the paper's ConvNeXt-V2 content encoder and clean-latent MSE. It runs for 700,000 updates at an effective batch of 320, totaling 224 million example exposures. Cosine decay reaches `3e-6` on the final update. Four microbatches are packed per GPU pass. The first DiT launch builds the latent cache from the new VAE checkpoint. DiT checkpoints also embed the frozen VAE.
 
-The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. It decodes the highest-weight coordinate mixture per point and estimates the sampling length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
+The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. Sampling estimates trajectory length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
 
 ## Train on the Radeon RX 9070 XT
 
