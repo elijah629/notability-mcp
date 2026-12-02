@@ -71,8 +71,8 @@ vae_checkpoint = "runs/vae-stroke-w512-l16-z192/latest.safetensors"
 accumulation_steps = 8
 # Group two 16-example microbatches into each GPU pass.
 microbatch_pack = 2
-# Replay repeated packed shapes on the ROCm device.
-hip_graph = true
+# Eager execution baseline: graph capture and padding reduced measured throughput.
+hip_graph = false
 symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
@@ -91,8 +91,10 @@ save_every = 500
 validate_every = 1000
 validation_batches = 16
 quiet = false
-# Set to a positive update interval to enable synchronized phase timings.
-profile_every = 0
+# Collect coarse synchronized timings every fifth update.
+profile_every = 5
+# Intrusive per-operation timings, sampled less often to limit overhead.
+profile_detail_every = 25
 
 [dit.model]
 width = 512
