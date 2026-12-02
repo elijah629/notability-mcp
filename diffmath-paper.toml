@@ -1,5 +1,5 @@
 [runtime]
-precision = "fp32"
+precision = "bf16"
 fast_fp32_matmul = false
 memory_efficient_attention = false
 
@@ -53,8 +53,8 @@ min_lr_factor = 0.06666666666666667
 
 [dit]
 vae_checkpoint = "runs/vae-paper-z256/latest.safetensors"
-# 4 examples per microbatch * 256 microbatches = 1,024 examples per update.
-accumulation_steps = 256
+# 4 examples per microbatch * 64 microbatches = 256 examples per update.
+accumulation_steps = 64
 microbatch_pack = 4
 hip_graph = false
 cache_latents = true
@@ -64,8 +64,8 @@ latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [dit.training]
-run = "runs/dit-paper-w768-l16-z256"
-steps = 220000
+run = "runs/dit-paper-w640-l16-z256"
+steps = 200000
 batch_size = 4
 seed = 42
 log_every = 25
@@ -75,9 +75,9 @@ validation_batches = 16
 
 [dit.model]
 paper_dit = true
-width = 768
+width = 640
 latent = 256
-heads = 12
+heads = 10
 layers = 16
 diffusion_timesteps = 1000
 dit_rope = true
@@ -90,11 +90,11 @@ adamw_lr = 0.0003
 adamw_beta2 = 0.999
 warmup_start_factor = 0.0
 dit_warmup_steps = 20000
-decay_steps = 220000
+decay_steps = 200000
 min_lr_factor = 0.01
 
 [evaluation]
-checkpoint = "runs/dit-paper-w768-l16-z256"
+checkpoint = "runs/dit-paper-w640-l16-z256"
 split = "valid"
 batch_size = 8
 seed = 2026

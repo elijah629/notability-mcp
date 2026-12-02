@@ -2,7 +2,7 @@
 
 Generate handwritten math from LaTeX as ordered pen trajectories. The Rust implementation ports the RelAST, MathVAE, and MathDiT pipeline from the original implementation of the [DiffMath paper](https://arxiv.org/pdf/2606.19939). It trains on [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting).
 
-## Train the paper-scale recipe
+## Train the DiffMath recipe
 
 From the repository root, train the fresh VAE first, then train the DiT with its frozen checkpoint.
 
@@ -13,9 +13,9 @@ nix run .#pipeline -- train_dit
 nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
 ```
 
-Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. The paper-scale recipe uses an independent VAE and DiT checkpoint, 256 latent channels, and a 768-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, clean-latent MSE, and FP32 AdamW. It uses accumulated effective batches of 128 for the VAE and 1,024 for the DiT. DiT microbatches are packed four per GPU pass.
+Add `--resume` to either training command once that stage has saved a checkpoint. The two recipes use the same prepared MathWriting 2024 database and select only human-written `train` examples. This recipe uses independent checkpoints, 256 latent channels, and a 640-wide, 16-layer DiT. It follows Appendix A.2–B.1 for the GMM pen decoder, interleaved relation/symbol CTC, ConvNeXt-V2 content encoder, and clean-latent MSE. It uses the main paper's DiT budget of 200,000 updates at an effective batch of 256, with four microbatches packed per GPU pass.
 
-VAE training uses BF16 model compute with FP32 losses and AdamW state. It prefetches eight batches in pinned host memory. Set `[vae].training_precision` to `"fp32"` to use full FP32 compute, including on resume.
+Both stages use BF16 model compute with FP32 losses and AdamW state. The VAE uses an effective batch of 128 and prefetches eight batches in pinned host memory. Set `[vae].training_precision` to `"fp32"` to use full FP32 compute for VAE training, including on resume.
 
 The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. It decodes the highest-weight coordinate mixture per point and estimates the sampling length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
 
