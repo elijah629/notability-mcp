@@ -36,6 +36,9 @@ use crate::{
 
 const VERSION: usize = 1;
 
+mod passes;
+mod update;
+
 #[cfg(test)]
 mod tests;
 
@@ -920,6 +923,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     let mut saved_step = manifest.step;
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
+    log.line(format_args!("DiT execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {
@@ -1049,26 +1053,13 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 else {
                     unreachable!("packed training requires a DiT model");
                 };
-                let (total, diffusion, length_nll) =
-                    dit_model.grouped_loss(&inputs, &table, &groups, rows);
-                (
-                    Loss {
-                        total,
-                        metrics: vec![("diffusion", diffusion), ("length_nll", length_nll)],
-                    },
-                    1.,
-                )
+                (passes::forward_packed(dit_model, &inputs, &table, &groups, rows), 1.)
             };
             at = profile_boundary(profile, &device, at, &mut elapsed[1])?;
             if report {
                 metrics.add(&loss, weight);
             }
-            let grads_for_batch = if weight == 1. {
-                loss.total.backward()
-            } else {
-                (loss.total * weight).backward()
-            };
-            compute.accumulate(grads_for_batch);
+            passes::backward(&compute, loss, weight);
             if !gradients.is_empty() {
                 merge_gradients(&mut gradients, compute.finish());
             }
@@ -1082,40 +1073,13 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         };
         drop(net);
         drop(compute);
-        let norm = Optimizer::gradient_norm(&grads)?;
-        let clip = optimizer.clip_factor(norm.clone());
-        let mut read = Transaction::default().register(norm);
-        if let Some(values) = metrics.values.take() {
-            read = read.register(values);
-        }
-        // Poll once to submit the read, then queue the optimizer while the GPU
-        // finishes backward and transfers the scalar. If validation fails,
-        // return before advancing the step or publishing a checkpoint.
-        let mut read = std::pin::pin!(read.execute_async());
-        let mut data = burn_std::future::block_on(async {
-            let ready = match poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await {
-                Poll::Ready(data) => Some(data?),
-                Poll::Pending => None,
-            };
-            optimizer.step(&weights, grads, clip, step, graph.fixed_weights())?;
-            match ready {
-                Some(data) => Ok::<_, anyhow::Error>(data),
-                None => Ok(read.await?),
-            }
-        })?
-        .into_iter();
-        let norm = data
-            .next()
-            .context("missing gradient norm")?
-            .as_slice::<f32>()?[0] as f64;
-        ensure!(
-            norm.is_finite(),
-            "non-finite gradient norm at step {update}"
-        );
+        let (norm, metric_data) = update::apply(
+            &mut optimizer, &weights, grads, &mut metrics, step, update, graph.fixed_weights(),
+        )?;
         profile_boundary(profile, &device, at, &mut elapsed[3])?;
         manifest.step = update;
         examples += rows;
-        if let Some(values) = data.next() {
+        if let Some(values) = metric_data {
             let report = metrics.format(values, 1.)?;
             log.line(format_args!(
                 "step {:>8}  {:>7.1} expr/s  {report}  grad {norm:.5}",
@@ -1129,6 +1093,9 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
             let [batch, forward, backward, optimizer] = elapsed;
             let total: f64 = elapsed.into_iter().sum();
             log.line(format_args!("profile step {update} (ms, synchronized)  total {total:.2}  rows {rows}  microbatches {accumulation_steps}  pack {pack}  batch_wait {batch:.2}  forward {forward:.2}  backward {backward:.2}  optimizer {optimizer:.2}"))?;
+        }
+        if hip_graph && (update.is_multiple_of(100) || update == 1) {
+            graph.report(log)?;
         }
         if update.is_multiple_of(training.save_every) {
             save(

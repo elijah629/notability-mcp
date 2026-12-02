@@ -161,6 +161,10 @@ pub struct PackedReplay {
     candidate: Option<Shape>,
     consecutive: usize,
     rejected: bool,
+    attempts: usize,
+    hits: usize,
+    shape_changes: usize,
+    captures: usize,
 }
 
 pub struct Model<'a, 'w> {
@@ -172,6 +176,14 @@ pub struct Model<'a, 'w> {
 }
 
 impl PackedReplay {
+    pub fn report(&self, log: &mut RunLog) -> Result<()> {
+        log.line(format_args!(
+            "HIP graph stats: attempts {} replays {} captures {} shape changes {} rejected {}",
+            self.attempts, self.hits, self.captures, self.shape_changes, self.rejected
+        ))?;
+        Ok(())
+    }
+
     pub fn fixed_weights(&self) -> Option<&FixedWeights> {
         self.capture.as_ref().map(|capture| &capture.weights)
     }
@@ -197,6 +209,7 @@ impl PackedReplay {
     where
         T: Send + 'static,
     {
+        self.attempts += 1;
         if self.rejected {
             return Ok(None);
         }
@@ -219,6 +232,7 @@ impl PackedReplay {
             if self.candidate.as_ref() != Some(&shape) {
                 // A captured workspace cannot be evicted by CubeCL while its
                 // graph lives. Release it before computing a different shape.
+                self.shape_changes += 1;
                 self.discard();
                 self.candidate = Some(shape);
             }
@@ -291,7 +305,9 @@ impl PackedReplay {
             log.line(format_args!("HIP replay failed, using eager DiT: {error}"))?;
             return Ok(None);
         }
+        self.hits += 1;
         if first_replay {
+            self.captures += 1;
             log.line(format_args!(
                 "HIP graph replay active for packed DiT {:?}, tree tokens {}",
                 inputs.clean.dims(),
