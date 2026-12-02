@@ -76,7 +76,8 @@ hip_graph = false
 symbol_weight = 0.0
 # Build the FP32 frozen-VAE cache on first use and prefetch cached batches.
 cache_latents = true
-prefetch_batches = 1
+# Queue one complete effective batch to avoid starving four-way packs.
+prefetch_batches = 8
 pin_prefetched_batches = true
 latent_stats_batches = 64
 latent_std_floor = 0.05
@@ -86,14 +87,13 @@ run = "runs/dit-relast-rope-w512-l16-b128"
 steps = 0
 batch_size = 16
 seed = 42
-log_every = 5
+log_every = 25
 save_every = 500
 validate_every = 1000
 validation_batches = 16
 quiet = false
-# Sample synchronized phase timings sparsely to limit measurement overhead.
-profile_every = 20
-# Detailed timings collected; disable intrusive operator-level synchronization.
+# Disable diagnostic synchronization during unattended training.
+profile_every = 0
 profile_detail_every = 0
 
 [dit.model]
