@@ -1,6 +1,6 @@
 {
   description = "DiffMath handwriting training with Burn and CubeCL on ROCm";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/6510408d147d8c5e6d76043e899e9251756f6a75";
+  inputs.nixpkgs.url = "tarball+https://releases.nixos.org/nixos/unstable/nixos-27.05pre1132319.e713fda5ec9f/nixexprs.tar.zst";
 
   outputs = { nixpkgs, ... }:
     let
