@@ -192,6 +192,7 @@ fn validate_splits(splits: &[String], allowed: &[&str]) -> Result<()> {
 #[serde(default, deny_unknown_fields)]
 pub struct Dit {
     pub training: Training,
+    pub sampling: DitSampling,
     pub model: ModelConfig,
     pub optimizer: OptimizerConfig,
     pub vae_checkpoint: Option<PathBuf>,
@@ -209,6 +210,7 @@ impl Default for Dit {
     fn default() -> Self {
         Self {
             training: Training::default(),
+            sampling: DitSampling::default(),
             model: ModelConfig::default(),
             optimizer: OptimizerConfig::default(),
             vae_checkpoint: None,
@@ -259,6 +261,55 @@ impl Dit {
             self.latent_std_floor.is_finite() && self.latent_std_floor > 0.0,
             "dit.latent_std_floor must be finite and positive"
         );
+        self.sampling.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DitSampling {
+    pub every: usize,
+    pub expressions: Vec<String>,
+    pub seed: u64,
+    pub steps: i64,
+    pub guidance: Vec<f64>,
+}
+
+impl Default for DitSampling {
+    fn default() -> Self {
+        Self {
+            every: 0,
+            expressions: Vec::new(),
+            seed: 2026,
+            steps: 64,
+            guidance: vec![2.0],
+        }
+    }
+}
+
+impl DitSampling {
+    fn validate(&self) -> Result<()> {
+        if self.every == 0 {
+            return Ok(());
+        }
+        ensure!(
+            !self.expressions.is_empty(),
+            "dit.sampling.expressions is empty"
+        );
+        ensure!(self.steps > 0, "dit.sampling.steps must be positive");
+        ensure!(
+            !self.guidance.is_empty()
+                && self
+                    .guidance
+                    .iter()
+                    .all(|scale| scale.is_finite() && *scale > 0.),
+            "dit.sampling.guidance must contain positive finite values"
+        );
+        for expression in &self.expressions {
+            crate::relast::parse(expression)
+                .with_context(|| format!("invalid dit.sampling expression {expression:?}"))?;
+        }
         Ok(())
     }
 }

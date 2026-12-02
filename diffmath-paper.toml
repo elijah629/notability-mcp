@@ -81,7 +81,7 @@ latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [dit.training]
-run = "runs/dit-paper-w384-l8-z256-stroke"
+run = "runs/dit-paper-w384-l10-z256-stroke"
 steps = 700000
 batch_size = 10
 seed = 42
@@ -90,12 +90,19 @@ save_every = 500
 validate_every = 1000
 validation_batches = 16
 
+[dit.sampling]
+every = 10000
+seed = 2026
+steps = 64
+guidance = [1.5, 2.0, 3.0]
+expressions = ['8(x-2)+2(x^{2})', '3(x+1)=3x+3', 'x^{2}-5x+6=0', '2(3x-4)=6x-8']
+
 [dit.model]
 paper_dit = true
 width = 384
 latent = 256
 heads = 6
-layers = 8
+layers = 10
 diffusion_timesteps = 1000
 dit_rope = true
 condition_dropout = 0.1
@@ -116,7 +123,7 @@ end_step = 700000
 min_lr_factor = 0.01
 
 [evaluation]
-checkpoint = "runs/dit-paper-w384-l8-z256-stroke"
+checkpoint = "runs/dit-paper-w384-l10-z256-stroke"
 split = "valid"
 batch_size = 8
 seed = 2026

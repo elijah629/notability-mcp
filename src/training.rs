@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
     checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
-    config::{Config, Stage},
+    config::{Config, DitSampling, Stage},
     corpus::{self, BatchSource, InkBatch},
     hip_graph::{self, PackedReplay},
     model::{
@@ -1100,7 +1100,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         if hip_graph && (update.is_multiple_of(100) || update == 1) {
             graph.report(log)?;
         }
-        if update.is_multiple_of(training.save_every) {
+        let sample_due = stage == Stage::Dit
+            && dit.sampling.every != 0
+            && update.is_multiple_of(dit.sampling.every)
+            && !STOP.load(Ordering::Relaxed);
+        if update.is_multiple_of(training.save_every) || sample_due {
             save(
                 &latest,
                 &manifest,
@@ -1138,6 +1142,31 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
                 "valid {update:>7}  {metrics}  validation_ms {:.1}",
                 at.elapsed().as_secs_f64() * 1000.
             ))?;
+        }
+        if sample_due
+            && !STOP.load(Ordering::Relaxed)
+            && let Some(frozen) = &frozen
+        {
+            graph.discard();
+            let result = (|| {
+                let compute = ModelWeights::new(&weights, false, gpu.bf16);
+                let Net::Dit(model) = Net::load(&compute, &manifest, &gpu.device)? else {
+                    unreachable!()
+                };
+                let frozen = frozen.inference(&manifest, &gpu.device)?;
+                sample_progress(
+                    run,
+                    &dit.sampling,
+                    &manifest,
+                    &model,
+                    &frozen,
+                    &gpu.device,
+                    log,
+                )
+            })();
+            if let Err(error) = result {
+                log.line(format_args!("samples {update:>7}  failed: {error:#}"))?;
+            }
         }
     }
     if manifest.step != saved_step {
@@ -1319,18 +1348,44 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
         "sampling requires a trained DiT checkpoint"
     );
     ensure!(
-        rows.len() <= saved.max_tokens,
-        "expression exceeds the {} node limit",
-        saved.max_tokens
-    );
-    ensure!(
         request
             .points
             .is_none_or(|count| count as usize <= saved.max_points),
         "--points must be between 1 and {}",
         saved.max_points
     );
-    let vocab: HashMap<_, _> = saved.tokens.iter().cloned().zip(0_i64..).collect();
+    let vocab = saved.tokens.iter().cloned().zip(0_i64..).collect();
+    let prompt = sample_prompt(latex, &rows, &vocab, saved.max_tokens)?;
+    let gpu = runtime::rocm(&cfg.runtime)?;
+    let device = &gpu.device;
+    let weights = Parameters::new(Some(&archive), "model", device);
+    let Net::Dit(dit) = Net::load(&ModelWeights::new(&weights, false, false), &saved, device)?
+    else {
+        unreachable!()
+    };
+    let frozen = FrozenVae::load(&archive, &saved, device, None)?;
+    let (strokes, seed) =
+        render_sample(&prompt, request, svg, saved.max_points, &dit, &frozen, device)?;
+    println!("Saved {strokes} strokes to {}  seed {seed}", svg.display());
+    Ok(())
+}
+
+struct SamplePrompt<'a> {
+    latex: &'a str,
+    tree: Vec<i64>,
+    count: f32,
+}
+
+fn sample_prompt<'a>(
+    latex: &'a str,
+    rows: &[relast::Row],
+    vocab: &HashMap<String, i64>,
+    max_tokens: usize,
+) -> Result<SamplePrompt<'a>> {
+    ensure!(
+        rows.len() <= max_tokens,
+        "expression exceeds the {max_tokens} node limit"
+    );
     let mut unknown: Vec<_> = rows
         .iter()
         .map(|row| row.0.as_str())
@@ -1343,33 +1398,39 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
         "symbols outside the training vocabulary: {}",
         unknown.join(", ")
     );
-    let gpu = runtime::rocm(&cfg.runtime)?;
-    let device = &gpu.device;
-    let weights = Parameters::new(Some(&archive), "model", device);
-    let Net::Dit(dit) = Net::load(&ModelWeights::new(&weights, false, false), &saved, device)?
-    else {
-        unreachable!()
-    };
-    let frozen = FrozenVae::load(&archive, &saved, device, None)?;
+    Ok(SamplePrompt {
+        latex,
+        tree: relast::encode(rows, vocab),
+        count: relast::symbol_count(rows) as f32,
+    })
+}
+
+fn render_sample(
+    prompt: &SamplePrompt<'_>,
+    request: &SampleRequest,
+    svg: &Path,
+    max_points: usize,
+    dit: &MathDit,
+    frozen: &FrozenVae<'_>,
+    device: &Device,
+) -> Result<(usize, u64)> {
     let tree = Tensor::from_data(
-        TensorData::new(relast::encode(&rows, &vocab), [1, rows.len(), 4]),
+        TensorData::new(prompt.tree.clone(), [1, prompt.tree.len() / 4, 4]),
         device,
     );
-    let count = Tensor::from_data(
-        TensorData::new(vec![relast::symbol_count(&rows) as f32], [1]),
-        device,
-    );
+    let count = Tensor::from_data(TensorData::new(vec![prompt.count], [1]), device);
     let seed = request.seed.unwrap_or_else(rand::random);
     device.seed(seed);
     let options = SampleOptions {
-        max_points: saved.max_points,
+        max_points,
         steps: request.steps as usize,
         points: request.points.map(|points| points as usize),
         guidance: request.guidance,
         length_variation: request.length_variation,
     };
     let (latent, valid, points) = dit.generate(tree, count, &options)?;
-    let latent = latent * frozen.std.unsqueeze::<3>() + frozen.mean.unsqueeze::<3>();
+    let latent =
+        latent * frozen.std.clone().unsqueeze::<3>() + frozen.mean.clone().unsqueeze::<3>();
     let ink = frozen
         .model
         .decode(latent, valid)
@@ -1390,11 +1451,65 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
             raw: request.json.as_deref(),
             threshold: request.pen_threshold,
             seed,
-            latex,
+            latex: prompt.latex,
             padding: request.padding,
             pen_width: request.pen_width,
         },
     )?;
-    println!("Saved {strokes} strokes to {}  seed {seed}", svg.display());
-    Ok(())
+    Ok((strokes, seed))
+}
+
+fn sample_progress(
+    run: &Path,
+    config: &DitSampling,
+    manifest: &Manifest,
+    dit: &MathDit,
+    frozen: &FrozenVae<'_>,
+    device: &Device,
+    log: &mut RunLog,
+) -> Result<()> {
+    let step = manifest.step;
+    let directory = run.join("samples").join(format!("step-{step:07}"));
+    let vocab = manifest.tokens.iter().cloned().zip(0_i64..).collect();
+    let start = Instant::now();
+    let mut saved = 0;
+    for (index, latex) in config.expressions.iter().enumerate() {
+        let prompt = relast::parse(latex)
+            .and_then(|rows| sample_prompt(latex, &rows, &vocab, manifest.max_tokens));
+        let prompt = match prompt {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                log.line(format_args!("samples {step:>7}  {latex:?}: {error:#}"))?;
+                continue;
+            }
+        };
+        for &guidance in &config.guidance {
+            if STOP.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let svg = directory.join(format!("{:02}-guidance-{guidance}.svg", index + 1));
+            if svg.exists() {
+                continue;
+            }
+            let request = SampleRequest {
+                seed: Some(config.seed),
+                steps: config.steps,
+                guidance,
+                length_variation: 0.,
+                ..SampleRequest::default()
+            };
+            match render_sample(&prompt, &request, &svg, manifest.max_points, dit, frozen, device) {
+                Ok(_) => saved += 1,
+                Err(error) => log.line(format_args!(
+                    "samples {step:>7}  {}: {error:#}",
+                    svg.display()
+                ))?,
+            }
+        }
+    }
+    log.line(format_args!(
+        "samples {step:>7}  saved {saved} to {}  sample_ms {:.1}",
+        directory.display(),
+        start.elapsed().as_secs_f64() * 1000.
+    ))
 }

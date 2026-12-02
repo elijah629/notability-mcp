@@ -15,7 +15,9 @@ nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
 
 Add `--resume` to continue an existing run. Both stages use the prepared MathWriting 2024 database and select only human-written `train` examples. The 384-wide VAE uses the stroke reconstruction objective, 256 latent channels, and one batch of 128 expressions per update for 179,538 updates.
 
-The 384-wide, 8-layer DiT uses the paper's ConvNeXt-V2 content encoder and clean-latent MSE. It runs for 700,000 updates at an effective batch of 320, totaling 224 million example exposures. Cosine decay reaches `3e-6` on the final update. Four microbatches are packed per GPU pass. The first DiT launch builds the latent cache from the new VAE checkpoint. DiT checkpoints also embed the frozen VAE.
+The 384-wide, 10-layer DiT uses the paper's ConvNeXt-V2 content encoder and clean-latent MSE. It runs for 700,000 updates at an effective batch of 320, totaling 224 million example exposures. Cosine decay reaches `3e-6` on the final update. Four microbatches are packed per GPU pass. The first DiT launch builds the latent cache from the new VAE checkpoint. DiT checkpoints also embed the frozen VAE.
+
+The DiT saves a comparison set every 10,000 updates under `runs/dit-paper-w384-l10-z256-stroke/samples/step-<update>/`. Match SVG filenames across steps to compare the same formula and guidance scale with the same seed and point budget. The SVG title contains the input formula. Set `dit.sampling.every = 0` to disable the set, or edit `[dit.sampling]` to change its interval, expressions, seed, sampling steps, or guidance scales.
 
 The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. Sampling estimates trajectory length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
 
@@ -51,7 +53,7 @@ nix run .#pipeline -- train_dit --resume
 nix run .#pipeline -- train_vae --resume
 ```
 
-Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.safetensors` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the configured DiT log with `tail -f runs/dit-relast-rope-w512-l16-b128/train.log`.
+Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.safetensors` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the paper recipe's DiT log with `tail -f runs/dit-paper-w384-l10-z256-stroke/train.log`.
 
 The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size.
 

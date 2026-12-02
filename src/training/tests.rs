@@ -2,6 +2,78 @@ use super::*;
 use crate::config::{Precision, Runtime};
 use burn::tensor::DType;
 
+#[test]
+fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
+    let cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-paper.toml"))?;
+    cfg.dit.validate()?;
+    let device = &Device::ndarray();
+    let config = DitSampling {
+        every: 10,
+        expressions: vec!["x-2".into()],
+        steps: 2,
+        guidance: vec![1.5, 2.0],
+        ..DitSampling::default()
+    };
+    let tokens = ["<pad>", "<unk>", "x", "-", "2"].map(str::to_owned).to_vec();
+    let model = ModelConfig {
+        paper_dit: true,
+        width: 32,
+        latent: 8,
+        heads: 2,
+        layers: 1,
+        dit_rope: true,
+        ..ModelConfig::default()
+    };
+    let mut manifest = Manifest {
+        version: VERSION,
+        stage: Stage::Dit,
+        step: config.every,
+        corpus: "fixture".into(),
+        max_points: 16,
+        max_tokens: 8,
+        tokens: tokens.clone(),
+        model: model.clone(),
+        optimizer: OptimizerConfig::default(),
+        dit_adamw: true,
+        vae: None,
+        selection: DataSelection {
+            splits: vec!["train".into()],
+            fraction: 1.,
+            max_examples: None,
+            seed: 42,
+        },
+        batch_size: 1,
+        accumulation_steps: 1,
+    };
+    let weights = Parameters::new(None, "model", device);
+    let dit = MathDit::load(&ModelWeights::new(&weights, false, false), &model, tokens.len(), device)?;
+    let weights = Parameters::new(None, "vae", device);
+    let frozen = FrozenVae {
+        model: MathVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &model,
+            tokens.len(),
+            device,
+        )?,
+        weights,
+        mean: Tensor::zeros([8], device),
+        std: Tensor::ones([8], device),
+    };
+    let run = tempfile::tempdir()?;
+    let mut log = RunLog::open(run.path(), true)?;
+    for step in [config.every, config.every, 2 * config.every] {
+        manifest.step = step;
+        sample_progress(run.path(), &config, &manifest, &dit, &frozen, device, &mut log)?;
+        let directory = run.path().join(format!("samples/step-{step:07}"));
+        assert_eq!(fs::read_dir(&directory)?.count(), 2);
+        for name in ["01-guidance-1.5.svg", "01-guidance-2.svg"] {
+            let svg = fs::read_to_string(directory.join(name))?;
+            assert!(svg.contains("<title>x-2</title>"));
+        }
+    }
+    Ok(())
+}
+
 fn check_gradients(
     master: &Parameters<'_>,
     gradients: &BTreeMap<String, Tensor<1>>,
