@@ -65,7 +65,8 @@ latent_std_floor = 0.05
 
 [dit.training]
 run = "runs/dit-paper-w640-l16-z256"
-steps = 200000
+# Run until interrupted. The optimizer schedule still reaches its floor at 200k.
+steps = 0
 batch_size = 8
 seed = 42
 log_every = 25
