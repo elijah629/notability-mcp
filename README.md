@@ -1,6 +1,6 @@
-## ReLaST v2 and vocabulary selection
+## ReLaST and vocabulary selection
 
-The default parser now expands named functions such as `\sin`, `\log`, and `\lim` into handwritten letters, canonicalizes equivalent glyphs, preserves distinct script/double-struck wrappers, handles text wrappers, and keeps enclosures structurally distinct. Relation IDs and graph tensor layout are unchanged. Native dataset imports and union caches use new content keys; existing cached corpora/checkpoints are left intact. There is no parser opt-in. Sampling an older DiT uses the new parser and warns about compatibility; train a fresh DiT for the new representation.
+The default parser preserves escaped currency symbols, expands named functions such as `\sin`, `\log`, and `\lim` into handwritten letters, canonicalizes equivalent glyphs, preserves distinct script/double-struck wrappers, handles text wrappers, and keeps enclosures structurally distinct. Relation IDs and graph tensor layout are unchanged. Native dataset imports and union caches use new content keys; existing cached corpora/checkpoints are left intact. There is no parser opt-in. Sampling an older DiT uses the new parser and warns about compatibility; train a fresh DiT for the new representation.
 
 Export the observed training tokens as a JSON array, edit that file to keep only desired tokens, then preview or train:
 
@@ -273,3 +273,5 @@ Evaluation reports held-out VAE losses or DiT denoising and length losses accord
 The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM.
 
 Interactive terminal output uses ANSI colors and formatted sections; `train.log`, redirected logs and JSON remain plain. Set `NO_COLOR=1` to disable color, or `CLICOLOR_FORCE=1` to force it.
+
+The repository's `vocab.json` contains the selected mathematics and handwriting allowlist. Pass `--vocab vocab.json` to select it for training or inspection. Functions are expanded into letters and grouping syntax is represented structurally rather than as standalone vocabulary entries.

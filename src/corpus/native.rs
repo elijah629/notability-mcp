@@ -4,7 +4,7 @@ use crate::config::Data;
 use rayon::prelude::*;
 use std::{io::BufRead, path::PathBuf, time::Instant};
 
-const FORMAT: &str = "native-human-v2-relast";
+const FORMAT: &str = "native-human-v3-relast";
 const CHUNK: usize = 256;
 const CREATE: &str = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
     CREATE TABLE ink(id INTEGER PRIMARY KEY, sample TEXT NOT NULL UNIQUE,

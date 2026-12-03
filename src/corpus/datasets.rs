@@ -31,7 +31,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
     ensure!(names.windows(2).all(|w| w[0] != w[1]), "duplicate dataset");
     let mut inputs = Vec::new();
     let mut key = Sha256::new();
-    key.update(serde_json::to_vec(&("union-v4-relast", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
+    key.update(serde_json::to_vec(&("union-v5-relast", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
     let allowed = load_allowlist(data)?;
     if let Some(allowed) = &allowed { key.update(b"vocab-allowlist-v1"); key.update(serde_json::to_vec(allowed)?); }
     for name in &names {
