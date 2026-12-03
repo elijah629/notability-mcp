@@ -3,10 +3,11 @@
 MathWriting is human-only: synthetic inks are excluded, including when reading previously converted archives. All real records, including isolated symbols and former official train/validation/test splits, are pooled. Rust independently partitions the union by trajectory hash (approximately 90/5/5). Reconvert MathWriting to recover isolated symbols excluded by earlier converters. These new splits are not official benchmarks, and a resumed model may already have seen some newly held-out ink. To expand an existing base run without restarting:
 
 ```sh
-nix develop -c cargo run --release --locked -- train vae --resume runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt --migrate-data --steps 150000
+nix develop -c cargo run --release --locked -- model vae migrate runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt
+nix develop -c cargo run --release --locked -- model vae resume runs/vae-stroke-w512-l16-z192 --steps 150000
 ```
 
-Migration preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
+Migration is CPU-only and changes only the checkpoint manifest, not any training tensors or step counter. It preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. Resume is a separate operation. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
 
 
 Import all archives directly with the Rust CLI (CPU-only, parallel preprocessing):
@@ -21,18 +22,18 @@ All prepared data live alongside their source archives (`data/mathwriting/`, `da
 
 ```sh
 # Fresh base training; the run path is printed at startup.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt
+nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt
 # Branch from existing weights into a distinct, automatically named output.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt --from runs/vae-stroke-w512-l16-z192 --steps 25000 --lr-scale 0.1
+nix develop -c cargo run --release --locked -- model vae fine_tune runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt --steps 25000 --lr-scale 0.1
 # Resume the printed run, using the same data selection.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt --resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
+nix develop -c cargo run --release --locked -- model vae resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
 # Fresh DiT with an explicit trained VAE.
-nix develop -c cargo run --release --locked -- train dit --sets mathwriting,crohme23,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
+nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
 # Prepare or inspect without a GPU.
 nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme23,hwrt
 ```
 
-Use the same train command with --from for DiT fine-tuning. Branching loads model weights and inherited architecture/vocabulary but resets optimizer state and update count; it never writes to the source run. A VAE branch maps new symbols to its existing unknown token; a DiT branch rejects training labels outside its fixed vocabulary. Train a new DiT if a larger vocabulary is required. Resume preserves the original corpus fingerprint, vocabulary, optimizer, and training state. You can omit --sets on resume to locate the original cached union (or use the original configured MathWriting database). Legacy fresh commands now also generate names; prefer the unified command and explicit --resume RUN.
+Use `model dit fine_tune CHECKPOINT --sets ...` for DiT fine-tuning. `model <vae|dit> status RUN` inspects a checkpoint. Legacy commands remain accepted. Branching loads model weights and inherited architecture/vocabulary but resets optimizer state and update count; it never writes to the source run. A VAE branch maps new symbols to its existing unknown token; a DiT branch rejects training labels outside its fixed vocabulary. Train a new DiT if a larger vocabulary is required. Resume preserves the original corpus fingerprint, vocabulary, optimizer, and training state. You can omit --sets on resume to locate the original cached union (or use the original configured MathWriting database). Legacy fresh commands now also generate names; prefer the unified command and explicit --resume RUN.
 
 For evaluation set [evaluation].checkpoint to the run to evaluate, then use evaluate --sets with its original selection. For sampling use sample --checkpoint with the desired DiT.
 

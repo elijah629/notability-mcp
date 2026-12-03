@@ -524,6 +524,26 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     assert_eq!(original_manifest.step, 1);
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into(), "new".into()])?;
     cfg.vae.training.steps = Some(2);
+    // Independent migration must preserve every non-manifest tensor byte.
+    migrate(&cfg, Stage::Vae, &run, &["old".into(), "new".into()])?;
+    let migrated = Archive::open(&run)?;
+    let migrated_tensors = migrated.tensors()?;
+    let migrated_manifest = decode(&migrated_tensors)?;
+    assert_eq!(migrated_manifest.step, 1);
+    assert_eq!(migrated_manifest.migrations.len(), 1);
+    for (name, tensor) in original_tensors.tensors() {
+        if name != "manifest" {
+            let other = migrated_tensors.tensor(&name)?;
+            assert_eq!(tensor.dtype(), other.dtype());
+            assert_eq!(tensor.shape(), other.shape());
+            assert_eq!(tensor.data(), other.data(), "{name}");
+        }
+    }
+    // Repeating the command is idempotent.
+    migrate(&cfg, Stage::Vae, &run, &["new".into(), "old".into()])?;
+    // Restore the base for the existing legacy combined-migration regression.
+    fs::remove_file(run.join(LATEST))?;
+    fs::hard_link(run.join("before-data-migration-1-1.safetensors"), run.join(LATEST))?;
     let error = train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("must reject before device"));
     assert!(error.unwrap_err().to_string().contains("--migrate-data"));
     cfg.data.migrate_data = true;

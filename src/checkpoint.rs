@@ -104,6 +104,24 @@ pub fn save(path: &Path, entries: Vec<(String, Entry)>) -> Result<()> {
     Ok(())
 }
 
+/// Replace only the manifest, preserving all model and optimizer tensor bytes.
+pub fn replace_manifest(path: &Path, archive: &SafeTensors<'_>, manifest: &[u8]) -> Result<()> {
+    let directory = path.parent().context("checkpoint has no parent directory")?;
+    let temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let mut views = archive.tensors();
+    ensure!(views.iter().any(|(name, _)| name == "manifest"), "missing manifest");
+    for (name, view) in &mut views {
+        if name == "manifest" {
+            *view = TensorView::new(Dtype::U8, vec![manifest.len()], manifest)?;
+        }
+    }
+    safetensors::tensor::serialize_to_file(views, None, temporary.path())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).with_context(|| format!("publish {}", path.display()))?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 pub fn float<const D: usize>(
     archive: &SafeTensors<'_>,
     name: &str,

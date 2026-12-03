@@ -664,14 +664,79 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
         .context("checkpoint corpus is not cached; provide its original --sets or restore the legacy database")?;
     let meta = corpus::metadata(&path)?;
     ensure!(meta.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
-    ensure!(!meta.datasets.is_empty() || !meta.archive.split(',').any(|name| name == "mathwriting"), "old MathWriting union may contain synthetic ink; resume with --sets mathwriting,... --migrate-data to use human-only data");
+    ensure!(!meta.datasets.is_empty() || !meta.archive.split(',').any(|name| name == "mathwriting"), "old MathWriting union may contain synthetic ink; use model <vae|dit> migrate RUN --sets mathwriting,... to use human-only data");
     Ok(Some(path))
+}
+
+/// Migrate a base checkpoint independently of training. The checkpoint manifest
+/// is the only tensor changed; model weights and optimizer state remain byte-exact.
+pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Result<()> {
+    ensure!(run.is_dir(), "migration requires an existing run directory");
+    ensure!(!sets.is_empty(), "migration requires --sets");
+    let _lock = run_lock(run)?;
+    let latest = run.join(LATEST);
+    let archive = Archive::open(&latest)?;
+    let tensors = archive.tensors()?;
+    let mut manifest = decode(&tensors)?;
+    ensure!(manifest.stage == stage, "checkpoint stage does not match model command");
+    ensure!(manifest.step > 0, "migration requires a trained checkpoint");
+    ensure!(manifest.finetune.is_none(), "only base runs can migrate; fine-tune into a new run instead");
+    let path = corpus::prepare_selected(&cfg.data, sets)?;
+    let meta = corpus::metadata(&path)?;
+    let mut log = RunLog::open(run, cfg.stage(stage).quiet)?;
+    log.line(format_args!("=== {} | migrate (CPU only) ===", run.display()))?;
+    for line in meta.report_lines() { log.line(format_args!("{line}"))?; }
+    ensure!(meta.max_points <= manifest.max_points && meta.max_tokens <= manifest.max_tokens,
+        "new corpus exceeds checkpoint limits ({} points, {} tokens)", manifest.max_points, manifest.max_tokens);
+    let splits = vec!["train".to_owned()];
+    let (total, unknown) = meta.unknown_symbols(&splits, &manifest.tokens);
+    let occurrences = unknown.iter().map(|(_, count)| count).sum::<usize>();
+    log.line(format_args!("Vocabulary: {} existing tokens | {} unknown types | {occurrences}/{total} occurrences",
+        manifest.tokens.len(), unknown.len()))?;
+    for (symbol, count) in &unknown {
+        log.line(format_args!("  unknown symbol {symbol:?}: {count}"))?;
+    }
+    ensure!(stage != Stage::Dit || unknown.is_empty(),
+        "DiT migration requires all training symbols to exist in the checkpoint vocabulary; train a fresh DiT to expand it");
+    if !unknown.is_empty() {
+        log.line(format_args!("WARNING: unknown VAE labels map to <unk>; trajectories are retained"))?;
+    }
+    if manifest.corpus == meta.fingerprint && manifest.selection.splits == splits {
+        log.line(format_args!("Already migrated; step {} unchanged", manifest.step))?;
+        return Ok(());
+    }
+    ensure!(manifest.corpus != meta.fingerprint, "cannot change the selection without changing the corpus");
+    let backup = run.join(format!("before-data-migration-{}-{}.safetensors", manifest.step, manifest.migrations.len() + 1));
+    match fs::hard_link(&latest, &backup) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(fs::read(&latest)? == fs::read(&backup)?, "migration backup exists with different contents");
+        }
+        Err(error) => return Err(error).context("preserve pre-migration checkpoint"),
+    }
+    manifest.migrations.push(CorpusMigration {
+        step: manifest.step, previous: manifest.corpus.clone(),
+        next: meta.fingerprint.clone(), datasets: meta.archive.clone(),
+    });
+    manifest.corpus = meta.fingerprint;
+    manifest.selection.splits = splits;
+    checkpoint::replace_manifest(&latest, &tensors, &serde_json::to_vec(&manifest)?)?;
+    log.line(format_args!("Migrated to {} | saved step {} | original checkpoint {}",
+        meta.archive, manifest.step, backup.display()))?;
+    log.line(format_args!("All weights and optimizer tensors preserved. No training updates executed."))?;
+    log.line(format_args!("Next: model {} resume {}", stage.name(), run.display()))?;
+    Ok(())
 }
 
 /// Report checkpoint provenance without initializing a GPU.
 pub fn status(run: &Path) -> Result<()> {
+    status_stage(run, None)
+}
+
+pub fn status_stage(run: &Path, stage: Option<Stage>) -> Result<()> {
     let archive = Archive::open(run)?;
     let manifest = decode(&archive.tensors()?)?;
+    ensure!(stage.is_none_or(|stage| stage == manifest.stage), "checkpoint stage does not match model command");
     println!("Run: {}", run.display());
     println!("Stage: {} | mode: {} | saved step: {}", manifest.stage.name(),
         if manifest.finetune.is_some() { "fine-tune" } else { "base" }, manifest.step);
@@ -901,7 +966,7 @@ fn train_on(
     let mut migration_pending = false;
     if let Some(saved) = saved {
         let changed = saved.corpus != manifest.corpus;
-        ensure!(!changed || data.migrate_data, "corpus changed; use --migrate-data with --resume and --sets to explicitly continue on a different corpus");
+        ensure!(!changed || data.migrate_data, "corpus changed; use model <vae|dit> migrate RUN --sets NAME[,NAME...] (legacy --migrate-data is also supported)");
         ensure!(!data.migrate_data || changed || saved.selection == manifest.selection, "data selection changed without a new corpus");
         ensure!(saved.max_points == manifest.max_points && saved.max_tokens == manifest.max_tokens, "checkpoint point/token limits changed");
         let same_selection = saved.selection == manifest.selection;

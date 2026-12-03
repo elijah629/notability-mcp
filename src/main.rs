@@ -26,7 +26,8 @@ Usage: nix run .#pipeline -- [--config PATH] <action>
   status RUN Show saved step and checkpoint provenance (no GPU)
   prepare    Build the MathWriting database
   inspect    Show database statistics
-  train <vae|dit> --sets a,b [options]  Train, branch, or resume
+  model <vae|dit> <operation>  Train, resume, migrate, fine_tune, status
+  model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
   inspect --sets a,b   Show combined corpus statistics
   evaluate --sets a,b  Evaluate the selected combined corpus
@@ -59,6 +60,24 @@ Usage: nix run .#pipeline -- sample '<latex>' [options]
   --padding N                SVG viewbox padding (default: 0.055)
   --pen-width N              SVG stroke width (default: 0.012)
   -h, --help                 Show this help";
+
+const MODEL_USAGE: &str = "\
+Usage: diffmath model <vae|dit> <operation>
+
+  train --sets NAME[,NAME...] [--steps N] [--vae-checkpoint PATH]
+      Start a new automatically named base run.
+  resume RUN [--steps N]
+      Continue the same run on its saved corpus. Steps are total updates.
+  migrate RUN --sets NAME[,NAME...]
+      Replace a base run's corpus reference, without training or GPU access.
+      Preserve checkpoint weights, optimizer, step, vocabulary and a backup.
+  fine_tune CHECKPOINT --sets NAME[,NAME...] [--steps N] [--lr-scale N]
+      Branch into a new automatically named run; steps count new updates.
+  status RUN
+      Show checkpoint details without training.
+
+Run paths are directories under runs/. Fine-tune may also take a checkpoint file.
+The legacy train and finetune commands are still accepted.";
 
 const TRAIN_USAGE: &str = "\
 Usage: diffmath train <vae|dit> --sets NAME[,NAME...] [options]
@@ -122,6 +141,8 @@ enum Action {
     Device,
     Datasets,
     Status(PathBuf),
+    ModelStatus(Stage, PathBuf),
+    Migrate(Stage, PathBuf, Vec<String>),
     Prepare,
     Inspect,
     Train(Stage, bool),
@@ -152,6 +173,7 @@ impl Action {
                     _ => bail!("expected --sets NAME[,NAME...]"),
                 }
             }
+            "model" => return Self::parse_model(args),
             "train" => return Self::parse_train(args),
             "train_vae" | "train_dit" => {
                 let stage = if name == "train_vae" {
@@ -178,6 +200,61 @@ impl Action {
         };
         ensure!(args.next().is_none(), "unexpected argument\n\n{USAGE}");
         Ok(action)
+    }
+
+    fn parse_model(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let stage = match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("vae") => Stage::Vae,
+            Some("dit") => Stage::Dit,
+            Some("--help" | "-h") => return Ok(Self::Help(MODEL_USAGE)),
+            _ => bail!("{MODEL_USAGE}"),
+        };
+        let operation = args.next().context(MODEL_USAGE)?;
+        let operation = operation.to_str().context("operation must be UTF-8")?;
+        if matches!(operation, "--help" | "-h") { return Ok(Self::Help(MODEL_USAGE)); }
+        let mut rest: Vec<OsString> = args.collect();
+        if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(Self::Help(MODEL_USAGE));
+        }
+        let take_path = |rest: &mut Vec<OsString>| -> Result<PathBuf> {
+            ensure!(!rest.is_empty() && !rest[0].is_empty() && !rest[0].as_encoded_bytes().starts_with(b"--"), "expected a run/checkpoint path");
+            Ok(rest.remove(0).into())
+        };
+        if operation == "status" {
+            let run = take_path(&mut rest)?;
+            ensure!(rest.is_empty(), "unexpected status argument");
+            return Ok(Self::ModelStatus(stage, run));
+        }
+        if operation == "migrate" {
+            let run = take_path(&mut rest)?;
+            ensure!(rest.len() == 2 && rest[0] == "--sets", "usage: model {} migrate RUN --sets NAME[,NAME...]", stage.name());
+            return Ok(Self::Migrate(stage, run, parse_sets(rest.remove(1))?));
+        }
+        // Translate only the flags relevant to each operation into the existing
+        // request type; conflicting legacy mode flags are never accepted here.
+        let permitted: &[&str] = match operation {
+            "train" => &["--sets", "--steps", "--vae-checkpoint"],
+            "resume" => &["--steps"],
+            "fine_tune" | "fine-tune" | "finetune" => &["--sets", "--steps", "--lr-scale"],
+            _ => bail!("unknown model operation {operation:?}\n\n{MODEL_USAGE}"),
+        };
+        let mut translated = vec![OsString::from(stage.name())];
+        if operation != "train" {
+            let path = take_path(&mut rest)?;
+            translated.push(OsString::from(if operation == "resume" { "--resume" } else { "--from" }));
+            translated.push(path.into_os_string());
+        }
+        let mut remaining = rest.into_iter();
+        while let Some(arg) = remaining.next() {
+            let text = arg.to_str().context("option must be UTF-8")?;
+            let (flag, inline) = text.split_once('=').map_or((text, false), |(flag, _)| (flag, true));
+            ensure!(permitted.contains(&flag), "{flag} is not valid for model {operation}");
+            translated.push(arg);
+            if !inline {
+                translated.push(remaining.next().context("missing option value")?);
+            }
+        }
+        Self::parse_train(translated.into_iter())
     }
 
     fn parse_train(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
@@ -305,6 +382,8 @@ fn run() -> Result<()> {
     let mut settings = Config::read(config_path)?;
     match action {
         Action::Status(run) => training::status(&run)?,
+        Action::ModelStatus(stage, run) => training::status_stage(&run, Some(stage))?,
+        Action::Migrate(stage, run, sets) => training::migrate(&settings, stage, &run, &sets)?,
         Action::Datasets => {
             let root = &settings.data.dataset_dir;
             println!("Datasets in {}:", root.display());
@@ -475,6 +554,23 @@ fn main() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn model_operations_are_explicit() -> Result<()> {
+        let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
+        assert!(matches!(parse(&["vae", "train", "--sets", "mathwriting"])?, Action::SelectedTrain(Stage::Vae, _)));
+        assert!(matches!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "mathwriting,hwrt"])?, Action::Migrate(Stage::Vae, _, _)));
+        assert!(matches!(parse(&["dit", "status", "runs/dit-old"])?, Action::ModelStatus(Stage::Dit, _)));
+        let Action::SelectedTrain(Stage::Vae, resume) = parse(&["vae", "resume", "runs/vae-old", "--steps", "150000"])? else { panic!("expected resume"); };
+        assert!(resume.resume.is_some() && resume.sets.is_empty() && !resume.migrate_data);
+        let Action::SelectedTrain(Stage::Dit, fine) = parse(&["dit", "fine_tune", "runs/dit-old", "--sets", "hwrt", "--lr-scale", "0.1"])? else { panic!("expected branch"); };
+        assert!(fine.from.is_some() && fine.resume.is_none());
+        assert!(parse(&["vae", "resume", "runs/vae-old", "--sets", "hwrt"]).is_err());
+        assert!(parse(&["vae", "train", "--sets", "hwrt", "--resume", "runs/vae-old"]).is_err());
+        assert!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "hwrt", "--steps", "5"]).is_err());
+        assert!(parse(&["vae", "fine_tune", "runs/vae-old", "--sets", "hwrt", "--migrate-data"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn unified_train_parses_branch_and_resume() -> Result<()> {
