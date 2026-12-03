@@ -22,11 +22,11 @@ fn paint(line: &str) -> String {
     let trimmed = line.trim_start();
     let color = if trimmed.starts_with("diffmath:") || trimmed.starts_with("ERROR") {
         RED
-    } else if trimmed.starts_with("WARNING") || trimmed.starts_with("unknown ") || trimmed.starts_with("rejected ") || trimmed.starts_with("rejection example") {
+    } else if trimmed.starts_with("WARNING") || trimmed.starts_with("unknown ") || trimmed.starts_with("rejected ") || trimmed.starts_with("rejection example") || trimmed.starts_with("excluded symbol") {
         YELLOW
     } else if trimmed.starts_with("=== ") || trimmed.starts_with("Datasets:") || trimmed.starts_with("Vocabulary:") || trimmed.starts_with("Symbol aliases:") {
         BOLD_CYAN
-    } else if trimmed.starts_with("Saved ") || trimmed.starts_with("Prepared:") || trimmed.starts_with("Migrated to ") || trimmed.starts_with("Combined unique samples:") || trimmed.starts_with("Already migrated") {
+    } else if trimmed.starts_with("Saved ") || trimmed.starts_with("Prepared:") || trimmed.starts_with("Migrated to ") || trimmed.starts_with("Combined unique samples:") || trimmed.starts_with("Prepared combined corpus:") || trimmed.starts_with("Selected samples:") || trimmed.starts_with("Already migrated") {
         BOLD_GREEN
     } else if trimmed.starts_with("alias ") || trimmed.starts_with("Using cached") || trimmed.starts_with("Merged ") {
         GREEN
@@ -36,7 +36,7 @@ fn paint(line: &str) -> String {
         DIM
     } else if trimmed.starts_with("Importing ") || trimmed.starts_with("Run:") || trimmed.starts_with("Progress:") || trimmed.starts_with("Next:") {
         BOLD
-    } else if trimmed.starts_with("Usage:") || trimmed.starts_with("Limits:") || trimmed.starts_with("Corpus:") || trimmed.starts_with("Stage:") || trimmed.starts_with("Model:") {
+    } else if trimmed.starts_with("Usage:") || trimmed.starts_with("Source records:") || trimmed.starts_with("Vocabulary filter:") || trimmed.starts_with("Batch:") || trimmed.starts_with("Intervals:") || trimmed.starts_with("Limits:") || trimmed.starts_with("Corpus:") || trimmed.starts_with("Stage:") || trimmed.starts_with("Model:") {
         BOLD_CYAN
     } else if trimmed.starts_with("  ") || trimmed.starts_with("--") {
         DIM
@@ -44,16 +44,12 @@ fn paint(line: &str) -> String {
         CYAN
     };
     if trimmed.starts_with("step ") {
-        // Leave the original step/metric spelling intact; highlight stable fields.
-        let mut out = String::new();
-        for (index, part) in line.split_whitespace().enumerate() {
-            if index > 0 { out.push(' '); }
-            let style = match index { 0 | 1 => BOLD_CYAN, 2 | 3 => GREEN, _ if part.parse::<f64>().is_ok() => BOLD, _ => DIM };
-            out.push_str(style);
-            out.push_str(part);
-            out.push_str(RESET);
+        // Preserve original column alignment. Only split the already-formatted
+        // periodic line into three colored spans; no float parsing or GPU work.
+        if let Some((prefix, metrics)) = line.split_once(" expr/s") {
+            return format!("{BOLD_CYAN}{prefix}{GREEN} expr/s{RESET}{metrics}");
         }
-        return out;
+        return format!("{BOLD_CYAN}{line}{RESET}");
     }
     if line.contains(" | ") {
         let mut out = String::new();

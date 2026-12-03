@@ -1111,6 +1111,24 @@ fn train_on(
     } else {
         None
     };
+    // All additional reporting is CPU-only and happens before GPU setup.
+    let effective_batch = training.batch_size * accumulation_steps;
+    let batches_per_epoch = source.batches();
+    let updates_per_epoch = batches_per_epoch as f64 / accumulation_steps as f64;
+    let remaining = limit.map(|target| target.saturating_sub(manifest.step));
+    log.line(format_args!("=== TRAINING PLAN | {} ===", stage.name()))?;
+    log.line(format_args!("Selected samples: {} train ({} batches/epoch) | {} validation | {} checkpoint token IDs",
+        source.len(), batches_per_epoch, valid.as_ref().map_or(0, BatchSource::len), manifest.tokens.len()))?;
+    log.line(format_args!("Batch: {} microbatch × {} accumulation = {} maximum samples/update | {:.2} updates/epoch",
+        training.batch_size, accumulation_steps, effective_batch, updates_per_epoch))?;
+    log.line(format_args!("Model: width {} | latent {} | layers {} | heads {} | limits {} points / {} nodes",
+        manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads, manifest.max_points, manifest.max_tokens))?;
+    if let Some(remaining) = remaining {
+        log.line(format_args!("Remaining: {remaining} updates | approximately {:.2} epochs | at most {} sample presentations",
+            remaining as f64 / updates_per_epoch, (remaining as u128) * (effective_batch as u128)))?;
+    }
+    log.line(format_args!("Intervals: metrics every {} | checkpoint every {} | validation every {} (0 disables) | profiling every {} / detail {}",
+        training.log_every, training.save_every, training.validate_every, training.profile_every, training.profile_detail_every))?;
     let mut runtime_config = cfg.runtime.clone();
     if stage == Stage::Vae
         && let Some(precision) = cfg.vae.training_precision
@@ -1252,6 +1270,7 @@ fn train_on(
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
     log.line(format_args!("Training execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
+    log.line(format_args!("=== TRAINING | periodic metrics only ==="))?;
     let mut start = Instant::now();
     let mut examples = 0;
     while !STOP.load(Ordering::Relaxed) && limit.is_none_or(|limit| manifest.step < limit) {

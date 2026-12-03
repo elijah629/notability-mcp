@@ -14,7 +14,7 @@ The optional `data.vocab_file` config setting also selects the allowlist. Filter
 
 # Multi-dataset training (new CLI)
 
-MathWriting is human-only: synthetic inks are excluded, including when reading previously converted archives. All real records, including isolated symbols and former official train/validation/test splits, are pooled. Rust independently partitions the union by trajectory hash (approximately 90/5/5). Reconvert MathWriting to recover isolated symbols excluded by earlier converters. These new splits are not official benchmarks, and a resumed model may already have seen some newly held-out ink. To expand an existing base run without restarting:
+MathWriting is human-only: synthetic inks are excluded, including when reading previously converted archives. All real records, including isolated symbols and former official train/validation/test splits, are pooled. Rust independently partitions the union by trajectory hash (approximately 90/5/5). Use the native MathWriting importer to include isolated symbols. These new splits are not official benchmarks, and a resumed model may already have seen some newly held-out ink. To expand an existing base run without restarting:
 
 ```sh
 nix develop -c cargo run --release --locked -- model vae migrate runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt
@@ -30,9 +30,9 @@ Import all archives directly with the Rust CLI (CPU-only, parallel preprocessing
 nix develop -c cargo run --release --locked -- import --sets mathwriting,crohme23,hwrt
 ```
 
-TAR compression (plain, gzip, or bzip2) is detected by magic bytes; the official HWRT .tar download is bzip2-compressed. Each dataset is prepared as a content-addressed binary SQLite database alongside its archive; no JSONL or extracted archive is written. The train/inspect commands import automatically if needed and merge prepared databases using SQL without reprocessing. The old Python converters are deprecated and retained only for legacy custom JSONL workflows.
+TAR compression (plain, gzip, or bzip2) is detected by magic bytes; the official HWRT .tar download is bzip2-compressed. Each dataset is prepared as a content-addressed binary SQLite database alongside its archive; no JSONL or extracted archive is written. The train/inspect commands import automatically if needed and merge prepared databases using SQL without reprocessing. The old Python converter scripts have been removed. Native Rust import is the supported workflow for built-in datasets; existing custom ink.jsonl.gz files can still be read.
 
-All prepared data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
+All prepared data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. CASIA is not supported. The existing database and checkpoints remain untouched.
 
 ```sh
 # Fresh base training; the run path is printed at startup.
@@ -277,3 +277,7 @@ Interactive terminal output uses ANSI colors and formatted sections; `train.log`
 The repository's `vocab.json` contains the selected mathematics and handwriting allowlist. Pass `--vocab vocab.json` to select it for training or inspection. Functions are expanded into letters and grouping syntax is represented structurally rather than as standalone vocabulary entries.
 
 Equivalent notation is normalized into canonical ReLaST graphs during import, before hashing, deduplication, vocabulary statistics, and filtering. Original labels are retained for provenance; they are not used as training tokens. The GPU batch path uses direct ID lookup with compatibility aliases precomputed once, rather than resolving each token repeatedly. Algebraic rewrites such as changing operand order are intentionally not performed because they would change the target ink.
+
+### Dataset statistics and training output
+
+`inspect --sets ... --vocab vocab.json` prints a detailed CPU-only report of source records, synthetic exclusions, rejects, duplicates, filter losses, split sizes, vocabulary frequencies, unseen held-out symbols, and length distributions. `inspect_json --sets ...` exports full machine-readable metadata on stdout. New imports store shape histograms in SQLite metadata in the existing statistics pass; inspection of older caches calculates lengths only on request. Training prints a compact dataset and batch plan before GPU setup, then retains the existing periodic metrics, checkpoint and validation schedule. No extra GPU synchronization or per-update analysis is introduced. Existing `train.log` metric lines stay plain and unchanged.

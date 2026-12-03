@@ -7,3 +7,5 @@
 - Check and commit each coherent completed change.
 
 - ReLaST v2 is the default parser; bump prepared corpus format on graph changes. Vocabulary allowlists are JSON arrays passed with --vocab PATH or data.vocab_file; filter whole samples when preparing a union, never inside GPU training.
+
+- Native archives are the supported built-in ingestion path; obsolete scripts/datasets converters are removed. Keep dataset diagnostics in preparation/inspection or pre-GPU startup, never add work to the update loop for reporting.

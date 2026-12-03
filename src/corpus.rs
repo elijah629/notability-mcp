@@ -96,6 +96,44 @@ pub struct Metadata {
     pub relast_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocabulary_filter: Option<VocabularyFilter>,
+    #[serde(default)]
+    pub shapes: BTreeMap<String, ShapeStats>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ShapeStats {
+    pub points: BTreeMap<usize, usize>,
+    pub nodes: BTreeMap<usize, usize>,
+    pub symbols: BTreeMap<usize, usize>,
+}
+
+impl ShapeStats {
+    fn record(&mut self, points: usize, nodes: usize, symbols: usize) {
+        *self.points.entry(points).or_default() += 1;
+        *self.nodes.entry(nodes).or_default() += 1;
+        *self.symbols.entry(symbols).or_default() += 1;
+    }
+}
+
+fn distribution(counts: &BTreeMap<usize, usize>) -> String {
+    let n: usize = counts.values().sum();
+    if n == 0 { return "unavailable".into(); }
+    let sum: u64 = counts.iter().map(|(&value, &count)| value as u64 * count as u64).sum();
+    let percentile = |percent: usize| {
+        let rank = n.saturating_mul(percent).div_ceil(100);
+        let mut cumulative = 0usize;
+        counts.iter().find_map(|(&value, &count)| {
+            cumulative += count;
+            (cumulative >= rank).then_some(value)
+        }).unwrap_or(0)
+    };
+    format!("mean {:.1} | p50 {} | p95 {} | max {}",
+        sum as f64 / n as f64, percentile(50), percentile(95),
+        counts.last_key_value().map_or(0, |(&value, _)| value))
+}
+
+fn percent(n: usize, d: usize) -> f64 {
+    if d == 0 { 0. } else { 100. * n as f64 / d as f64 }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -348,6 +386,7 @@ pub fn prepare(
         datasets: BTreeMap::new(),
         relast_version: crate::relast::VERSION,
         vocabulary_filter: None,
+        shapes: BTreeMap::new(),
     };
     let transaction = db.transaction()?;
     let file = File::open(archive)
@@ -413,6 +452,7 @@ pub fn prepare(
                 }
             };
             let count = symbol_count(&graph);
+            summary.shapes.entry(split.to_owned()).or_default().record(points, graph.len(), count as usize);
             let graph_json = serde_json::to_string(&graph)?;
             insert.execute(params![sample, split, latex, points, xy, graph_json, count])?;
             let header = serde_json::to_vec(&(sample, split, &latex, points, &graph_json))?;
@@ -484,44 +524,135 @@ pub fn metadata(path: &Path) -> Result<Metadata> {
     Ok(result)
 }
 
+/// Old immutable caches lack shape histograms. Inspect can recover them
+/// explicitly; normal training startup only reads cached metadata.
+pub fn inspection_metadata(path: &Path) -> Result<Metadata> {
+    let mut meta = metadata(path)?;
+    if meta.shapes.is_empty() {
+        let db = connect(path)?;
+        let mut stmt = db.prepare("SELECT split, points, graph, symbols FROM ink")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let split: String = row.get(0)?;
+            let points: usize = row.get(1)?;
+            let graph = unpack_graph(row.get_ref(2)?)?;
+            let symbols: usize = row.get(3)?;
+            meta.shapes.entry(split).or_default().record(points, graph.len(), symbols);
+        }
+    }
+    Ok(meta)
+}
+
 impl Metadata {
     pub fn report_lines(&self) -> Vec<String> {
+        self.report(false)
+    }
+
+    pub fn detailed_report_lines(&self) -> Vec<String> {
+        self.report(true)
+    }
+
+    fn report(&self, detailed: bool) -> Vec<String> {
+        let retained: usize = self.accepted.values().sum();
+        let filtered = self.vocabulary_filter.as_ref().map_or(0, |f| f.removed.values().sum::<usize>());
+        let unique = retained + filtered;
         let mut lines = vec![
-            format!("Datasets: {} | corpus {}", self.archive, self.fingerprint),
-            format!("Limits: {} points, {} tokens | ReLaST v{}", self.max_points, self.max_tokens, self.relast_version),
-            format!("Combined unique samples: {} | train {} | valid {} | test {}",
-                self.accepted.values().sum::<usize>(),
-                self.accepted.get("train").copied().unwrap_or(0),
-                self.accepted.get("valid").copied().unwrap_or(0),
-                self.accepted.get("test").copied().unwrap_or(0)),
+            format!("=== DATASET | {} ===", self.archive),
+            format!("Corpus fingerprint: {}", self.fingerprint),
+            format!("Limits: {} points | {} graph nodes | ReLaST v{}", self.max_points, self.max_tokens, self.relast_version),
         ];
-        for (name, stats) in &self.datasets {
-            lines.push(format!("  {name}: read {} | usable {} | train {} | valid {} | test {} | skipped {} | rejected {}",
-                stats.read, stats.accepted.values().sum::<usize>(),
-                stats.accepted.get("train").copied().unwrap_or(0),
-                stats.accepted.get("valid").copied().unwrap_or(0),
-                stats.accepted.get("test").copied().unwrap_or(0),
-                stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>()));
-            for (reason, count) in &stats.skipped { lines.push(format!("    skipped {count}: {reason}")); }
-            for (reason, count) in &stats.rejected { lines.push(format!("    rejected {count}: {reason}")); }
-        }
-        let filtered = self.vocabulary_filter.as_ref().map_or(0, |filter| filter.removed.values().sum::<usize>());
         if !self.datasets.is_empty() {
-            let before = self.datasets.values().map(|stats| stats.accepted.values().sum::<usize>()).sum::<usize>();
-            lines.push(format!("Deduplicated: {} records", before.saturating_sub(self.accepted.values().sum::<usize>() + filtered)));
+            let read: usize = self.datasets.values().map(|s| s.read).sum();
+            let usable: usize = self.datasets.values().map(|s| s.accepted.values().sum::<usize>()).sum();
+            let skipped: usize = self.datasets.values().map(|s| s.skipped.values().sum::<usize>()).sum();
+            let synthetic: usize = self.datasets.values().map(|s| s.skipped.get("synthetic ink disabled").copied().unwrap_or(0)).sum();
+            let rejected: usize = self.datasets.values().map(|s| s.rejected.values().sum::<usize>()).sum();
+            lines.push(format!("Source records: {read} read | {usable} usable | {skipped} skipped ({synthetic} synthetic) | {rejected} rejected"));
+            for (name, stats) in &self.datasets {
+                let accepted: usize = stats.accepted.values().sum();
+                let skipped: usize = stats.skipped.values().sum();
+                let rejected: usize = stats.rejected.values().sum();
+                lines.push(format!("  {name}: {} read | {accepted} usable | {skipped} skipped | {rejected} rejected | {:.2}% accepted among usable + rejected",
+                    stats.read, percent(accepted, accepted + rejected)));
+                if detailed {
+                    lines.push(format!("    Before dedup/filter: train {} | valid {} | test {}",
+                        stats.accepted.get("train").copied().unwrap_or(0),
+                        stats.accepted.get("valid").copied().unwrap_or(0),
+                        stats.accepted.get("test").copied().unwrap_or(0)));
+                    for (reason, count) in &stats.skipped { lines.push(format!("    skipped {count}: {reason}")); }
+                    for (reason, count) in &stats.rejected { lines.push(format!("    rejected {count}: {reason}")); }
+                }
+            }
+            lines.push(format!("Deduplicated: {} records | {unique} unique before vocabulary filtering", usable.saturating_sub(unique)));
         }
+        lines.push(format!("Combined unique samples: {retained} retained | {:.2}% of {unique} pre-filter unique", percent(retained, unique)));
         if let Some(filter) = &self.vocabulary_filter {
-            lines.push(format!("Vocabulary filter: {} allowed tokens | {} excluded complete samples | train {} | valid {} | test {}",
-                filter.allowed.len(), filtered, filter.removed.get("train").copied().unwrap_or(0),
-                filter.removed.get("valid").copied().unwrap_or(0), filter.removed.get("test").copied().unwrap_or(0)));
+            lines.push(format!("Vocabulary filter: {} canonical allowlist entries (including structural syntax) | {filtered} excluded samples ({:.2}%) | {} excluded token types",
+                filter.allowed.len(), percent(filtered, unique), filter.excluded_symbols.len()));
             let mut symbols: Vec<_> = filter.excluded_symbols.iter().collect();
             symbols.sort_by(|a,b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            for (symbol, count) in symbols {
-                lines.push(format!("  excluded symbol {symbol:?}: {count} occurrences"));
+            let count = if detailed { symbols.len() } else { symbols.len().min(8) };
+            for (symbol, occurrences) in symbols.iter().take(count) {
+                lines.push(format!("  excluded symbol {symbol:?}: {occurrences} occurrences"));
+            }
+            if count < symbols.len() {
+                lines.push(format!("  ... {} more excluded types; use inspect for the complete report", symbols.len() - count));
+            }
+        } else {
+            lines.push("Vocabulary filter: disabled (all parsed symbols retained)".into());
+        }
+        lines.push("=== FINAL SPLITS ===".into());
+        for (split, &count) in &self.accepted {
+            let removed = self.vocabulary_filter.as_ref().and_then(|f| f.removed.get(split)).copied().unwrap_or(0);
+            let frequencies = self.frequencies.get(split);
+            let token_types = frequencies.map_or(0, |f| f.len());
+            let occurrences = frequencies.map_or(0, |f| f.values().sum::<usize>());
+            lines.push(format!("  {split:<7} {count:>8} samples | {:>6.2}% of final corpus | {removed} excluded | {:.2}% retained | {token_types} token types | {occurrences} graph nodes",
+                percent(count, retained), percent(count, count + removed)));
+            if let Some(shape) = self.shapes.get(split) {
+                lines.push(format!("    Points: {}", distribution(&shape.points)));
+                lines.push(format!("    Graph nodes: {}", distribution(&shape.nodes)));
+                let singles = shape.symbols.get(&1).copied().unwrap_or(0);
+                lines.push(format!("    Visible symbols: {} | {singles} single-symbol samples ({:.2}%)",
+                    distribution(&shape.symbols), percent(singles, count)));
             }
         }
-        for (reason, example) in &self.rejection_examples {
-            lines.push(format!("  rejection example [{reason}]: {example}"));
+        // A filtered-out split is absent from accepted but still needs to be shown.
+        if let Some(filter) = &self.vocabulary_filter {
+            for (split, count) in &filter.removed {
+                if !self.accepted.contains_key(split) {
+                    lines.push(format!("WARNING: {split} has 0 retained samples | {count} excluded"));
+                }
+            }
+        }
+        if self.shapes.is_empty() {
+            lines.push("Length statistics: not stored in this older cache; use inspect to calculate them".into());
+        }
+        if let Some(train) = self.frequencies.get("train") {
+            let total: usize = train.values().sum();
+            let mut frequent: Vec<_> = train.iter().collect();
+            frequent.sort_by(|a,b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            lines.push(format!("Vocabulary: {} observed train graph tokens | {} model IDs including pad/unk | {total} occurrences", train.len(), train.len() + 2));
+            let rare = train.values().filter(|&&n| n < 100).count();
+            lines.push(format!("Rare training tokens: {rare} types with fewer than 100 occurrences"));
+            for split in ["valid", "test"] {
+                if let Some(held_out) = self.frequencies.get(split) {
+                    let unseen: Vec<_> = held_out.iter().filter(|(symbol, _)| !train.contains_key(*symbol)).collect();
+                    let count = unseen.iter().map(|(_, n)| **n).sum::<usize>();
+                    let all = held_out.values().sum::<usize>();
+                    lines.push(format!("  {split} unseen in train: {} types | {count}/{all} occurrences ({:.4}%)",
+                        unseen.len(), percent(count, all)));
+                }
+            }
+            let n = if detailed { frequent.len() } else { frequent.len().min(8) };
+            for (symbol, count) in frequent.iter().take(n) {
+                lines.push(format!("  training token {symbol:?}: {count} occurrences"));
+            }
+        }
+        if detailed {
+            for (reason, example) in &self.rejection_examples {
+                lines.push(format!("  rejection example [{reason}]: {example}"));
+            }
         }
         lines
     }

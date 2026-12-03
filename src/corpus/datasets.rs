@@ -38,7 +38,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid dataset name {name:?}");
         ensure!(!name.to_ascii_lowercase().contains("casia"), "CASIA is not supported");
         let path = data.dataset_dir.join(name).join("ink.jsonl.gz");
-        let mut file = File::open(&path).with_context(|| format!("convert dataset {name} first: {}", path.display()))?;
+        let mut file = File::open(&path).with_context(|| format!("custom dataset {name} requires an existing ink.jsonl.gz: {}", path.display()))?;
         key.update(serde_json::to_vec(name)?);
         let mut buf = vec![0; 1024 * 1024];
         loop {
@@ -76,7 +76,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         max_points: data.max_points, max_tokens: data.max_tokens, limit: data.prepare_limit_per_split,
         frequencies: BTreeMap::new(), seen: BTreeMap::new(), accepted: BTreeMap::new(),
         rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(), datasets: BTreeMap::new(),
-        relast_version: crate::relast::VERSION, vocabulary_filter: None,
+        relast_version: crate::relast::VERSION, vocabulary_filter: None, shapes: BTreeMap::new(),
     };
     let transaction = db.transaction()?;
     {
@@ -155,13 +155,14 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
     }
     filter_union(&transaction, &mut summary, allowed.as_ref())?;
     {
-        let mut stmt = transaction.prepare("SELECT split, graph FROM ink ORDER BY id")?;
+        let mut stmt = transaction.prepare("SELECT split, graph, points, symbols FROM ink ORDER BY id")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let split: String = row.get(0)?;
             *summary.accepted.entry(split.clone()).or_default() += 1;
             {
                 let graph: Vec<Row> = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                summary.shapes.entry(split.clone()).or_default().record(row.get(2)?, graph.len(), row.get(3)?);
                 let counts = summary.frequencies.entry(split).or_default();
                 for Row(symbol, ..) in graph { *counts.entry(symbol).or_default() += 1; }
             }
@@ -180,7 +181,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         }
         Err(error) => return Err(error.into()),
     }
-    for line in summary.report_lines() { crate::term_err!("{line}"); }
+    crate::term_err!("Prepared combined corpus: {} retained samples | {}", summary.accepted.values().sum::<usize>(), output.display());
     Ok(output)
 }
 

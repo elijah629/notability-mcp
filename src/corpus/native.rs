@@ -72,19 +72,21 @@ fn summary(data: &Data, archive: String, fingerprint: String) -> Metadata {
         max_tokens: data.max_tokens, limit: data.prepare_limit_per_split,
         frequencies: BTreeMap::new(), seen: BTreeMap::new(), accepted: BTreeMap::new(),
         rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(), datasets: BTreeMap::new(),
-        relast_version: crate::relast::VERSION, vocabulary_filter: None,
+        relast_version: crate::relast::VERSION, vocabulary_filter: None, shapes: BTreeMap::new(),
     }
 }
 
 fn finish(db: &Connection, meta: &mut Metadata) -> Result<()> {
     {
-        let mut query = db.prepare("SELECT split, graph FROM ink ORDER BY id")?;
+        let mut query = db.prepare("SELECT split, graph, points, symbols FROM ink ORDER BY id")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let split: String = row.get(0)?;
             *meta.accepted.entry(split.clone()).or_default() += 1;
+            let graph = unpack_graph(row.get_ref(1)?)?;
+            meta.shapes.entry(split.clone()).or_default().record(row.get(2)?, graph.len(), row.get(3)?);
             let counts = meta.frequencies.entry(split).or_default();
-            for Row(symbol, ..) in unpack_graph(row.get_ref(1)?)? {
+            for Row(symbol, ..) in graph {
                 *counts.entry(symbol).or_default() += 1;
             }
         }
@@ -370,6 +372,7 @@ fn hwrt(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
 }
 
 fn import_one(data: &Data, name: &str) -> Result<PathBuf> {
+    let started = Instant::now();
     let folder = data.dataset_dir.join(name);
     let archive = folder.join(archive_name(name).context("unsupported native dataset")?);
     let mut digest = Sha256::new();
@@ -411,7 +414,8 @@ fn import_one(data: &Data, name: &str) -> Result<PathBuf> {
     finish(&transaction, &mut meta)?;
     transaction.commit()?;
     publish(db, &path, &output, &fingerprint)?;
-    for line in meta.report_lines() { crate::term_err!("{line}"); }
+    crate::term_err!("{name}: imported {} unique samples | {:.2}s | {}",
+        meta.accepted.values().sum::<usize>(), started.elapsed().as_secs_f64(), output.display());
     Ok(output)
 }
 
@@ -468,7 +472,7 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
     ensure!(meta.accepted.contains_key("train"), "union contains no training examples; widen your vocabulary allowlist");
     transaction.commit()?;
     publish(db, &path, &output, &fingerprint)?;
-    for line in meta.report_lines() { crate::term_err!("{line}"); }
+    crate::term_err!("Prepared combined corpus: {} retained samples | {}", meta.accepted.values().sum::<usize>(), output.display());
     Ok(output)
 }
 

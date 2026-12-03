@@ -30,7 +30,8 @@ Usage: nix run .#pipeline -- [--config PATH] <action>
   model <vae|dit> <operation>  Train, resume, migrate, fine_tune, status
   model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
-  inspect --sets a,b [--vocab PATH]   Show combined corpus statistics
+  inspect --sets a,b [--vocab PATH]   Show full combined corpus statistics
+  inspect_json --sets a,b [--vocab PATH]  Export full statistics as JSON
   vocab --sets a,b [--vocab PATH]     Export observed training tokens as a JSON array
   evaluate --sets a,b  Evaluate the selected combined corpus
   Legacy train_vae, train_dit, finetune_dit remain available
@@ -182,12 +183,12 @@ impl Action {
             "device" => Self::Device,
             "datasets" => Self::Datasets,
             "status" => Self::Status(args.next().context("status requires a run directory or checkpoint")?.into()),
-            "import" | "prepare" | "inspect" | "evaluate" | "vocab" => {
+            "import" | "prepare" | "inspect" | "inspect_json" | "evaluate" | "vocab" => {
                 match args.next() {
                     None => match name {
                         "prepare" => Self::Prepare,
                         "inspect" => Self::Inspect,
-                        "import" | "vocab" => bail!("{name} requires --sets NAME[,NAME...]"),
+                        "import" | "vocab" | "inspect_json" => bail!("{name} requires --sets NAME[,NAME...]"),
                         _ => Self::Evaluate,
                     },
                     Some(first) => {
@@ -427,7 +428,7 @@ fn run() -> Result<()> {
                 }
                 names.sort();
                 for name in names { crate::term_out!("  {name}"); }
-            } else { crate::term_out!("  none; run scripts/datasets converters first"); }
+            } else { crate::term_out!("  none; place the native dataset archives under data/ first"); }
         }
         Action::Prepare => {
             let data = &settings.data;
@@ -444,7 +445,10 @@ fn run() -> Result<()> {
             )?;
             print_metadata(&metadata)?;
         }
-        Action::Inspect => print_metadata(&corpus::metadata(&settings.data.database)?)?,
+        Action::Inspect => {
+            let meta = corpus::inspection_metadata(&settings.data.database)?;
+            for line in meta.detailed_report_lines() { crate::term_out!("{line}"); }
+        }
         Action::Device => {
             let gpu = runtime::rocm(&settings.runtime)?;
             crate::term_out!(
@@ -470,6 +474,8 @@ fn run() -> Result<()> {
             if action == "import" {
                 for path in corpus::import_selected(&settings.data, &sets)? {
                     crate::term_out!("Prepared: {}", path.display());
+                    let meta = corpus::metadata(&path)?;
+                    for line in meta.report_lines() { crate::term_out!("{line}"); }
                 }
                 return Ok(());
             }
@@ -478,9 +484,17 @@ fn run() -> Result<()> {
             match action.as_str() {
                 "prepare" | "inspect" => {
                     crate::term_out!("Corpus: {}", settings.data.database.display());
-                    let meta = corpus::metadata(&settings.data.database)?;
-                    for line in meta.report_lines() { crate::term_out!("{line}"); }
-                    print_metadata(&meta)?;
+                    let meta = if action == "inspect" {
+                        corpus::inspection_metadata(&settings.data.database)?
+                    } else {
+                        corpus::metadata(&settings.data.database)?
+                    };
+                    let lines = if action == "inspect" { meta.detailed_report_lines() } else { meta.report_lines() };
+                    for line in lines { crate::term_out!("{line}"); }
+                }
+                "inspect_json" => {
+                    let meta = corpus::inspection_metadata(&settings.data.database)?;
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
                 }
                 "evaluate" => training::evaluate(&settings)?,
                 "vocab" => {
