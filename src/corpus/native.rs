@@ -4,7 +4,7 @@ use crate::config::Data;
 use rayon::prelude::*;
 use std::{io::BufRead, path::PathBuf, time::Instant};
 
-const FORMAT: &str = "native-human-v1";
+const FORMAT: &str = "native-human-v2-relast";
 const CHUNK: usize = 256;
 const CREATE: &str = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
     CREATE TABLE ink(id INTEGER PRIMARY KEY, sample TEXT NOT NULL UNIQUE,
@@ -72,6 +72,7 @@ fn summary(data: &Data, archive: String, fingerprint: String) -> Metadata {
         max_tokens: data.max_tokens, limit: data.prepare_limit_per_split,
         frequencies: BTreeMap::new(), seen: BTreeMap::new(), accepted: BTreeMap::new(),
         rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(), datasets: BTreeMap::new(),
+        relast_version: crate::relast::VERSION, vocabulary_filter: None,
     }
 }
 
@@ -426,9 +427,11 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
         return datasets::prepare_selected(data, &names);
     }
     ensure!(names.iter().all(|name| archive_name(name).is_some()), "native and legacy custom datasets cannot yet be mixed; use built-in archives together");
+    let allowed = load_allowlist(data)?;
     let paths = import_selected(data, &names)?;
     let mut digest = Sha256::new();
     digest.update(FORMAT.as_bytes());
+    if let Some(allowed) = &allowed { digest.update(b"vocab-allowlist-v1"); digest.update(serde_json::to_vec(allowed)?); }
     for path in &paths { digest.update(metadata(path)?.fingerprint.as_bytes()); }
     let fingerprint = format!("{:x}", digest.finalize());
     let cache = data.dataset_dir.join(".cache");
@@ -458,8 +461,9 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
         crate::term_err!("Merged {name} without re-parsing or re-normalizing ink");
     }
     let transaction = db.transaction()?;
+    filter_union(&transaction, &mut meta, allowed.as_ref())?;
     finish(&transaction, &mut meta)?;
-    ensure!(meta.accepted.contains_key("train"), "union contains no training examples");
+    ensure!(meta.accepted.contains_key("train"), "union contains no training examples; widen your vocabulary allowlist");
     transaction.commit()?;
     publish(db, &path, &output, &fingerprint)?;
     for line in meta.report_lines() { crate::term_err!("{line}"); }
@@ -551,6 +555,14 @@ mod tests {
         let union = prepare_selected(&data, &["hwrt".into(), "crohme".into()])?;
         let meta = metadata(&union)?;
         assert_eq!(meta.accepted.values().sum::<usize>(), 2);
+        let mut data = data;
+        let file = tmp.path().join("allow.json");
+        fs::write(&file, r#"["x"]"#)?;
+        data.vocab_file = Some(file);
+        let filtered = prepare_selected(&data, &["hwrt".into(), "crohme".into()])?;
+        assert_ne!(union, filtered);
+        assert_eq!(metadata(&filtered)?.accepted.values().sum::<usize>(), 2);
+        assert_eq!(paths, import_selected(&data, &["hwrt".into(), "crohme23".into()])?);
         Ok(())
     }
 

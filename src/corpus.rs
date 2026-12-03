@@ -1,6 +1,6 @@
 //! Streaming MathWriting preparation and deterministic length-bucketed batching.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -92,6 +92,70 @@ pub struct Metadata {
     pub rejection_examples: BTreeMap<String, String>,
     #[serde(default)]
     pub datasets: BTreeMap<String, DatasetStats>,
+    #[serde(default)]
+    pub relast_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocabulary_filter: Option<VocabularyFilter>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VocabularyFilter {
+    pub allowed: Vec<String>,
+    pub removed: BTreeMap<String, usize>,
+    pub excluded_symbols: BTreeMap<String, usize>,
+}
+
+/// A JSON array of selected ReLaST tokens. Aliases are canonicalized and
+/// structural bookkeeping tokens are automatically retained.
+pub(super) fn load_allowlist(data: &crate::config::Data) -> Result<Option<BTreeSet<String>>> {
+    let Some(path) = &data.vocab_file else { return Ok(None); };
+    let text = fs::read_to_string(path).with_context(|| format!("read vocabulary {}", path.display()))?;
+    let selected: Vec<String> = serde_json::from_str(&text)
+        .with_context(|| format!("{} must contain a JSON array of token strings", path.display()))?;
+    ensure!(selected.iter().all(|s| !s.trim().is_empty()), "empty vocabulary token");
+    let mut allowed: BTreeSet<String> = selected.into_iter()
+        .filter(|s| !matches!(s.as_str(), "<pad>" | "<unk>"))
+        .map(|s| crate::relast::canonical_symbol(&s).to_owned()).collect();
+    ensure!(allowed.iter().any(|s| !crate::relast::structural_token(s)), "vocabulary contains no selected symbols");
+    allowed.extend(["<empty>", "<table>", "<row>", "<cell>"].map(str::to_owned));
+    Ok(Some(allowed))
+}
+
+/// Filter complete samples once, before publishing the immutable union. No
+/// token filtering, reparsing, or additional work happens on the GPU hot path.
+pub(super) fn filter_union(db: &Connection, meta: &mut Metadata, allowed: Option<&BTreeSet<String>>) -> Result<()> {
+    let Some(allowed) = allowed else { return Ok(()); };
+    let mut filter = VocabularyFilter {
+        allowed: allowed.iter().cloned().collect(),
+        removed: BTreeMap::new(), excluded_symbols: BTreeMap::new(),
+    };
+    let mut remove = Vec::new();
+    {
+        let mut stmt = db.prepare("SELECT id, split, graph FROM ink ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let graph = unpack_graph(row.get_ref(2)?)?;
+            let mut excluded = false;
+            for Row(symbol, ..) in graph {
+                if !allowed.contains(&symbol) {
+                    *filter.excluded_symbols.entry(symbol).or_default() += 1;
+                    excluded = true;
+                }
+            }
+            if excluded {
+                remove.push(row.get::<_, i64>(0)?);
+                *filter.removed.entry(row.get::<_, String>(1)?).or_default() += 1;
+            }
+        }
+    }
+    {
+        let mut delete = db.prepare("DELETE FROM ink WHERE id = ?")?;
+        for id in remove { delete.execute([id])?; }
+    }
+    let remaining: usize = db.query_row("SELECT count(*) FROM ink WHERE split = 'train'", [], |row| row.get(0))?;
+    ensure!(remaining > 0, "vocabulary allowlist excludes every training sample; add more tokens");
+    meta.vocabulary_filter = Some(filter);
+    Ok(())
 }
 
 fn read_ink(xml: &str, label_kind: &str) -> Result<(String, Vec<Vec<Point>>)> {
@@ -282,6 +346,8 @@ pub fn prepare(
         rejected: BTreeMap::new(),
         rejection_examples: BTreeMap::new(),
         datasets: BTreeMap::new(),
+        relast_version: crate::relast::VERSION,
+        vocabulary_filter: None,
     };
     let transaction = db.transaction()?;
     let file = File::open(archive)
@@ -422,7 +488,7 @@ impl Metadata {
     pub fn report_lines(&self) -> Vec<String> {
         let mut lines = vec![
             format!("Datasets: {} | corpus {}", self.archive, self.fingerprint),
-            format!("Limits: {} points, {} tokens", self.max_points, self.max_tokens),
+            format!("Limits: {} points, {} tokens | ReLaST v{}", self.max_points, self.max_tokens, self.relast_version),
             format!("Combined unique samples: {} | train {} | valid {} | test {}",
                 self.accepted.values().sum::<usize>(),
                 self.accepted.get("train").copied().unwrap_or(0),
@@ -439,9 +505,20 @@ impl Metadata {
             for (reason, count) in &stats.skipped { lines.push(format!("    skipped {count}: {reason}")); }
             for (reason, count) in &stats.rejected { lines.push(format!("    rejected {count}: {reason}")); }
         }
+        let filtered = self.vocabulary_filter.as_ref().map_or(0, |filter| filter.removed.values().sum::<usize>());
         if !self.datasets.is_empty() {
             let before = self.datasets.values().map(|stats| stats.accepted.values().sum::<usize>()).sum::<usize>();
-            lines.push(format!("Deduplicated: {} records", before.saturating_sub(self.accepted.values().sum::<usize>())));
+            lines.push(format!("Deduplicated: {} records", before.saturating_sub(self.accepted.values().sum::<usize>() + filtered)));
+        }
+        if let Some(filter) = &self.vocabulary_filter {
+            lines.push(format!("Vocabulary filter: {} allowed tokens | {} excluded complete samples | train {} | valid {} | test {}",
+                filter.allowed.len(), filtered, filter.removed.get("train").copied().unwrap_or(0),
+                filter.removed.get("valid").copied().unwrap_or(0), filter.removed.get("test").copied().unwrap_or(0)));
+            let mut symbols: Vec<_> = filter.excluded_symbols.iter().collect();
+            symbols.sort_by(|a,b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            for (symbol, count) in symbols {
+                lines.push(format!("  excluded symbol {symbol:?}: {count} occurrences"));
+            }
         }
         for (reason, example) in &self.rejection_examples {
             lines.push(format!("  rejection example [{reason}]: {example}"));

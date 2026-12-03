@@ -78,6 +78,8 @@ struct Manifest {
     stage: Stage,
     step: usize,
     corpus: String,
+    #[serde(default)]
+    relast_version: u32,
     max_points: usize,
     max_tokens: usize,
     tokens: Vec<String>,
@@ -739,6 +741,7 @@ pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Resul
         next: meta.fingerprint.clone(), datasets: meta.archive.clone(),
     });
     manifest.corpus = meta.fingerprint;
+    manifest.relast_version = meta.relast_version;
     manifest.selection.splits = splits;
     checkpoint::replace_manifest(&latest, &tensors, &serde_json::to_vec(&manifest)?)?;
     log.line(format_args!("Migrated to {} | saved step {} | original checkpoint {}",
@@ -760,7 +763,7 @@ pub fn status_stage(run: &Path, stage: Option<Stage>) -> Result<()> {
     crate::term_out!("Run: {}", run.display());
     crate::term_out!("Stage: {} | mode: {} | saved step: {}", manifest.stage.name(),
         if manifest.finetune.is_some() { "fine-tune" } else { "base" }, manifest.step);
-    crate::term_out!("Corpus: {} | vocabulary: {} tokens | batch: {} x {}", manifest.corpus, manifest.tokens.len(), manifest.batch_size, manifest.accumulation_steps);
+    crate::term_out!("Corpus: {} | vocabulary: {} tokens | ReLaST v{} | batch: {} x {}", manifest.corpus, manifest.tokens.len(), manifest.relast_version, manifest.batch_size, manifest.accumulation_steps);
     crate::term_out!("Model: width {} | latent {} | layers {} | heads {}", manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads);
     if let Some(origin) = manifest.finetune {
         crate::term_out!("Parent: {} | parent step: {} | LR scale: {}", origin.checkpoint.display(), origin.step, origin.learning_rate_scale);
@@ -971,6 +974,7 @@ fn train_on(
         stage,
         step: 0,
         corpus: corpus.fingerprint,
+        relast_version: corpus.relast_version,
         max_points,
         max_tokens,
         tokens,
@@ -1706,6 +1710,9 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
         "--points must be between 1 and {}",
         saved.max_points
     );
+    if saved.relast_version != relast::VERSION {
+        crate::term_err!("WARNING: checkpoint used an older ReLaST representation; current sampling uses v{}", relast::VERSION);
+    }
     let vocab = saved.tokens.iter().cloned().zip(0_i64..).collect();
     let prompt = sample_prompt(latex, &rows, &vocab, saved.max_tokens)?;
     let gpu = runtime::rocm(&cfg.runtime)?;

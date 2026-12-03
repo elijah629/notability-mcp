@@ -1,3 +1,17 @@
+## ReLaST v2 and vocabulary selection
+
+The default parser now expands named functions such as `\sin`, `\log`, and `\lim` into handwritten letters, canonicalizes equivalent glyphs, preserves distinct script/double-struck wrappers, handles text wrappers, and keeps enclosures structurally distinct. Relation IDs and graph tensor layout are unchanged. Native dataset imports and union caches use new content keys; existing cached corpora/checkpoints are left intact. There is no parser opt-in. Sampling an older DiT uses the new parser and warns about compatibility; train a fresh DiT for the new representation.
+
+Export the observed training tokens as a JSON array, edit that file to keep only desired tokens, then preview or train:
+
+```sh
+nix develop -c cargo run --release --locked -- vocab --sets mathwriting,crohme23,hwrt | save -f vocab.json
+nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme23,hwrt --vocab vocab.json
+nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json --steps 150000
+```
+
+The optional `data.vocab_file` config setting also selects the allowlist. Filtering rejects entire samples containing an excluded token across all three splits, not individual labels or strokes. `<table>`, `<row>`, `<cell>`, and `<empty>` are retained automatically; `<pad>` and `<unk>` remain reserved model IDs. The file is normalized, sorted and included in the union fingerprint; changing it rebuilds only the union, not prepared source caches. Resume uses the saved filtered corpus. Imports remain unfiltered. Logs report excluded counts by split and offending symbols. The JSON array is emitted alone on stdout by `vocab`. The export lists observed training tokens; validation-only and test-only tokens are not included. `save -f` in the example is Nushell syntax.
+
 # Multi-dataset training (new CLI)
 
 MathWriting is human-only: synthetic inks are excluded, including when reading previously converted archives. All real records, including isolated symbols and former official train/validation/test splits, are pooled. Rust independently partitions the union by trajectory hash (approximately 90/5/5). Reconvert MathWriting to recover isolated symbols excluded by earlier converters. These new splits are not official benchmarks, and a resumed model may already have seen some newly held-out ink. To expand an existing base run without restarting:

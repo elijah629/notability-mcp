@@ -31,7 +31,9 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
     ensure!(names.windows(2).all(|w| w[0] != w[1]), "duplicate dataset");
     let mut inputs = Vec::new();
     let mut key = Sha256::new();
-    key.update(serde_json::to_vec(&("union-v3-pooled-human", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
+    key.update(serde_json::to_vec(&("union-v4-relast", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
+    let allowed = load_allowlist(data)?;
+    if let Some(allowed) = &allowed { key.update(b"vocab-allowlist-v1"); key.update(serde_json::to_vec(allowed)?); }
     for name in &names {
         ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid dataset name {name:?}");
         ensure!(!name.to_ascii_lowercase().contains("casia"), "CASIA is not supported");
@@ -74,6 +76,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         max_points: data.max_points, max_tokens: data.max_tokens, limit: data.prepare_limit_per_split,
         frequencies: BTreeMap::new(), seen: BTreeMap::new(), accepted: BTreeMap::new(),
         rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(), datasets: BTreeMap::new(),
+        relast_version: crate::relast::VERSION, vocabulary_filter: None,
     };
     let transaction = db.transaction()?;
     {
@@ -150,6 +153,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
             summary.datasets.insert(name.to_string(), stats);
         }
     }
+    filter_union(&transaction, &mut summary, allowed.as_ref())?;
     {
         let mut stmt = transaction.prepare("SELECT split, graph FROM ink ORDER BY id")?;
         let mut rows = stmt.query([])?;
@@ -184,6 +188,38 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn allowlist_filters_whole_samples_and_cache_key() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut data = crate::config::Data { dataset_dir: tmp.path().into(), ..Default::default() };
+        let directory = tmp.path().join("custom");
+        fs::create_dir_all(&directory)?;
+        let mut writer = flate2::write::GzEncoder::new(File::create(directory.join("ink.jsonl.gz"))?, flate2::Compression::fast());
+        for i in 1..=64 {
+            for latex in ["x", "x+y"] {
+                writeln!(writer, "{}", serde_json::json!({"id": format!("{i}-{latex}"), "latex": latex,
+                    "strokes": [[[0.,0.],[1.,i as f64 / 64.],[2.,0.]]]}))?;
+            }
+        }
+        writer.finish()?;
+        let sets = ["custom".to_owned()];
+        let unfiltered = super::super::prepare_selected(&data, &sets)?;
+        let allowlist = tmp.path().join("vocab.json");
+        fs::write(&allowlist, r#"["x"]"#)?;
+        data.vocab_file = Some(allowlist.clone());
+        let filtered = super::super::prepare_selected(&data, &sets)?;
+        assert_ne!(unfiltered, filtered);
+        let meta = metadata(&filtered)?;
+        assert_eq!(meta.accepted.values().sum::<usize>(), 64);
+        assert_eq!(meta.vocabulary_filter.as_ref().unwrap().removed.values().sum::<usize>(), 64);
+        assert_eq!(fit_vocabulary(&meta, &["train".into()])?, vec!["<pad>", "<unk>", "x"]);
+        fs::write(allowlist, r#"["y","+","x"]"#)?;
+        let full = super::super::prepare_selected(&data, &sets)?;
+        assert_ne!(filtered, full);
+        assert_eq!(metadata(&full)?.accepted.values().sum::<usize>(), 128);
+        Ok(())
+    }
 
     #[test]
     fn split_thresholds() {

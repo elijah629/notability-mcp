@@ -180,6 +180,7 @@ pub struct Data {
     pub archive: PathBuf,
     pub database: PathBuf,
     pub dataset_dir: PathBuf,
+    pub vocab_file: Option<PathBuf>,
     #[serde(skip)]
     pub migrate_data: bool,
     pub prepare_splits: Vec<String>,
@@ -198,6 +199,7 @@ impl Default for Data {
             archive: "data/mathwriting/mathwriting-2024.tgz".into(),
             database: "data/mathwriting/mathwriting.sqlite".into(),
             dataset_dir: "data".into(),
+            vocab_file: None,
             migrate_data: false,
             prepare_splits: ["train", "valid", "test"].map(str::to_owned).to_vec(),
             prepare_limit_per_split: None,

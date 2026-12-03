@@ -5,3 +5,5 @@
 - Fit vocabulary on training splits. Reserve validation for development and test for final evaluation. Report free-generation quality separately from reconstruction and denoising loss.
 - Use Muon for hidden weight matrices, AdamW for DiT auxiliary parameters, and retain RMSprop for VAE checkpoint compatibility.
 - Check and commit each coherent completed change.
+
+- ReLaST v2 is the default parser; bump prepared corpus format on graph changes. Vocabulary allowlists are JSON arrays passed with --vocab PATH or data.vocab_file; filter whole samples when preparing a union, never inside GPU training.

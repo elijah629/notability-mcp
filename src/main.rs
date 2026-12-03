@@ -30,7 +30,8 @@ Usage: nix run .#pipeline -- [--config PATH] <action>
   model <vae|dit> <operation>  Train, resume, migrate, fine_tune, status
   model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
-  inspect --sets a,b   Show combined corpus statistics
+  inspect --sets a,b [--vocab PATH]   Show combined corpus statistics
+  vocab --sets a,b [--vocab PATH]     Export observed training tokens as a JSON array
   evaluate --sets a,b  Evaluate the selected combined corpus
   Legacy train_vae, train_dit, finetune_dit remain available
   evaluate   Measure held-out losses
@@ -65,14 +66,14 @@ Usage: nix run .#pipeline -- sample '<latex>' [options]
 const MODEL_USAGE: &str = "\
 Usage: diffmath model <vae|dit> <operation>
 
-  train --sets NAME[,NAME...] [--steps N] [--vae-checkpoint PATH]
+  train --sets NAME[,NAME...] [--vocab PATH] [--steps N] [--vae-checkpoint PATH]
       Start a new automatically named base run.
   resume RUN [--steps N]
       Continue the same run on its saved corpus. Steps are total updates.
-  migrate RUN --sets NAME[,NAME...]
+  migrate RUN --sets NAME[,NAME...] [--vocab PATH]
       Replace a base run's corpus reference, without training or GPU access.
       Preserve checkpoint weights, optimizer, step, vocabulary and a backup.
-  fine_tune CHECKPOINT --sets NAME[,NAME...] [--steps N] [--lr-scale N]
+  fine_tune CHECKPOINT --sets NAME[,NAME...] [--vocab PATH] [--steps N] [--lr-scale N]
       Branch into a new automatically named run; steps count new updates.
   status RUN
       Show checkpoint details without training.
@@ -83,6 +84,7 @@ The legacy train and finetune commands are still accepted.";
 const TRAIN_USAGE: &str = "\
 Usage: diffmath train <vae|dit> --sets NAME[,NAME...] [options]
 
+  --vocab PATH            JSON allowlist; drop complete samples with other symbols
   --from PATH             Fine-tune from a checkpoint into a new generated run
   --resume RUN            Resume an existing run (including a fine-tuned run)
   --migrate-data          Explicitly switch a base run to the selected datasets
@@ -98,6 +100,7 @@ corpus without resetting step/optimizer. Without --sets, resume finds its cached
 #[derive(Default)]
 struct TrainRequest {
     sets: Vec<String>,
+    vocab: Option<PathBuf>,
     from: Option<PathBuf>,
     resume: Option<PathBuf>,
     migrate_data: bool,
@@ -143,16 +146,34 @@ enum Action {
     Datasets,
     Status(PathBuf),
     ModelStatus(Stage, PathBuf),
-    Migrate(Stage, PathBuf, Vec<String>),
+    Migrate(Stage, PathBuf, Vec<String>, Option<PathBuf>),
     Prepare,
     Inspect,
     Train(Stage, bool),
     SelectedTrain(Stage, TrainRequest),
-    SelectedCorpus(String, Vec<String>),
+    SelectedCorpus(String, Vec<String>, Option<PathBuf>),
     Finetune(bool),
     Evaluate,
     Sample(String, SampleRequest),
     Help(&'static str),
+}
+
+fn parse_corpus_flags(mut args: impl Iterator<Item = OsString>) -> Result<(Vec<String>, Option<PathBuf>)> {
+    let mut sets = None;
+    let mut vocab = None;
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().context("option must be UTF-8")?;
+        let (flag, inline) = text.split_once('=').map_or((text, None), |(f,v)| (f, Some(v)));
+        let value = inline.map(OsString::from).or_else(|| args.next())
+            .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+            .with_context(|| format!("{flag} requires a value"))?;
+        match flag {
+            "--sets" if sets.is_none() => sets = Some(parse_sets(value)?),
+            "--vocab" if vocab.is_none() => vocab = Some(PathBuf::from(value)),
+            _ => bail!("unknown or repeated option {flag}"),
+        }
+    }
+    Ok((sets.context("--sets NAME[,NAME...] is required")?, vocab))
 }
 
 impl Action {
@@ -161,17 +182,19 @@ impl Action {
             "device" => Self::Device,
             "datasets" => Self::Datasets,
             "status" => Self::Status(args.next().context("status requires a run directory or checkpoint")?.into()),
-            "import" | "prepare" | "inspect" | "evaluate" => {
+            "import" | "prepare" | "inspect" | "evaluate" | "vocab" => {
                 match args.next() {
                     None => match name {
                         "prepare" => Self::Prepare,
                         "inspect" => Self::Inspect,
-                        "import" => bail!("import requires --sets NAME[,NAME...]"),
+                        "import" | "vocab" => bail!("{name} requires --sets NAME[,NAME...]"),
                         _ => Self::Evaluate,
                     },
-                    Some(flag) if flag == "--sets" => Self::SelectedCorpus(
-                        name.into(), parse_sets(args.next().context("--sets requires names")?)?),
-                    _ => bail!("expected --sets NAME[,NAME...]"),
+                    Some(first) => {
+                        let (sets, vocab) = parse_corpus_flags(std::iter::once(first).chain(args))?;
+                        ensure!(name != "import" || vocab.is_none(), "import is unfiltered; use prepare, inspect, or model train with --vocab");
+                        return Ok(Self::SelectedCorpus(name.into(), sets, vocab));
+                    }
                 }
             }
             "model" => return Self::parse_model(args),
@@ -228,15 +251,15 @@ impl Action {
         }
         if operation == "migrate" {
             let run = take_path(&mut rest)?;
-            ensure!(rest.len() == 2 && rest[0] == "--sets", "usage: model {} migrate RUN --sets NAME[,NAME...]", stage.name());
-            return Ok(Self::Migrate(stage, run, parse_sets(rest.remove(1))?));
+            let (sets, vocab) = parse_corpus_flags(rest.into_iter())?;
+            return Ok(Self::Migrate(stage, run, sets, vocab));
         }
         // Translate only the flags relevant to each operation into the existing
         // request type; conflicting legacy mode flags are never accepted here.
         let permitted: &[&str] = match operation {
-            "train" => &["--sets", "--steps", "--vae-checkpoint"],
+            "train" => &["--sets", "--vocab", "--steps", "--vae-checkpoint"],
             "resume" => &["--steps"],
-            "fine_tune" | "fine-tune" | "finetune" => &["--sets", "--steps", "--lr-scale"],
+            "fine_tune" | "fine-tune" | "finetune" => &["--sets", "--vocab", "--steps", "--lr-scale"],
             _ => bail!("unknown model operation {operation:?}\n\n{MODEL_USAGE}"),
         };
         let mut translated = vec![OsString::from(stage.name())];
@@ -280,6 +303,7 @@ impl Action {
                 .with_context(|| format!("{flag} requires a value"))?;
             match flag {
                 "--sets" if request.sets.is_empty() => request.sets = parse_sets(value)?,
+                "--vocab" if request.vocab.is_none() => request.vocab = Some(value.into()),
                 "--from" if request.from.is_none() => request.from = Some(value.into()),
                 "--resume" if request.resume.is_none() => request.resume = Some(value.into()),
                 "--steps" if request.steps.is_none() => request.steps = Some(sample_number(flag, value)?),
@@ -291,6 +315,7 @@ impl Action {
         ensure!(request.from.is_none() || request.resume.is_none(), "--from and --resume are mutually exclusive");
         ensure!(!request.migrate_data || (request.resume.is_some() && !request.sets.is_empty()), "--migrate-data requires --resume RUN and --sets NAME[,NAME...]");
         ensure!(!request.sets.is_empty() || request.resume.is_some(), "--sets is required for new runs");
+        ensure!(request.vocab.is_none() || !request.sets.is_empty(), "--vocab requires --sets; resume uses the saved corpus");
         ensure!(request.lr_scale.is_none() || request.from.is_some(), "--lr-scale requires --from");
         ensure!(request.vae_checkpoint.is_none() || (stage == Stage::Dit && request.from.is_none() && request.resume.is_none()), "--vae-checkpoint only applies to a new DiT");
         Ok(Self::SelectedTrain(stage, request))
@@ -384,7 +409,10 @@ fn run() -> Result<()> {
     match action {
         Action::Status(run) => training::status(&run)?,
         Action::ModelStatus(stage, run) => training::status_stage(&run, Some(stage))?,
-        Action::Migrate(stage, run, sets) => training::migrate(&settings, stage, &run, &sets)?,
+        Action::Migrate(stage, run, sets, vocab) => {
+            if vocab.is_some() { settings.data.vocab_file = vocab; }
+            training::migrate(&settings, stage, &run, &sets)?;
+        }
         Action::Datasets => {
             let root = &settings.data.dataset_dir;
             crate::term_out!("Datasets in {}:", root.display());
@@ -403,6 +431,7 @@ fn run() -> Result<()> {
         }
         Action::Prepare => {
             let data = &settings.data;
+            ensure!(data.vocab_file.is_none(), "vocabulary filtering requires prepare --sets NAME[,NAME...]");
             data.validate_prepare()?;
             let metadata = corpus::prepare(
                 &data.archive,
@@ -425,6 +454,7 @@ fn run() -> Result<()> {
             );
         }
         Action::Train(stage, resume) => {
+            ensure!(settings.data.vocab_file.is_none(), "vocabulary filtering requires model train --sets NAME[,NAME...]");
             if !resume {
                 let run = generated_run(stage, false, &["legacy".into()])?;
                 crate::term_out!("Run: {}", run.display());
@@ -435,7 +465,8 @@ fn run() -> Result<()> {
             }
             training::train(&settings, stage, resume)?;
         }
-        Action::SelectedCorpus(action, sets) => {
+        Action::SelectedCorpus(action, sets, vocab) => {
+            if vocab.is_some() { settings.data.vocab_file = vocab; }
             if action == "import" {
                 for path in corpus::import_selected(&settings.data, &sets)? {
                     crate::term_out!("Prepared: {}", path.display());
@@ -452,10 +483,17 @@ fn run() -> Result<()> {
                     print_metadata(&meta)?;
                 }
                 "evaluate" => training::evaluate(&settings)?,
+                "vocab" => {
+                    let meta = corpus::metadata(&settings.data.database)?;
+                    // JSON only on stdout so Nushell can pipe this directly to save.
+                    let tokens = corpus::fit_vocabulary(&meta, &["train".into()])?;
+                    println!("{}", serde_json::to_string_pretty(&tokens)?);
+                }
                 _ => unreachable!(),
             }
         }
         Action::SelectedTrain(stage, request) => {
+            if request.vocab.is_some() { settings.data.vocab_file = request.vocab; }
             settings.data.migrate_data = request.migrate_data;
             if !request.sets.is_empty() {
                 settings.data.database = corpus::prepare_selected(&settings.data, &request.sets)?;
@@ -515,6 +553,7 @@ fn run() -> Result<()> {
             }
         }
         Action::Finetune(resume) => {
+            ensure!(settings.data.vocab_file.is_none(), "vocabulary filtering requires model fine_tune --sets NAME[,NAME...]");
             if !resume {
                 let run = generated_run(Stage::Dit, true, &["legacy".into()])?;
                 crate::term_out!("Run: {}", run.display());
@@ -560,12 +599,15 @@ mod tests {
     fn model_operations_are_explicit() -> Result<()> {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(parse(&["vae", "train", "--sets", "mathwriting"])?, Action::SelectedTrain(Stage::Vae, _)));
-        assert!(matches!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "mathwriting,hwrt"])?, Action::Migrate(Stage::Vae, _, _)));
+        assert!(matches!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "mathwriting,hwrt"])?, Action::Migrate(Stage::Vae, _, _, _)));
         assert!(matches!(parse(&["dit", "status", "runs/dit-old"])?, Action::ModelStatus(Stage::Dit, _)));
         let Action::SelectedTrain(Stage::Vae, resume) = parse(&["vae", "resume", "runs/vae-old", "--steps", "150000"])? else { panic!("expected resume"); };
         assert!(resume.resume.is_some() && resume.sets.is_empty() && !resume.migrate_data);
         let Action::SelectedTrain(Stage::Dit, fine) = parse(&["dit", "fine_tune", "runs/dit-old", "--sets", "hwrt", "--lr-scale", "0.1"])? else { panic!("expected branch"); };
         assert!(fine.from.is_some() && fine.resume.is_none());
+        let Action::SelectedTrain(Stage::Vae, limited) = parse(&["vae", "train", "--sets", "hwrt", "--vocab", "vocab.json"])? else { panic!("expected limited run"); };
+        assert_eq!(limited.vocab.as_deref(), Some(Path::new("vocab.json")));
+        assert!(parse(&["vae", "resume", "runs/vae-old", "--vocab", "vocab.json"]).is_err());
         assert!(parse(&["vae", "resume", "runs/vae-old", "--sets", "hwrt"]).is_err());
         assert!(parse(&["vae", "train", "--sets", "hwrt", "--resume", "runs/vae-old"]).is_err());
         assert!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "hwrt", "--steps", "5"]).is_err());

@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+pub const VERSION: u32 = 2;
+
 pub const RELATIONS: [&str; 10] = [
     "root", "right", "sup", "sub", "above", "below", "inside", "index", "row", "cell",
 ];
@@ -72,9 +74,40 @@ fn ignored(token: &str) -> bool {
             | r"\;"
             | r"\:"
             | r"\!"
+            | r"\ "
+            | r"\enskip"
+            | r"\medspace"
+            | r"\thickspace"
             | "\\"
             | "~"
     )
+}
+
+// Named operators are handwritten letter sequences, not indivisible glyphs.
+fn operator_letters(token: &str) -> Option<&'static str> {
+    Some(match token {
+        r"\sin" => "s i n", r"\cos" => "c o s", r"\tan" => "t a n",
+        r"\cot" => "c o t", r"\sec" => "s e c", r"\csc" => "c s c",
+        r"\sinh" => "s i n h", r"\cosh" => "c o s h", r"\tanh" => "t a n h",
+        r"\coth" => "c o t h", r"\arcsin" => "a r c s i n",
+        r"\arccos" => "a r c c o s", r"\arctan" => "a r c t a n",
+        r"\log" => "l o g", r"\ln" => "l n", r"\lg" => "l g",
+        r"\exp" => "e x p", r"\lim" => "l i m", r"\limsup" => "l i m s u p",
+        r"\liminf" => "l i m i n f", r"\sup" => "s u p", r"\inf" => "i n f",
+        r"\min" => "m i n", r"\max" => "m a x", r"\det" => "d e t",
+        r"\dim" => "d i m", r"\deg" => "d e g", r"\gcd" => "g c d",
+        r"\ker" => "k e r", r"\hom" => "h o m", r"\arg" => "a r g",
+        r"\Pr" => "P r", r"\mod" | r"\bmod" => "m o d",
+        _ => return None,
+    })
+}
+
+fn font_wrapper(token: &str) -> bool {
+    matches!(token, r"\mathbb" | r"\mathds" | r"\mathcal" | r"\mathscr" | r"\mathfrak")
+}
+
+pub fn structural_token(token: &str) -> bool {
+    matches!(token, "<empty>" | "<table>" | "<row>" | "<cell>")
 }
 
 fn tokenize(text: &str) -> Result<Vec<&str>> {
@@ -197,7 +230,10 @@ impl<'a> Parser<'a> {
     fn argument(&mut self) -> Result<Vec<usize>> {
         self.push_depth()?;
         while self.peek().is_some_and(ignored) {
-            self.take()?;
+            let modifier = self.take()?;
+            if matches!(modifier, r"\left" | r"\right" | r"\middle") && self.peek() == Some(".") {
+                self.take()?;
+            }
         }
         let mut nodes = Vec::new();
         self.atom(&mut nodes)?;
@@ -226,10 +262,10 @@ impl<'a> Parser<'a> {
         let (first, last) = match name.as_str() {
             "pmatrix" => (Some("("), Some(")")),
             "bmatrix" => (Some("["), Some("]")),
-            "Bmatrix" => (Some("{"), Some("}")),
+            "Bmatrix" => (Some(r"\{"), Some(r"\}")),
             "vmatrix" => (Some("|"), Some("|")),
-            "Vmatrix" => (Some("‖"), Some("‖")),
-            "cases" | "dcases" => (Some("{"), None),
+            "Vmatrix" => (Some(r"\Vert"), Some(r"\Vert")),
+            "cases" | "dcases" => (Some(r"\{"), None),
             "matrix" | "smallmatrix" | "array" | "aligned" | "alignedat" | "align" | "align*"
             | "gathered" | "gather" | "gather*" | "split" | "eqnarray" | "eqnarray*" => {
                 (None, None)
@@ -292,22 +328,59 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
 
+        if let Some(letters) = operator_letters(token) {
+            output.extend(letters.split_ascii_whitespace().map(|letter| self.push(letter)));
+            return Ok(());
+        }
+        if font_wrapper(token) {
+            let node = self.push(token);
+            let argument = self.argument()?;
+            ensure!(!argument.is_empty(), "{token} requires a visible argument");
+            self.attach(node, Relation::Inside, &argument);
+            output.push(node);
+            return Ok(());
+        }
         let symbol = match token {
             r"\dfrac" | r"\tfrac" | r"\cfrac" => r"\frac",
             r"\tbinom" | r"\dbinom" => r"\binom",
             r"\lbrace" => r"\{",
             r"\rbrace" => r"\}",
-            r"\lvert" | r"\rvert" => "|",
-            _ => token,
+            r"\lvert" | r"\rvert" | r"\vert" => "|",
+            "{" | "}" => token,
+            _ => canonical_symbol(token),
         };
         match symbol {
             "{" => output.extend(self.group("}")?),
             "}" | "&" | r"\\" | r"\end" | "^" | "_" => bail!("unexpected {token:?}"),
             r"\begin" => self.table(output)?,
-            r"\mathrm" | r"\mathbf" | r"\mathit" | r"\mathsf" | r"\mathtt" | r"\mathcal"
-            | r"\mathbb" | r"\mathfrak" | r"\boldsymbol" | r"\bm" | r"\operatorname" | r"\text"
-            | r"\textbf" | r"\textrm" | r"\textit" | r"\mathnormal" => {
+            r"\operatorname" => {
+                if self.peek() == Some("*") { self.take()?; }
                 output.extend(self.argument()?);
+            }
+            r"\mathrm" | r"\mathbf" | r"\mathit" | r"\mathsf" | r"\mathtt"
+            | r"\boldsymbol" | r"\bm" | r"\text" | r"\mbox" | r"\hbox"
+            | r"\textbf" | r"\textrm" | r"\textit" | r"\mathnormal"
+            | r"\textnormal" | r"\textsf" | r"\texttt" | r"\mathop" => {
+                output.extend(self.argument()?);
+            }
+            r"\pmod" => {
+                output.push(self.push("("));
+                for letter in ["m", "o", "d"] { output.push(self.push(letter)); }
+                output.extend(self.argument()?);
+                output.push(self.push(")"));
+            }
+            r"\not" => {
+                let next = self.take()?;
+                let combined = match canonical_symbol(next) {
+                    "=" => r"\ne", r"\in" => r"\notin",
+                    r"\le" => r"\nleq", r"\ge" => r"\ngeq",
+                    r"\subseteq" => r"\nsubseteq", r"\supseteq" => r"\nsupseteq",
+                    r"\equiv" => r"\nequiv", _ => bail!("unsupported negated symbol {next:?}"),
+                };
+                output.push(self.push(combined));
+            }
+            r"\phantom" | r"\hphantom" | r"\vphantom" => {
+                self.argument()?;
             }
             r"\frac" | r"\binom" => {
                 let node = self.push(symbol);
@@ -361,13 +434,10 @@ impl<'a> Parser<'a> {
             | r"\overbrace"
             | r"\underbrace"
             | r"\boxed"
-            | r"\fbox"
-            | r"\phantom"
-            | r"\hphantom"
-            | r"\vphantom" => {
+            | r"\fbox" => {
                 let relation = match token {
                     r"\underline" | r"\underbrace" => Relation::Above,
-                    r"\boxed" | r"\fbox" | r"\phantom" | r"\hphantom" | r"\vphantom" => {
+                    r"\boxed" | r"\fbox" => {
                         Relation::Inside
                     }
                     _ => Relation::Below,
@@ -385,6 +455,14 @@ impl<'a> Parser<'a> {
 
 pub fn parse(text: &str) -> Result<Vec<Row>> {
     let tokens = tokenize(text)?;
+    // Real isolated-symbol corpora can label a drawn radical, fraction bar or
+    // accent without the argument that an expression would require.
+    if let [token] = tokens.as_slice()
+        && matches!(*token, r"\sqrt" | r"\frac" | r"\hat" | r"\bar" | r"\vec" |
+            r"\tilde" | r"\dot" | r"\ddot" | r"\check" | r"\overline" | r"\underline")
+    {
+        return Ok(vec![Row(canonical_symbol(token).to_owned(), 0, 0, -1)]);
+    }
     let mut parser = Parser {
         nodes: Vec::with_capacity(tokens.len()),
         tokens,
@@ -411,7 +489,7 @@ pub fn parse(text: &str) -> Result<Vec<Row>> {
 
 pub fn symbol_count(rows: &[Row]) -> i64 {
     rows.iter()
-        .filter(|row| !matches!(row.0.as_str(), "<empty>" | "<table>" | "<row>" | "<cell>"))
+        .filter(|row| !structural_token(&row.0) && !font_wrapper(&row.0))
         .count() as i64
 }
 
@@ -434,16 +512,16 @@ const SYMBOL_ALIASES: &[&[&str]] = &[
     &[r"\land", r"\wedge", "∧"],
     &[r"\lor", r"\vee", "∨"],
     &[r"\lnot", r"\neg", "¬"],
-    &[r"\lt", "<"],
-    &[r"\gt", ">"],
-    &[r"\lbrack", "["],
-    &[r"\rbrack", "]"],
-    &[r"\lbrace", r"\{", "{"],
-    &[r"\rbrace", r"\}", "}"],
-    &[r"\vert", r"\lvert", r"\rvert", r"\mid", "|"],
+    &["<", r"\lt"],
+    &[">", r"\gt"],
+    &["[", r"\lbrack"],
+    &["]", r"\rbrack"],
+    &[r"\{", r"\lbrace", "{"],
+    &[r"\}", r"\rbrace", "}"],
+    &["|", r"\vert", r"\lvert", r"\rvert", r"\mid"],
     &[r"\bot", r"\perp", "⊥"],
     &[r"\Vert", r"\lVert", r"\rVert", r"\|", "‖"],
-    &[r"\ast", "*", "∗"],
+    &["*", r"\ast", "∗"],
     &[r"\cdot", "⋅"],
     &[r"\times", "×"],
     &[r"\div", "÷"],
@@ -510,7 +588,16 @@ const SYMBOL_ALIASES: &[&[&str]] = &[
     &[r"\sqcup", "⊔"],
     &[r"\triangledown", "▽"],
     &[r"\dag", r"\dagger", "†"],
+    &[r"\notin", "∉"],
+    &[r"\in", "∈"],
+    &[r"\subseteq", "⊆"],
+    &[r"\supseteq", "⊇"],
+    &[r"\equiv", "≡"],
 ];
+
+pub fn canonical_symbol(symbol: &str) -> &str {
+    alias_group(symbol).map_or(symbol, |group| group[0])
+}
 
 fn alias_group(symbol: &str) -> Option<&'static [&'static str]> {
     use std::sync::OnceLock;
@@ -550,6 +637,31 @@ pub fn encode(rows: &[Row], vocabulary: &HashMap<String, i64>) -> Vec<i64> {
 #[cfg(test)]
 mod alias_tests {
     use super::*;
+
+    #[test]
+    fn improved_parser_distinguishes_operators_styles_and_enclosures() -> Result<()> {
+        let rows = parse(r"\sin x+\cos y+\lim_{n\to\infty} n")?;
+        let tokens: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert!(tokens.starts_with(&["s", "i", "n", "x", "+", "c", "o", "s", "y"]));
+        assert!(!tokens.contains(&r"\sin"));
+        let rows = parse(r"\mathds{1}+\mathscr{A}+\mbox{hi}")?;
+        assert_eq!(rows[0].0, r"\mathds");
+        assert_eq!(rows[1].0, "1");
+        assert_eq!(rows[1].1, Relation::Inside as i64);
+        assert_eq!(symbol_count(&rows), 6);
+        let square = parse(r"\square")?;
+        let boxed = parse(r"\boxed{x}")?;
+        assert_eq!(square.len(), 1);
+        assert_eq!(boxed.len(), 2);
+        assert_ne!(square[0].0, boxed[0].0);
+        assert_eq!(boxed[1].1, Relation::Inside as i64);
+        assert_eq!(parse(r"x\neq y")?[1].0, r"\ne");
+        assert_eq!(parse(r"x\not=y")?[1].0, r"\ne");
+        assert_eq!(parse(r"\sqrt")?.len(), 1);
+        assert_eq!(parse(r"\frac{x}{2}")?.len(), 3);
+        assert!(parse(r"\boxed").is_err());
+        Ok(())
+    }
 
     #[test]
     fn aliases_preserve_exact_ids_and_do_not_merge_distinct_shapes() -> Result<()> {
