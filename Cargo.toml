@@ -42,7 +42,7 @@ tempfile = "3"
 toml_edit = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["ndarray"] }
+burn = { version = "=0.22.1", default-features = false, features = ["flex"] }
 
 [profile.release]
 opt-level = 3

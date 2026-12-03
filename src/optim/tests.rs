@@ -20,7 +20,7 @@ fn close(a: &Tensor<1>, b: &Tensor<1>) {
 
 #[test]
 fn grouped_muon_matches_independent_matrices() {
-    let device = Device::ndarray();
+    let device = Device::flex();
     let cfg = OptimizerConfig { muon_bf16: false, ..Default::default() };
     let items = [
         item("a", [0.1, -0.3, 0.4, 0.2], &device),
@@ -37,7 +37,7 @@ fn grouped_muon_matches_independent_matrices() {
 
 #[test]
 fn grouped_adamw_matches_independent_updates() {
-    let device = Device::ndarray();
+    let device = Device::flex();
     let cfg = OptimizerConfig::default();
     let items = [
         item("a", [0.1, -0.3, 0.4, 0.2], &device),
@@ -56,7 +56,7 @@ fn grouped_adamw_matches_independent_updates() {
 
 #[test]
 fn grouped_norm_preserves_global_l2() {
-    let device = Device::ndarray();
+    let device = Device::flex();
     let g = BTreeMap::from([
         ("a".to_owned(), Tensor::from_data([3., 4.], &device)),
         ("b".to_owned(), Tensor::from_data([12.], &device)),

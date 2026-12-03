@@ -25,7 +25,7 @@ impl Gpu {
     #[cfg(test)]
     pub fn test_cpu() -> Self {
         Self {
-            device: Device::ndarray(),
+            device: Device::flex(),
             bf16: false,
             visible: 1,
             index: 0,

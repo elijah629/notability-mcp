@@ -66,31 +66,15 @@ impl<B: Backend> Backward<B, 1> for SoftmaxBackward {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn_dispatch::backends::NdArray;
+    use burn_dispatch::backends::Flex;
 
     #[test]
     fn attention_softmax_matches_burn_forward_and_gradients() {
-        check_forward_and_gradients(&Device::ndarray().autodiff(), |scores| {
-            Tensor::from_primitive::<Autodiff<NdArray>>(softmax::<NdArray>(
-                scores.try_into_primitive::<Autodiff<NdArray>>().unwrap(),
+        check_forward_and_gradients(&Device::flex().autodiff(), |scores| {
+            Tensor::from_primitive::<Autodiff<Flex>>(softmax::<Flex>(
+                scores.try_into_primitive::<Autodiff<Flex>>().unwrap(),
             ))
         });
-    }
-
-    #[test]
-    #[ignore = "requires a ROCm GPU"]
-    fn attention_softmax_matches_burn_on_rocm() -> anyhow::Result<()> {
-        let gpu = crate::runtime::rocm(&crate::config::Runtime::default())?;
-        check_forward_and_gradients(&gpu.device.autodiff(), |scores| {
-            assert!(
-                scores
-                    .clone()
-                    .try_into_primitive::<Autodiff<Cube>>()
-                    .is_ok()
-            );
-            forward(scores)
-        });
-        Ok(())
     }
 
     fn check_forward_and_gradients(

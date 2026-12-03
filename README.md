@@ -284,4 +284,4 @@ Equivalent notation is normalized into canonical ReLaST graphs during import, be
 
 ### Tests
 
-`nix develop -c cargo test --release --locked` runs backend-independent and CPU-compatible regressions. GPU-only BF16 integration tests (including VAE branching and resume/migration) are explicitly ignored by default. On a ROCm machine, use `nix develop -c cargo test --release --locked -- --ignored --test-threads=1` to execute them serially. The CPU-only manifest migration test verifies byte preservation without loading a neural network.
+`nix develop -c cargo test --release --locked` runs CPU-only regressions, using Burn Flex for neural-network and optimizer fixtures. VAE integration tests use FP32 throughout, including Muon, independent of production ROCm/BF16 settings. There are no GPU-only or ignored test cases. Manifest migration also has a backend-independent checkpoint byte-preservation test. ROCm-specific performance and mixed-precision behavior should be validated separately with actual training runs, not hardware-dependent unit tests.

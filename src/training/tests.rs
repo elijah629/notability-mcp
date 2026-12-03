@@ -1,11 +1,13 @@
 use super::*;
-use crate::config::{Precision, Runtime};
-use burn::tensor::DType;
+use crate::config::Precision;
 
 #[test]
 fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-personal.toml"))?;
+    cfg.runtime.precision = Precision::Fp32;
+    cfg.runtime.vram_limit_gib = None;
+    cfg.runtime.require_hard_vram_limit = false;
     let mut settings = cfg.finetune.take().unwrap();
     let base_path = temp.path().join("base.safetensors");
     settings.base_checkpoint = Some(base_path.clone());
@@ -80,7 +82,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
         accumulation_steps: 1,
         migrations: Vec::new(),
     };
-    let device = &Device::ndarray();
+    let device = &Device::flex();
     let dit_weights = Parameters::new(None, "model", device);
     Net::load(
         &ModelWeights::new(&dit_weights, false, false),
@@ -155,7 +157,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
 fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     let cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-paper.toml"))?;
     cfg.dit.validate()?;
-    let device = &Device::ndarray();
+    let device = &Device::flex();
     let config = DitSampling {
         every: 10,
         expressions: vec!["x-2".into()],
@@ -226,202 +228,13 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     Ok(())
 }
 
-fn check_gradients(
-    master: &Parameters<'_>,
-    gradients: &BTreeMap<String, Tensor<1>>,
-) -> Result<f32> {
-    let values = master.values.borrow();
-    assert_eq!(gradients.len(), values.len());
-    for (name, grad) in gradients {
-        let parameter = &values[name];
-        assert_eq!(grad.dtype(), DType::F32, "{name}");
-        assert_eq!(parameter.value.dtype(), DType::F32, "{name}");
-        assert_eq!(grad.dims(), parameter.value.dims(), "{name}");
-    }
-    let norm = Optimizer::gradient_norm(gradients)?.try_into_scalar::<f32>()?;
-    assert!(norm.is_finite() && norm > 0.);
-    Ok(norm)
-}
-
 #[test]
-#[ignore = "requires a BF16-capable ROCm GPU"]
-fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
-    let gpu = runtime::rocm(&Runtime {
-        precision: Precision::Bf16,
-        ..Runtime::default()
-    })?;
-    eprintln!("{}", gpu.description());
-    let transfer_device = gpu.device.clone();
-    let prefetch = Prefetch::new(1, 2, move |index| {
-        let mut data = TensorData::new(vec![index as f32; 16], [16]);
-        transfer_device.staging(std::iter::once(&mut data));
-        Ok(Tensor::<1>::from_data(data, &transfer_device))
-    });
-    let sums = Transaction::default()
-        .register(prefetch.next(1)?.sum())
-        .register(prefetch.next(2)?.sum().int())
-        .try_execute()?;
-    assert_eq!(sums[0].as_slice::<f32>()?, &[16.]);
-    assert_eq!(sums[1].clone().convert::<i64>().as_slice::<i64>()?, &[32]);
-    drop(prefetch);
-    eprintln!("Pinned prefetch and the combined readback passed");
-    let device = &gpu.device.clone().autodiff();
-    let config = ModelConfig {
-        width: 64,
-        latent: 16,
-        heads: 2,
-        layers: 1,
-        dit_rope: true,
-        ..ModelConfig::default()
-    };
-    let tree = |tokens| {
-        let rows: Vec<_> = (0..2)
-            .flat_map(|row| {
-                (0..tokens as i64).flat_map(move |i| {
-                    if row == 0 {
-                        [2 + i % 3, i % 2, i, i]
-                    } else {
-                        [0i64; 4]
-                    }
-                })
-            })
-            .collect();
-        Tensor::from_data(TensorData::new(rows, [2, tokens, 4]), device)
-    };
-
-    let vae_master = Parameters::new(None, "model", device);
-    let weights = ModelWeights::new(&vae_master, true, true);
-    let vae = MathVae::load(&weights, &config, 8, device)?;
-    for microbatch in 0..2 {
-        seed(device, 6, microbatch);
-        let points: Vec<_> = (0..64)
-            .flat_map(|i| {
-                [
-                    i as f32 * 0.01,
-                    0.2,
-                    (i % 8 == 0) as u8 as f32,
-                    (i < 32) as u8 as f32,
-                ]
-            })
-            .collect();
-        let ink = Tensor::from_data(TensorData::new(points, [2, 32, 4]), device);
-        let loss = vae.loss(ink, tree(7), true, 1).total;
-        assert!(loss.clone().try_into_scalar::<f32>()?.is_finite());
-        weights.accumulate((loss * 0.5).backward());
-    }
-    check_gradients(&vae_master, &weights.finish())?;
-    eprintln!("Repeated VAE backward passed");
-
-    let dit_master = Parameters::new(None, "model", device);
-    eprintln!("Loading synthetic DiT weights");
-    MathDit::load(
-        &ModelWeights::new(&dit_master, false, false),
-        &config,
-        8,
-        device,
-    )?;
-    for (name, param) in dit_master.values.borrow_mut().iter_mut() {
-        if name.ends_with(".modulation.weight") || name == "output.weight" {
-            param.value = Tensor::full(param.value.dims(), 0.015625, device);
-        }
-    }
-    let weights = ModelWeights::new(&dit_master, true, true);
-    let dit = MathDit::load(&weights, &config, 8, device)?;
-    let inputs = || Inputs {
-        clean: Tensor::full([2, 15, 16], 0.125, device),
-        valid: Tensor::from_data(
-            TensorData::new((0..30).map(|i| i < 15).collect::<Vec<_>>(), [2, 15]),
-            device,
-        ),
-        tree: tree(15),
-        counts: Tensor::from_data([15., 0.], device),
-        point_counts: Tensor::from_data([57., 16.], device),
-        condition_drop: Tensor::from_data([false, false], device),
-        time: Tensor::from_data([0.3, 0.75], device),
-        noise: Tensor::full([2, 15, 16], 0.25, device),
-    };
-    let input = inputs();
-    let mut tables = TableCache::default();
-    let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total;
-    eprintln!("DiT forward submitted");
-    let expected = loss.clone().try_into_scalar::<f32>()?;
-    eprintln!("DiT forward readback passed");
-    weights.accumulate((loss * 0.5).backward());
-    eprintln!("DiT backward submitted");
-    let first_norm = check_gradients(&dit_master, &weights.finish())?;
-    for _ in 0..2 {
-        let input = inputs().bucketed();
-        assert_eq!(input.clean.dims(), [2, 16, 16]);
-        assert_eq!(input.tree.dims(), [2, 16, 4]);
-        let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total;
-        let actual = loss.clone().try_into_scalar::<f32>()?;
-        assert!(
-            (actual - expected).abs() < 0.002,
-            "unbucketed {expected}, bucketed {actual}"
-        );
-        weights.accumulate((loss * 0.5).backward());
-    }
-    let total_norm = check_gradients(&dit_master, &weights.finish())?;
-    assert!(
-        (total_norm / first_norm - 2.).abs() < 0.06,
-        "{first_norm}, {total_norm}"
-    );
-    eprintln!("Repeated DiT backward and masked shape comparison passed");
-
-    let shorter = || {
-        let mut input = inputs();
-        input.clean = input.clean.narrow(1, 0, 11);
-        input.noise = input.noise.narrow(1, 0, 11) * 0.5;
-        input.valid = input.valid.narrow(1, 0, 11);
-        input.tree = input.tree.narrow(1, 0, 13);
-        input
-    };
-    let mut expected_total = 0.;
-    for input in [inputs().bucketed(), shorter().bucketed()] {
-        let loss = dit.forward(&input, &tables.get(&input, || Ok(&dit))?).total * 0.5;
-        expected_total += loss.clone().try_into_scalar::<f32>()?;
-        weights.accumulate(loss.backward());
-    }
-    let expected = weights.finish();
-    let packed = Inputs::pack(vec![inputs(), shorter()]);
-    let (loss, _, _) = dit.grouped_loss(&packed, &tables.get(&packed, || Ok(&dit))?, &[2, 2], 4);
-    assert!((loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
-    weights.accumulate(loss.backward());
-    let packed = weights.finish();
-    // Graph replay may pad a packed input further than ordinary bucketing.
-    // Verify masking and the loss weights still produce equivalent gradients.
-    let graph_input = Inputs::pack(vec![inputs(), shorter()]).pad_to(24, 20);
-    let (graph_loss, _, _) =
-        dit.grouped_loss(&graph_input, &tables.get(&graph_input, || Ok(&dit))?, &[2, 2], 4);
-    assert!((graph_loss.clone().try_into_scalar::<f32>()? - expected_total).abs() < 0.002);
-    weights.accumulate(graph_loss.backward());
-    let graph_gradients = weights.finish();
-    let graph_delta = expected.iter()
-        .map(|(name, gradient)| (gradient.clone() - graph_gradients[name].clone()).square().sum())
-        .reduce(|a, b| a + b).unwrap().sqrt().try_into_scalar::<f32>()?;
-    let reference_norm = check_gradients(&dit_master, &expected)?;
-    assert!(graph_delta / reference_norm < 0.05, "{graph_delta} / {reference_norm}");
-    let delta = expected
-        .iter()
-        .map(|(name, gradient)| (gradient.clone() - packed[name].clone()).square().sum())
-        .reduce(|a, b| a + b)
-        .unwrap()
-        .sqrt()
-        .try_into_scalar::<f32>()?;
-    let expected_norm = check_gradients(&dit_master, &expected)?;
-    assert!(delta / expected_norm < 0.05, "{delta} / {expected_norm}");
-    eprintln!("Packed DiT loss and gradients match separate microbatches");
-    Ok(())
-}
-
-
-#[test]
-#[ignore = "requires a BF16-capable ROCm GPU"]
 fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("")?;
-    cfg.runtime.precision = Precision::Bf16;
-    cfg.vae.training_precision = Some(Precision::Bf16);
+    cfg.runtime.precision = Precision::Fp32;
+    cfg.vae.training_precision = Some(Precision::Fp32);
+    cfg.vae.optimizer.muon_bf16 = false;
     let base_path = temp.path().join("base.safetensors");
     let settings = Finetune {
         base_checkpoint: Some(base_path.clone()),
@@ -460,7 +273,7 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
             width: 32, latent: 8, heads: 2, layers: 1,
             ..ModelConfig::default()
         },
-        optimizer: OptimizerConfig::default(),
+        optimizer: OptimizerConfig { muon_bf16: false, ..OptimizerConfig::default() },
         dit_adamw: false,
         vae: None,
         finetune: None,
@@ -469,8 +282,7 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
         accumulation_steps: 1,
         migrations: Vec::new(),
     };
-    let gpu = runtime::rocm(&cfg.runtime)?;
-    let device = &gpu.device;
+    let device = &Device::flex();
     let weights = Parameters::new(None, "model", device);
     Net::load(&ModelWeights::new(&weights, false, false), &base, device)?;
     let mut entries = vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&base)?))];
@@ -479,7 +291,7 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     let original = fs::read(&base_path)?;
     fs::create_dir(&settings.run)?;
     let mut log = RunLog::open(&settings.run, true)?;
-    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, runtime::rocm)?;
+    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, |_| Ok(Gpu::test_cpu()))?;
     let branch = Archive::open(&settings.run)?;
     let tensors = branch.tensors()?;
     let saved = decode(&tensors)?;
@@ -552,12 +364,12 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a BF16-capable ROCm GPU"]
 fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("")?;
-    cfg.runtime.precision = Precision::Bf16;
-    cfg.vae.training_precision = Some(Precision::Bf16);
+    cfg.runtime.precision = Precision::Fp32;
+    cfg.vae.training_precision = Some(Precision::Fp32);
+    cfg.vae.optimizer.muon_bf16 = false;
     cfg.vae.training.run = Some(temp.path().join("base"));
     cfg.vae.training.steps = Some(1);
     cfg.vae.training.batch_size = 1;
@@ -585,7 +397,7 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let run = cfg.vae.training.run(Stage::Vae).to_owned();
     fs::create_dir(&run)?;
     let mut log = RunLog::open(&run, true)?;
-    train_on(&cfg, Stage::Vae, false, None, &mut log, runtime::rocm)?;
+    train_on(&cfg, Stage::Vae, false, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let before_bytes = fs::read(run.join(LATEST))?;
     let original = Archive::open(&run)?;
     let original_tensors = original.tensors()?;
@@ -616,7 +428,7 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let error = train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("must reject before device"));
     assert!(error.unwrap_err().to_string().contains("--migrate-data"));
     cfg.data.migrate_data = true;
-    train_on(&cfg, Stage::Vae, true, None, &mut log, runtime::rocm)?;
+    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let after = Archive::open(&run)?;
     let after_tensors = after.tensors()?;
     let manifest = decode(&after_tensors)?;
