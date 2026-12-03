@@ -10,12 +10,20 @@ memory_efficient_attention = false
 [data]
 archive = "data/mathwriting/mathwriting-2024.tgz"
 database = "data/mathwriting/mathwriting.sqlite"
+dataset_dir = "data"
+# Pass --vocab vocab.json for the filtered multi-dataset recipe.
+# Optional: vocab_file, prepare_limit_per_split, train_max_examples.
 prepare_splits = ["train", "valid", "test"]
 train_splits = ["train"]
 train_fraction = 1.0
 max_points = 512
 max_tokens = 192
 point_spacing = 0.022
+
+[vae]
+accumulation_steps = 1
+training_precision = "bf16"
+prefetch_batches = 2
 
 [vae.training]
 run = "runs/vae-stroke-w512-l16-z192"
@@ -27,8 +35,13 @@ save_every = 500
 validate_every = 1000
 validation_batches = 16
 quiet = false
+profile_every = 0
+profile_detail_every = 0
 
 [vae.model]
+paper_vae = false
+gmm_weight = 1.0
+ctc_weight = 1.0
 width = 512
 latent = 192
 heads = 8
@@ -47,6 +60,7 @@ relation_weight = 0.04
 depth_weight = 0.01
 
 [vae.optimizer]
+full_adamw = false
 # Muon: hidden weight matrices
 muon_lr = 0.003
 muon_momentum = 0.95
@@ -82,8 +96,8 @@ latent_stats_batches = 64
 latent_std_floor = 0.05
 
 [dit.training]
-run = "runs/dit-diffmath-restored"
-steps = 0
+run = "runs/dit-stroke-w512-l16-z192"
+steps = 125000
 batch_size = 16
 seed = 42
 log_every = 25
@@ -95,8 +109,18 @@ quiet = false
 profile_every = 0
 profile_detail_every = 0
 
+[dit.sampling]
+every = 10000
+seed = 2026
+steps = 64
+guidance = [2.0]
+expressions = ['8(x-2)+2(x^{2})', '3(x+1)=3x+3', 'x^{2}-5x+6=0']
+
 [dit.model]
+paper_dit = false
 width = 512
+# Fresh DiT training takes the latent width from its VAE.
+latent = 192
 heads = 8
 layers = 16
 
@@ -106,6 +130,7 @@ condition_dropout = 0.1
 length_weight = 0.05
 
 [dit.optimizer]
+full_adamw = false
 # Muon: hidden weight matrices
 muon_lr = 0.003
 muon_momentum = 0.95
@@ -126,19 +151,13 @@ adamw_beta2 = 0.95
 adamw_epsilon = 1e-8
 adamw_weight_decay = 0.01
 
-# Original schedule retained for checkpoint compatibility.
+# Reach the cosine floor at the final update.
 dit_warmup_steps = 500
 decay_steps = 125000
 min_lr_factor = 0.1
 
-# Decay over 500 updates from the checkpoint saved at step 105836.
-# Training continues at the floor once the decay ends.
-[dit.optimizer.decay_extension]
-end_step = 106336
-min_lr_factor = 0.1
-
 [evaluation]
-checkpoint = "runs/dit-diffmath-restored"
+checkpoint = "runs/dit-stroke-w512-l16-z192"
 split = "valid"
 batch_size = 16
 # max_batches = 32

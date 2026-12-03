@@ -4,7 +4,7 @@ use crate::config::Precision;
 #[test]
 fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-personal.toml"))?;
+    let mut cfg: Config = toml_edit::de::from_str("[data]\nprepare_splits = [\"train\", \"valid\"]\n[finetune]\n")?;
     cfg.runtime.precision = Precision::Fp32;
     cfg.runtime.vram_limit_gib = None;
     cfg.runtime.require_hard_vram_limit = false;
@@ -155,7 +155,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
 
 #[test]
 fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
-    let cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-paper.toml"))?;
+    let cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath.toml"))?;
     cfg.dit.validate()?;
     let device = &Device::flex();
     let config = DitSampling {

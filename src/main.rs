@@ -41,7 +41,7 @@ Usage: nix run .#pipeline -- [--config PATH] <action>
 Config selection: --config PATH, then DIFFMATH_CONFIG, then diffmath.toml.";
 
 const FINETUNE_USAGE: &str = "\
-Usage: nix run .#pipeline -- --config diffmath-personal.toml finetune_dit [--resume]
+Usage: nix run .#pipeline -- --config PATH finetune_dit [--resume]
 
 Set [data] to your prepared handwriting corpus and [finetune].base_checkpoint
 to a trained DiT run directory or checkpoint file. Adjust steps, batch_size,

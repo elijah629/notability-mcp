@@ -38,13 +38,13 @@ All prepared data live alongside their source archives (`data/mathwriting/`, `da
 
 ```sh
 # Fresh base training; the run path is printed at startup.
-nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt
+nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
 # Branch from existing weights into a distinct, automatically named output.
 nix develop -c cargo run --release --locked -- model vae fine_tune runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt --steps 25000 --lr-scale 0.1
 # Resume the printed run, using the same data selection.
 nix develop -c cargo run --release --locked -- model vae resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
 # Fresh DiT with an explicit trained VAE.
-nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
+nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vocab vocab.json --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
 # Prepare or inspect without a GPU.
 nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme23,hwrt
 ```
@@ -58,25 +58,6 @@ For evaluation set [evaluation].checkpoint to the run to evaluate, then use eval
 # DiffMath
 
 Generate handwritten math from LaTeX as ordered pen trajectories. The Rust implementation ports the RelAST, MathVAE, and MathDiT pipeline from the original implementation of the [DiffMath paper](https://arxiv.org/pdf/2606.19939). It trains on [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting).
-
-## Train the DiffMath recipe
-
-From the repository root, train the stroke VAE first, then train the DiT with its frozen checkpoint.
-
-```sh
-export DIFFMATH_CONFIG=diffmath-paper.toml
-nix run .#pipeline -- train_vae
-nix run .#pipeline -- train_dit
-nix run .#pipeline -- sample 'x^2+y^2=1' --seed 2026 --steps 20 --guidance 3
-```
-
-Add `--resume` to continue an existing run. Both stages use the prepared MathWriting 2024 database and select only human-written `train` examples. The 384-wide VAE uses the stroke reconstruction objective, 256 latent channels, and one batch of 128 expressions per update for 179,538 updates.
-
-The 384-wide, 10-layer DiT uses the paper's ConvNeXt-V2 content encoder and clean-latent MSE. It runs for 700,000 updates at an effective batch of 320, totaling 224 million example exposures. Cosine decay reaches `3e-6` on the final update. Four microbatches are packed per GPU pass. The first DiT launch builds the latent cache from the new VAE checkpoint. DiT checkpoints also embed the frozen VAE.
-
-The DiT saves a comparison set every 10,000 updates under `runs/dit-paper-w384-l10-z256-stroke/samples/step-<update>/`. Match SVG filenames across steps to compare the same formula and guidance scale with the same seed and point budget. The SVG title contains the input formula. Set `dit.sampling.every = 0` to disable the set, or edit `[dit.sampling]` to change its interval, expressions, seed, sampling steps, or guidance scales.
-
-The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. Sampling estimates trajectory length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
 
 ## Fine-tune on your handwriting
 
@@ -94,38 +75,46 @@ This InkML example shows two strokes for `x`.
 </ink>
 ```
 
-From the repository root, package the ink, prepare it, then start from the
-trained DiT in [diffmath-personal.toml](diffmath-personal.toml).
+Create an ignored local config at `data/personal.toml` and set
+`base_checkpoint` to the trained DiT run directory or checkpoint file.
+
+```toml
+[data]
+archive = "data/personal-ink.tgz"
+database = "data/personal-ink.sqlite"
+prepare_splits = ["train", "valid"]
+
+[finetune]
+base_checkpoint = "runs/dit-REPLACE-WITH-PRINTED-NAME"
+run = "runs/dit-personal"
+steps = 1000
+batch_size = 16
+# Fraction of the base run's peak learning rate.
+learning_rate_scale = 0.1
+save_every = 100
+validate_every = 100
+
+[dit]
+cache_latents = true
+
+[dit.sampling]
+every = 100
+seed = 2026
+guidance = [2.0]
+expressions = ['8(x-2)+2(x^{2})', '3(x+1)=3x+3', 'x^{2}-5x+6=0']
+```
 
 ```sh
 tar -czf data/personal-ink.tgz -C data/personal-ink train valid
-nix run .#pipeline -- --config diffmath-personal.toml prepare
-nix run .#pipeline -- --config diffmath-personal.toml finetune_dit
+nix run .#pipeline -- --config data/personal.toml prepare
+nix run .#pipeline -- --config data/personal.toml finetune_dit
 ```
 
-`finetune.base_checkpoint` accepts a run directory or a `.safetensors` file.
 The personal run inherits the model, token IDs, embedded frozen VAE, and latent
-normalization. It starts at step zero with fresh optimizer state and its own
-cosine schedule. Keep labels within the base model's vocabulary. The template
-starts with 1,000 updates, batches of 16, and 10% of the base optimizer's peak
-learning rates. It saves previews and reports validation loss every 100 updates.
-Put expressions you held out into `[dit.sampling]` to compare new checkpoints.
-
-```sh
-nix run .#pipeline -- --config diffmath-personal.toml finetune_dit --resume
-nix run .#pipeline -- --config diffmath-personal.toml evaluate
-```
-
-With the personal config, `evaluate` and `sample` default to `finetune.run`.
-Compare base and personal samples using the same formula and sampling options.
-
-```sh
-nix run .#pipeline -- --config diffmath-personal.toml sample '8(x-2)+2(x^{2})' --checkpoint runs/dit-paper-w384-l10-z256-stroke --seed 2026 --length-variation 0 --svg runs/base-style.svg
-nix run .#pipeline -- --config diffmath-personal.toml sample '8(x-2)+2(x^{2})' --seed 2026 --length-variation 0 --svg runs/personal-style.svg
-```
-
-To try different optimizer settings, start another personal run from the base
-checkpoint by changing `finetune.run`.
+normalization. Keep labels within the base model's vocabulary. Resume using
+`--config data/personal.toml model dit resume RUN` with the printed run path.
+Use the same formula and sampling options with `--checkpoint RUN` to compare
+personal and base samples.
 
 ## Train on the Radeon RX 9070 XT
 
@@ -136,30 +125,26 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
    nix run .#pipeline -- device
    ```
    If needed, set `runtime.gpu_index` explicitly. The host needs the AMDGPU driver and access to `/dev/kfd` and the DRM render device. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.0/reference/system-requirements.html)
-2. Prepare the database from the MathWriting archive. Skip `prepare` if you already have a prepared database at `data.database`.
+2. Train the VAE for 150,000 updates on the filtered corpus. The CLI prints the run directory and reuses the prepared cache when available.
    ```sh
-   nix run .#pipeline -- prepare
-   nix run .#pipeline -- inspect
+   nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
    ```
-3. Train the VAE. The checked-in config stops at 150,000 updates and saves `runs/vae-stroke-w512-l16-z192/latest.safetensors`.
+3. Train the DiT for 125,000 updates using the VAE from the printed run directory.
    ```sh
-   nix run .#pipeline -- train_vae
+   nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vocab vocab.json --vae-checkpoint runs/vae-REPLACE-WITH-PRINTED-NAME
    ```
-4. Train the DiT using a frozen VAE checkpoint. The checked-in config runs until you press Ctrl+C. Use `dit.vae_checkpoint` to select a trained Rust VAE checkpoint. The DiT uses that VAE's latent channel count and can have its own width, heads, data selection, and seed. It measures latent normalization on the DiT training examples. Checkpoints embed the VAE, so resuming and sampling need only the DiT checkpoint.
-   ```sh
-   nix run .#pipeline -- train_dit
-   ```
+   The DiT takes its latent channel count from the VAE and measures latent normalization on the training examples. DiT checkpoints embed the VAE for resume and sampling.
 
 ### Resume and find output
 
-Ctrl+C saves the last completed update. Resume the configured DiT or VAE with the corresponding command.
+Ctrl+C saves the last completed update. Pass the printed run directory to the matching stage.
 
 ```sh
-nix run .#pipeline -- train_dit --resume
-nix run .#pipeline -- train_vae --resume
+nix run .#pipeline -- model vae resume runs/vae-REPLACE-WITH-PRINTED-NAME
+nix run .#pipeline -- model dit resume runs/dit-REPLACE-WITH-PRINTED-NAME
 ```
 
-Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.safetensors` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git. Follow the paper recipe's DiT log with `tail -f runs/dit-paper-w384-l10-z256-stroke/train.log`.
+Use `runs/dit-<name>` or `runs/vae-<name>` for each stage's run directory. Each run keeps its `latest.safetensors` checkpoint and an append-only `train.log` there. The log includes training and validation metrics, checkpoint saves, and optional profiling. The DiT also stores its optional latent caches there. The entire `runs/` directory is ignored by Git.
 
 The `vae.training.steps` and `dit.training.steps` limits count all updates, including the ones in a resumed checkpoint. Zero runs until interrupted. Use a fresh run directory when changing the model, optimizer, training subset, seed, or batch size.
 
@@ -170,7 +155,7 @@ To train the DiT with a larger effective batch, set `dit.accumulation_steps`. Fo
 
 For cached DiT training with zero symbol loss weight, `dit.microbatch_pack` controls how many logical microbatches share a forward and backward pass. The RX 9070 XT config groups four microbatches per pass (64 examples), with two passes per optimizer update. Packing preserves per-microbatch loss weighting and random draws and can be changed when resuming. Use one for devices with less VRAM.
 
-The checked-in config uses BF16 mixed precision, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
+The checked-in config uses BF16 mixed precision, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `vae.training_precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
 The Nix launcher supplies the ROCm libraries and CubeCL compiler dependencies. Use `nix develop` for a local Cargo build.
 
