@@ -27,8 +27,8 @@ prefetch_batches = 8
 
 [vae.training]
 run = "runs/vae-stroke-w512-l16-z192"
-# About 100 passes over 242,253 filtered training examples at batch 128.
-steps = 189300
+# About 26 passes over 242,253 filtered training examples at batch 128.
+steps = 50000
 batch_size = 32
 seed = 42
 log_every = 25
@@ -98,7 +98,7 @@ latent_std_floor = 0.05
 
 [dit.training]
 run = "runs/dit-stroke-w512-l16-z192"
-steps = 125000
+steps = 50000
 batch_size = 16
 seed = 42
 log_every = 25
@@ -154,7 +154,7 @@ adamw_weight_decay = 0.01
 
 # Reach the cosine floor at the final update.
 dit_warmup_steps = 500
-decay_steps = 125000
+decay_steps = 50000
 min_lr_factor = 0.1
 
 [evaluation]

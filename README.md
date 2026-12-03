@@ -125,11 +125,11 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
    nix run .#pipeline -- device
    ```
    If needed, set `runtime.gpu_index` explicitly. The host needs the AMDGPU driver and access to `/dev/kfd` and the DRM render device. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.0/reference/system-requirements.html)
-2. Train the VAE for 189,300 updates on the filtered corpus, roughly 100 passes at an effective batch of 128. The CLI prints the run directory and reuses the prepared cache when available.
+2. Train the VAE for 50,000 updates on the filtered corpus, roughly 26 passes at an effective batch of 128. The CLI prints the run directory and reuses the prepared cache when available.
    ```sh
    nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
    ```
-3. Train the DiT for 125,000 updates, roughly 66 passes at an effective batch of 128, using the VAE from the printed run directory.
+3. Train the DiT for 50,000 updates, roughly 26 passes at an effective batch of 128, using the VAE from the printed run directory.
    ```sh
    nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vocab vocab.json --vae-checkpoint runs/vae-REPLACE-WITH-PRINTED-NAME
    ```
@@ -219,7 +219,7 @@ DiT uses Burn's Muon for hidden matrices and AdamW for auxiliary parameters
 (input projection, embeddings, output heads, biases, norms, and scalars).
 AdamW uses bias-corrected moments, per-parameter update counts in checkpoints,
 and decoupled decay only on matrix weights. The configured DiT schedule warms up
-for 500 steps and reaches 10% of peak LR at step 125,000.
+for 500 steps and reaches 10% of peak LR at step 50,000.
 The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
 These settings are optional in existing TOML files. See `diffmath.toml` for the current run's settings.
 The VAE uses Burn's Muon and RMSprop. DiT resume requires an AdamW checkpoint.
