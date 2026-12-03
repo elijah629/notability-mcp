@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 pub const RELATIONS: [&str; 10] = [
     "root", "right", "sup", "sub", "above", "below", "inside", "index", "row", "cell",
@@ -110,6 +110,23 @@ pub fn structural_token(token: &str) -> bool {
     matches!(token, "<empty>" | "<table>" | "<row>" | "<cell>")
 }
 
+type Delimiters = (Option<&'static str>, Option<&'static str>);
+
+fn table_delimiters(name: &str) -> Option<Delimiters> {
+    Some(match name {
+        "pmatrix" => (Some("("), Some(")")),
+        "bmatrix" => (Some("["), Some("]")),
+        "Bmatrix" => (Some(r"\{"), Some(r"\}")),
+        "vmatrix" => (Some("|"), Some("|")),
+        "Vmatrix" => (Some(r"\Vert"), Some(r"\Vert")),
+        "cases" | "dcases" => (Some(r"\{"), None),
+        "matrix" | "smallmatrix" | "substack" | "array" | "aligned" | "alignedat"
+        | "align" | "align*" | "gathered" | "gather" | "gather*" | "split"
+        | "eqnarray" | "eqnarray*" => (None, None),
+        _ => return None,
+    })
+}
+
 fn tokenize(text: &str) -> Result<Vec<&str>> {
     // Strip paired math delimiters, never an escaped dollar sign.
     let mut text = text.trim();
@@ -198,8 +215,13 @@ impl<'a> Parser<'a> {
     fn body(&mut self, stops: &[&str]) -> Result<Vec<usize>> {
         self.push_depth()?;
         let mut nodes = Vec::new();
+        let mut infix = None;
         while let Some(token) = self.peek().filter(|token| !stops.contains(token)) {
-            if matches!(token, "^" | "_" | "'") {
+            if matches!(token, r"\over" | r"\atop" | r"\choose" | r"\brace" | r"\brack") {
+                ensure!(infix.is_none(), "multiple infix fractions or stacks in one group");
+                self.take()?;
+                infix = Some((token, std::mem::take(&mut nodes)));
+            } else if matches!(token, "^" | "_" | "'" | "′") {
                 self.take()?;
                 let base = match nodes.last() {
                     Some(&last) => last,
@@ -209,9 +231,9 @@ impl<'a> Parser<'a> {
                         empty
                     }
                 };
-                let (relation, argument) = if token == "'" {
+                let (relation, argument) = if matches!(token, "'" | "′") {
                     let mut primes = vec![self.push(r"\prime")];
-                    while self.peek() == Some("'") {
+                    while self.peek().is_some_and(|t| matches!(t, "'" | "′")) {
                         self.take()?;
                         primes.push(self.push(r"\prime"));
                     }
@@ -227,6 +249,20 @@ impl<'a> Parser<'a> {
                 self.attach(base, relation, &argument);
             } else {
                 self.atom(&mut nodes)?;
+            }
+        }
+        if let Some((token, above)) = infix {
+            let below = std::mem::take(&mut nodes);
+            if token == r"\over" {
+                self.fraction(&mut nodes, &above, &below);
+            } else {
+                let delimiters = match token {
+                    r"\choose" => (Some("("), Some(")")),
+                    r"\brace" => (Some(r"\{"), Some(r"\}")),
+                    r"\brack" => (Some("["), Some("]")),
+                    _ => (None, None),
+                };
+                self.stack(&mut nodes, delimiters, &above, &below);
             }
         }
         self.depth -= 1;
@@ -263,66 +299,94 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    fn table(&mut self, output: &mut Vec<usize>) -> Result<()> {
-        let name = self.name_group()?;
-        let (first, last) = match name.as_str() {
-            "pmatrix" => (Some("("), Some(")")),
-            "bmatrix" => (Some("["), Some("]")),
-            "Bmatrix" => (Some(r"\{"), Some(r"\}")),
-            "vmatrix" => (Some("|"), Some("|")),
-            "Vmatrix" => (Some(r"\Vert"), Some(r"\Vert")),
-            "cases" | "dcases" => (Some(r"\{"), None),
-            "matrix" | "smallmatrix" | "array" | "aligned" | "alignedat" | "align" | "align*"
-            | "gathered" | "gather" | "gather*" | "split" | "eqnarray" | "eqnarray*" => {
-                (None, None)
-            }
-            _ => bail!("unsupported environment {name:?}"),
-        };
-        if self.peek() == Some("[") {
-            self.take()?;
-            self.group("]")?;
-        }
-        if matches!(name.as_str(), "array" | "alignedat") {
-            self.name_group()?;
-        }
-
-        let table = self.push("<table>");
-        let mut row = self.push("<row>");
+    fn table_row(&mut self, table: usize) -> usize {
+        let row = self.push("<row>");
         self.nodes[table].children.push((Relation::Row, row));
+        row
+    }
+
+    fn table_cell(&mut self, row: usize, contents: &[usize]) {
+        let cell = self.push("<cell>");
+        self.nodes[row].children.push((Relation::Cell, cell));
+        self.attach(cell, Relation::Inside, contents);
+    }
+
+    fn emit_table(&mut self, output: &mut Vec<usize>, table: usize, (first, last): Delimiters) {
+        if let Some(first) = first { output.push(self.push(first)); }
+        output.push(table);
+        if let Some(last) = last { output.push(self.push(last)); }
+    }
+
+    fn stack(&mut self, output: &mut Vec<usize>, delimiters: Delimiters, above: &[usize], below: &[usize]) {
+        let table = self.push("<table>");
+        for contents in [above, below] {
+            let row = self.table_row(table);
+            self.table_cell(row, contents);
+        }
+        self.emit_table(output, table, delimiters);
+    }
+
+    fn fraction(&mut self, output: &mut Vec<usize>, above: &[usize], below: &[usize]) {
+        let node = self.push(r"\frac");
+        self.attach(node, Relation::Above, above);
+        self.attach(node, Relation::Below, below);
+        output.push(node);
+    }
+
+    fn table_contents(&mut self, output: &mut Vec<usize>, delimiters: Delimiters, close: &str) -> Result<()> {
+        let table = self.push("<table>");
+        let mut row = self.table_row(table);
         loop {
-            let cell = self.push("<cell>");
-            self.nodes[row].children.push((Relation::Cell, cell));
-            let contents = self.body(&["&", r"\\", r"\cr", r"\end"])?;
-            self.attach(cell, Relation::Inside, &contents);
-            match self.take()? {
-                r"\end" => break,
+            let contents = self.body(&["&", r"\\", r"\cr", r"\crcr", close])?;
+            self.table_cell(row, &contents);
+            let separator = self.take()?;
+            if separator == close { break; }
+            match separator {
                 "&" => continue,
-                _ => {
-                    if self.peek() == Some("[") {
-                        self.take()?;
-                        self.group("]")?;
+                r"\\" | r"\cr" | r"\crcr" => {
+                    if separator == r"\\" {
+                        if self.peek() == Some("*") { self.take()?; }
+                        if self.peek() == Some("[") {
+                            self.take()?;
+                            self.group("]")?;
+                        }
                     }
-                    if self.peek() == Some(r"\end") {
+                    if self.peek() == Some(close) {
                         self.take()?;
                         break;
                     }
-                    row = self.push("<row>");
-                    self.nodes[table].children.push((Relation::Row, row));
+                    row = self.table_row(table);
                 }
+                _ => bail!("unexpected table separator {separator:?}"),
             }
         }
-        ensure!(
-            self.name_group()? == name,
-            "mismatched environment {name:?}"
-        );
-        if let Some(first) = first {
-            output.push(self.push(first));
-        }
-        output.push(table);
-        if let Some(last) = last {
-            output.push(self.push(last));
-        }
+        self.emit_table(output, table, delimiters);
         Ok(())
+    }
+
+    fn table(&mut self, output: &mut Vec<usize>) -> Result<()> {
+        let name = self.name_group()?;
+        let base = name.strip_suffix('*').filter(|base| matches!(*base, "matrix" | "pmatrix" | "bmatrix" | "Bmatrix" | "vmatrix" | "Vmatrix")).unwrap_or(&name);
+        let delimiters = table_delimiters(base)
+            .ok_or_else(|| anyhow::anyhow!("unsupported environment {name:?}"))?;
+        // Only strip actual optional positioning arguments; [x] is visible ink
+        // in ordinary matrix environments.
+        if (base != name.as_str() || matches!(base, "array" | "aligned" | "alignedat" | "gathered"))
+            && self.peek() == Some("[")
+        {
+            self.take()?;
+            self.group("]")?;
+        }
+        if matches!(base, "array" | "alignedat") { self.name_group()?; }
+        self.table_contents(output, delimiters, r"\end")?;
+        ensure!(self.name_group()? == name, "mismatched environment {name:?}");
+        Ok(())
+    }
+
+    fn command_table(&mut self, output: &mut Vec<usize>, name: &str) -> Result<()> {
+        let delimiters = table_delimiters(name).expect("known table command");
+        self.expect("{")?;
+        self.table_contents(output, delimiters, "}")
     }
 
     fn atom(&mut self, output: &mut Vec<usize>) -> Result<()> {
@@ -357,8 +421,17 @@ impl<'a> Parser<'a> {
         };
         match symbol {
             "{" => output.extend(self.group("}")?),
-            "}" | "&" | r"\\" | r"\end" | "^" | "_" => bail!("unexpected {token:?}"),
+            "}" | "&" | r"\\" | r"\cr" | r"\crcr" | r"\end" | "^" | "_"
+            | r"\over" | r"\atop" | r"\choose" | r"\brace" | r"\brack" => bail!("unexpected {token:?}"),
             r"\begin" => self.table(output)?,
+            r"\matrix" | r"\smallmatrix" | r"\pmatrix" | r"\bmatrix" | r"\Bmatrix"
+            | r"\vmatrix" | r"\Vmatrix" | r"\cases" | r"\substack" => {
+                self.command_table(output, &symbol[1..])?;
+            }
+            r"\ldots" | r"\cdots" => {
+                let dot = if symbol == r"\ldots" { "." } else { r"\cdot" };
+                for _ in 0..3 { output.push(self.push(dot)); }
+            }
             r"\operatorname" => {
                 if self.peek() == Some("*") { self.take()?; }
                 output.extend(self.argument()?);
@@ -389,12 +462,13 @@ impl<'a> Parser<'a> {
                 self.argument()?;
             }
             r"\frac" | r"\binom" => {
-                let node = self.push(symbol);
                 let above = self.argument()?;
                 let below = self.argument()?;
-                self.attach(node, Relation::Above, &above);
-                self.attach(node, Relation::Below, &below);
-                output.push(node);
+                if symbol == r"\frac" {
+                    self.fraction(output, &above, &below);
+                } else {
+                    self.stack(output, (Some("("), Some(")")), &above, &below);
+                }
             }
             r"\sqrt" => {
                 let node = self.push(symbol);
@@ -441,7 +515,7 @@ impl<'a> Parser<'a> {
             | r"\underbrace"
             | r"\boxed"
             | r"\fbox" => {
-                let relation = match token {
+                let relation = match symbol {
                     r"\underline" | r"\underbrace" => Relation::Above,
                     r"\boxed" | r"\fbox" => {
                         Relation::Inside
@@ -463,6 +537,11 @@ pub fn parse(text: &str) -> Result<Vec<Row>> {
     let tokens = tokenize(text)?;
     // Real isolated-symbol corpora can label a drawn radical, fraction bar or
     // accent without the argument that an expression would require.
+    if let [token] = tokens.as_slice()
+        && matches!(*token, "'" | "′")
+    {
+        return Ok(vec![Row(r"\prime".to_owned(), 0, 0, -1)]);
+    }
     if let [token] = tokens.as_slice()
         && matches!(canonical_symbol(token), r"\sqrt" | r"\frac" | r"\hat" | r"\bar" | r"\vec" |
             r"\tilde" | r"\dot" | r"\ddot" | r"\check" | r"\overline" | r"\underline")
@@ -515,12 +594,12 @@ const SYMBOL_ALIASES: &[&[&str]] = &[
     &[r"\ne", r"\neq", "≠"],
     &[r"\le", r"\leq", "≤"],
     &[r"\ge", r"\geq", "≥"],
-    &[r"\to", r"\rightarrow", "→"],
-    &[r"\gets", r"\leftarrow", "←"],
-    &[r"\leftrightarrow", "↔"],
-    &[r"\Rightarrow", "⇒"],
-    &[r"\Leftarrow", "⇐"],
-    &[r"\Leftrightarrow", "⇔"],
+    &[r"\to", r"\rightarrow", r"\longrightarrow", "→"],
+    &[r"\gets", r"\leftarrow", r"\longleftarrow", "←"],
+    &[r"\leftrightarrow", r"\longleftrightarrow", "↔"],
+    &[r"\Rightarrow", r"\Longrightarrow", r"\implies", "⇒"],
+    &[r"\Leftarrow", r"\Longleftarrow", r"\impliedby", "⇐"],
+    &[r"\Leftrightarrow", r"\Longleftrightarrow", r"\iff", "⇔"],
     &[r"\uparrow", "↑"],
     &[r"\downarrow", "↓"],
     &[r"\Uparrow", "⇑"],
@@ -530,6 +609,8 @@ const SYMBOL_ALIASES: &[&[&str]] = &[
     &[r"\lnot", r"\neg", "¬"],
     &["<", r"\lt"],
     &[">", r"\gt"],
+    &["(", r"\lparen"],
+    &[")", r"\rparen"],
     &["[", r"\lbrack"],
     &["]", r"\rbrack"],
     &[r"\{", r"\lbrace", "{"],
@@ -616,12 +697,17 @@ const SYMBOL_ALIASES: &[&[&str]] = &[
     &[r"\mu", "μ"], &[r"\pi", "π"], &[r"\sigma", "σ"],
     &[r"\Delta", "Δ"], &[r"\Sigma", "Σ"],
     &[r"\sum", "∑"], &[r"\prod", "∏"], &[r"\int", "∫"],
-    &[r"\partial", "∂"], &[r"\cup", "∪"], &[r"\cap", "∩"],
+    &[r"\partial", "∂"], &[r"\cup", r"\bigcup", "∪"], &[r"\cap", r"\bigcap", "∩"],
     &[r"\emptyset", "∅"],
     &[r"\circ", "∘"], &[r"\propto", "∝"],
     &[r"\%", "%"],
     &[r"\frac", r"\dfrac", r"\tfrac", r"\cfrac"],
     &[r"\binom", r"\tbinom", r"\dbinom"],
+    &[r"\overline", r"\bar"],
+    &[r"\hat", r"\widehat"],
+    &[r"\tilde", r"\widetilde"],
+    &[r"\vec", r"\overrightarrow"],
+    &[r"\boxed", r"\fbox"],
 ];
 
 pub fn canonical_symbol(symbol: &str) -> &str {
@@ -753,6 +839,66 @@ mod alias_tests {
         }
         assert!(parse(r"\begin{pmatrix}x\end{bmatrix}").is_err());
         assert!(parse(r"\frac{x}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn binom_and_matrix_spellings_share_one_graph() -> Result<()> {
+        let canonical = serde_json::to_vec(&parse(r"\begin{pmatrix}n\\r\end{pmatrix}")?)?;
+        for expression in [
+            r"\binom{n}{r}", r"\dbinom{n}{r}", r"\tbinom{n}{r}",
+            r"\pmatrix{n\cr r}", r"\pmatrix{n\\r}",
+            r"{n\choose r}", r"\left(\begin{matrix}n\\r\end{matrix}\right)",
+            r"\left(\begin{array}{c}n\\r\end{array}\right)",
+            r"\begin{pmatrix*}[c]n\\r\end{pmatrix*}",
+        ] {
+            assert_eq!(serde_json::to_vec(&parse(expression)?)?, canonical, "{expression}");
+        }
+        for expression in [
+            r"\frac{n}{r}", r"\begin{bmatrix}n\\r\end{bmatrix}",
+            r"\begin{vmatrix}n\\r\end{vmatrix}", r"\substack{n\\r}",
+        ] {
+            assert_ne!(serde_json::to_vec(&parse(expression)?)?, canonical, "{expression}");
+        }
+        assert_eq!(serde_json::to_vec(&parse(r"x^{\binom{a}{b}}")?)?,
+            serde_json::to_vec(&parse(r"x^{\begin{pmatrix}a\\b\end{pmatrix}}")?)?);
+        let bracket_cell = parse(r"\begin{pmatrix}[x]&y\\z&w\end{pmatrix}")?;
+        assert!(bracket_cell.iter().any(|row| row.0 == "["));
+        assert_eq!(bracket_cell.iter().filter(|row| row.0 == "<cell>").count(), 4);
+        assert!(parse(r"\pmatrix{n\\r").is_err());
+        assert!(parse(r"{a\over b\over c}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn visual_aliases_and_stacks_preserve_layout() -> Result<()> {
+        for (a, b) in [
+            (r"{a\over b}", r"\frac{a}{b}"),
+            (r"{a\atop b}", r"\substack{a\\b}"),
+            (r"\substack{a\\b}", r"\begin{smallmatrix}a\\b\end{smallmatrix}"),
+            (r"{a\brack b}", r"\bmatrix{a\cr b}"),
+            (r"{a\brace b}", r"\Bmatrix{a\cr b}"),
+            (r"\cases{x&y\cr z&w}", r"\begin{dcases}x&y\\z&w\end{dcases}"),
+            (r"\bar{x}", r"\overline{x}"),
+            (r"\widehat{x}", r"\hat{x}"),
+            (r"\widetilde{x}", r"\tilde{x}"),
+            (r"\overrightarrow{AB}", r"\vec{AB}"),
+            (r"\fbox{x}", r"\boxed{x}"),
+            (r"a\longrightarrow b", r"a\to b"),
+            (r"a\iff b", r"a\Leftrightarrow b"),
+            (r"\bigcup_{i=1}^n", r"\cup_{i=1}^n"),
+            (r"a\ldots b", "a...b"),
+            (r"a\cdots b", r"a\cdot\cdot\cdot b"),
+            ("f′(x)", "f'(x)"),
+            ("f′′(x)", "f''(x)"),
+            (r"\lparen x\rparen", "(x)"),
+        ] {
+            assert_eq!(serde_json::to_vec(&parse(a)?)?, serde_json::to_vec(&parse(b)?)?, "{a} vs {b}");
+        }
+        assert_ne!(serde_json::to_vec(&parse(r"a\ldots b")?)?, serde_json::to_vec(&parse(r"a\cdots b")?)?);
+        assert_ne!(serde_json::to_vec(&parse(r"\phi")?)?, serde_json::to_vec(&parse(r"\varphi")?)?);
+        assert_ne!(serde_json::to_vec(&parse(r"\boxed{x}")?)?, serde_json::to_vec(&parse(r"\Box")?)?);
+        assert_ne!(serde_json::to_vec(&parse(r"\frac{a}{b}")?)?, serde_json::to_vec(&parse(r"\binom{a}{b}")?)?);
         Ok(())
     }
 

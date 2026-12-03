@@ -4,7 +4,7 @@ use crate::config::Data;
 use rayon::prelude::*;
 use std::{io::BufRead, path::PathBuf, time::Instant};
 
-const FORMAT: &str = "native-human-v4-relast";
+const FORMAT: &str = "native-human-v5-relast";
 const CHUNK: usize = 256;
 const CREATE: &str = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
     CREATE TABLE ink(id INTEGER PRIMARY KEY, sample TEXT NOT NULL UNIQUE,
@@ -499,11 +499,18 @@ mod tests {
             id: id.to_owned(), label: "truth",
             text: format!("<ink><annotation type=\"truth\">{label}</annotation><trace>0 0,1 1,2 0</trace></ink>").into_bytes(),
         };
-        let a = pack(&make("a", r"x\neq y"), &HashMap::new(), &data)?;
-        let b = pack(&make("b", r"x\ne y"), &HashMap::new(), &data)?;
-        assert_eq!(a.id, b.id);
-        assert_eq!(a.graph, b.graph);
-        assert_eq!(a.split, b.split);
+        for (a, b) in [
+            (r"x\neq y", r"x\ne y"),
+            (r"\binom{n}{r}", r"\begin{pmatrix}n\\r\end{pmatrix}"),
+            (r"\bar{x}", r"\overline{x}"),
+            (r"a\ldots b", "a...b"),
+        ] {
+            let a = pack(&make("a", a), &HashMap::new(), &data)?;
+            let b = pack(&make("b", b), &HashMap::new(), &data)?;
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.graph, b.graph);
+            assert_eq!(a.split, b.split);
+        }
         Ok(())
     }
 
@@ -519,6 +526,9 @@ mod tests {
             r"\lim_{x\to0}\frac{\sin{x}}{x}=1",
             r"\arctan{x}=\tan^{-1}x",
             r"\begin{pmatrix}1&2\\3&4\end{pmatrix}",
+            r"\binom{n}{r}", r"\pmatrix{n\cr r}", r"{n\choose r}",
+            r"\sum_{\substack{i=1\\j=2}} x", r"\bar{x}", r"\overrightarrow{AB}",
+            r"a\ldots b", r"a\cdots b", r"\bigcup_{i=1}^n", r"a\iff b",
             r"x\leq y", "x≤y", r"\boxed{x}", r"\$", r"\%",
         ] {
             let graph = parse(expression)?;

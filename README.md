@@ -1,5 +1,7 @@
 ## ReLaST and vocabulary selection
 
+ReLaST v5 uses a shared table builder for binomial coefficients, matrix environments, plain-TeX matrix commands, stacked expressions, and infix stacks. `\binom{n}{r}`, `{n\choose r}`, and `\begin{pmatrix}n\\r\end{pmatrix}` produce the same graph without a binomial token. Fractions retain their visible bar. Equivalent accent commands, arrow spellings, large union/intersection glyphs, and dot sequences normalize to shared written shapes. Different delimiters and visibly different mathematical notations remain distinct. The selected `vocab.json` is unchanged.
+
 The default parser preserves escaped currency symbols, expands named functions such as `\sin`, `\log`, and `\lim` into handwritten letters, canonicalizes equivalent glyphs, preserves distinct script/double-struck wrappers, handles text wrappers, and keeps enclosures structurally distinct. Relation IDs and graph tensor layout are unchanged. Native dataset imports and union caches use new content keys; existing cached corpora/checkpoints are left intact. There is no parser opt-in. Sampling an older DiT uses the new parser and warns about compatibility; train a fresh DiT for the new representation.
 
 Export the observed training tokens as a JSON array, edit that file to keep only desired tokens, then preview or train:
