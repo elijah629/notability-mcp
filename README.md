@@ -275,3 +275,5 @@ The VAE compresses coordinates and stroke starts at stride four and uses coordin
 Interactive terminal output uses ANSI colors and formatted sections; `train.log`, redirected logs and JSON remain plain. Set `NO_COLOR=1` to disable color, or `CLICOLOR_FORCE=1` to force it.
 
 The repository's `vocab.json` contains the selected mathematics and handwriting allowlist. Pass `--vocab vocab.json` to select it for training or inspection. Functions are expanded into letters and grouping syntax is represented structurally rather than as standalone vocabulary entries.
+
+Equivalent notation is normalized into canonical ReLaST graphs during import, before hashing, deduplication, vocabulary statistics, and filtering. Original labels are retained for provenance; they are not used as training tokens. The GPU batch path uses direct ID lookup with compatibility aliases precomputed once, rather than resolving each token repeatedly. Algebraic rewrites such as changing operand order are intentionally not performed because they would change the target ink.

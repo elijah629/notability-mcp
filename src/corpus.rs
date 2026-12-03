@@ -653,11 +653,7 @@ impl BatchSource {
             .rev()
             .map(|&(id, _)| id)
             .collect();
-        let vocabulary = vocabulary
-            .iter()
-            .enumerate()
-            .map(|(index, token)| (token.clone(), index as i64))
-            .collect();
+        let vocabulary = crate::relast::encoding_vocabulary(vocabulary);
         Ok(Self {
             db,
             ids,

@@ -1713,7 +1713,7 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
     if saved.relast_version != relast::VERSION {
         crate::term_err!("WARNING: checkpoint used an older ReLaST representation; current sampling uses v{}", relast::VERSION);
     }
-    let vocab = saved.tokens.iter().cloned().zip(0_i64..).collect();
+    let vocab = relast::encoding_vocabulary(&saved.tokens);
     let prompt = sample_prompt(latex, &rows, &vocab, saved.max_tokens)?;
     let gpu = runtime::rocm(&cfg.runtime)?;
     let device = &gpu.device;
@@ -1829,7 +1829,7 @@ fn sample_progress(
 ) -> Result<()> {
     let step = manifest.step;
     let directory = run.join("samples").join(format!("step-{step:07}"));
-    let vocab = manifest.tokens.iter().cloned().zip(0_i64..).collect();
+    let vocab = relast::encoding_vocabulary(&manifest.tokens);
     let start = Instant::now();
     let mut saved = 0;
     for (index, latex) in config.expressions.iter().enumerate() {

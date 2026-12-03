@@ -4,7 +4,7 @@ use crate::config::Data;
 use rayon::prelude::*;
 use std::{io::BufRead, path::PathBuf, time::Instant};
 
-const FORMAT: &str = "native-human-v3-relast";
+const FORMAT: &str = "native-human-v4-relast";
 const CHUNK: usize = 256;
 const CREATE: &str = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
     CREATE TABLE ink(id INTEGER PRIMARY KEY, sample TEXT NOT NULL UNIQUE,
@@ -205,6 +205,8 @@ fn pack(raw: &Raw, labels: &HashMap<String, String>, data: &Data) -> Result<Pack
         }
     };
     ensure!(!strokes.is_empty() && strokes.iter().flatten().flatten().all(|x| x.is_finite()), "invalid or empty trajectory");
+    // ReLaST normalizes equivalent notation before serialization, hashing,
+    // deduplication, vocabulary statistics, or allowlist filtering.
     let graph = parse(&latex).context("unsupported or malformed LaTeX")?;
     ensure!(!graph.is_empty() && graph.len() <= data.max_tokens, "graph exceeds token budget or is empty");
     let (points, xy) = pack_ink(&strokes, data.max_points, data.point_spacing).context("trajectory normalization failed")?;
@@ -483,6 +485,21 @@ mod tests {
         assert!(synthetic("mathwriting/synthetic/a.inkml"));
         assert!(!synthetic("TC11/INKML/train/CROHME2019/a.inkml"));
         assert_eq!(csv_fields("1;'a;b';'[{\"x\":1}]'")?, vec!["1", "a;b", "[{\"x\":1}]"]);
+        Ok(())
+    }
+
+    #[test]
+    fn equivalent_import_labels_share_graph_and_content_identity() -> Result<()> {
+        let data = Data::default();
+        let make = |id: &str, label: &str| Raw::Xml {
+            id: id.to_owned(), label: "truth",
+            text: format!("<ink><annotation type=\"truth\">{label}</annotation><trace>0 0,1 1,2 0</trace></ink>").into_bytes(),
+        };
+        let a = pack(&make("a", r"x\neq y"), &HashMap::new(), &data)?;
+        let b = pack(&make("b", r"x\ne y"), &HashMap::new(), &data)?;
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.graph, b.graph);
+        assert_eq!(a.split, b.split);
         Ok(())
     }
 
