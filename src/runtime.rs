@@ -22,6 +22,19 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    #[cfg(test)]
+    pub fn test_cpu() -> Self {
+        Self {
+            device: Device::ndarray(),
+            bf16: false,
+            visible: 1,
+            index: 0,
+            memory: 0,
+            target: None,
+            memory_used: None,
+        }
+    }
+
     pub fn legacy_cache_description(&self, fast: bool) -> String {
         let precision = if self.bf16 { "BF16 autocast" } else { "FP32" };
         format!("{}:Cuda({}):{fast}", self.describe(precision), self.index)

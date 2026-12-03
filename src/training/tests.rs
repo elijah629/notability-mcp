@@ -3,6 +3,153 @@ use crate::config::{Precision, Runtime};
 use burn::tensor::DType;
 
 #[test]
+fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-personal.toml"))?;
+    let mut settings = cfg.finetune.take().unwrap();
+    let base_path = temp.path().join("base.safetensors");
+    settings.base_checkpoint = Some(base_path.clone());
+    settings.run = temp.path().join("personal");
+    settings.steps = 1;
+    settings.batch_size = 1;
+    cfg.dit.training = settings.training()?;
+    cfg.dit.cache_latents = false;
+    cfg.dit.prefetch_batches = 0;
+    cfg.dit.sampling.every = 0;
+    cfg.data.archive = temp.path().join("ink.tgz");
+    cfg.data.database = temp.path().join("ink.sqlite");
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        File::create(&cfg.data.archive)?,
+        flate2::Compression::fast(),
+    ));
+    for (split, symbol) in [("train", "x"), ("valid", "y")] {
+        let xml = format!(
+            r#"<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">{symbol}</annotation><trace>0 0, 1 1, 2 2</trace></ink>"#
+        );
+        let mut header = tar::Header::new_gnu();
+        header.set_size(xml.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, format!("{split}/ink.inkml"), xml.as_bytes())?;
+    }
+    tar.into_inner()?.finish()?;
+    let corpus = corpus::prepare(
+        &cfg.data.archive,
+        &cfg.data.database,
+        &cfg.data.prepare_splits,
+        None,
+        32,
+        8,
+        0.1,
+    )?;
+    let tokens = ["<pad>", "<unk>", "y", "x"].map(str::to_owned).to_vec();
+    let model = ModelConfig {
+        paper_dit: true,
+        width: 32,
+        latent: 8,
+        heads: 2,
+        layers: 1,
+        ..ModelConfig::default()
+    };
+    let base = Manifest {
+        version: VERSION,
+        stage: Stage::Dit,
+        step: 500,
+        corpus: "base-corpus".into(),
+        max_points: 32,
+        max_tokens: 8,
+        tokens: tokens.clone(),
+        model: model.clone(),
+        optimizer: OptimizerConfig {
+            full_adamw: true,
+            ..OptimizerConfig::default()
+        },
+        dit_adamw: true,
+        vae: Some(VaeMetadata {
+            model,
+            tokens: tokens.clone(),
+        }),
+        finetune: None,
+        selection: DataSelection {
+            splits: vec!["train".into()],
+            fraction: 1.,
+            max_examples: None,
+            seed: 42,
+        },
+        batch_size: 128,
+        accumulation_steps: 1,
+    };
+    let device = &Device::ndarray();
+    let dit_weights = Parameters::new(None, "model", device);
+    Net::load(
+        &ModelWeights::new(&dit_weights, false, false),
+        &base,
+        device,
+    )?;
+    let vae_weights = Parameters::new(None, "vae", device);
+    let vae = base.vae.as_ref().unwrap();
+    MathVae::load(
+        &ModelWeights::new(&vae_weights, false, false),
+        &vae.model,
+        vae.tokens.len(),
+        device,
+    )?;
+    let mut entries = vec![
+        ("manifest".into(), Entry::bytes(serde_json::to_vec(&base)?)),
+        (
+            "latent.mean".into(),
+            Entry::float(Tensor::<1>::ones([8], device))?,
+        ),
+        (
+            "latent.std".into(),
+            Entry::float(Tensor::<1>::full([8], 2., device))?,
+        ),
+    ];
+    entries.extend(dit_weights.entries("model")?);
+    entries.extend(vae_weights.entries("vae")?);
+    // Omit base optimizer tensors so this fails if startup tries to resume them.
+    checkpoint::save(&base_path, entries)?;
+
+    fs::create_dir(&settings.run)?;
+    let mut log = RunLog::open(&settings.run, true)?;
+    train_on(&cfg, Stage::Dit, false, Some(&settings), &mut log, |_| {
+        Ok(Gpu::test_cpu())
+    })?;
+    let personal_file = Archive::open(&settings.run)?;
+    let personal = personal_file.tensors()?;
+    let saved = decode(&personal)?;
+    assert_eq!(saved.step, 1);
+    assert_eq!(saved.corpus, corpus.fingerprint);
+    assert_eq!(saved.tokens, tokens);
+    assert_eq!(saved.model, base.model);
+    assert_eq!(saved.optimizer.adamw_lr, base.optimizer.adamw_lr * 0.1);
+    assert_eq!(saved.finetune.unwrap().step, 500);
+    let base_file = Archive::open(&base_path)?;
+    let original = base_file.tensors()?;
+    let mut changed = false;
+    for (name, tensor) in original.tensors() {
+        if name.starts_with("vae.") || name.starts_with("latent.") {
+            assert_eq!(personal.tensor(&name)?.data(), tensor.data(), "{name}");
+        } else if name.starts_with("model.") {
+            changed |= personal.tensor(&name)?.data() != tensor.data();
+        }
+    }
+    assert!(changed, "fine-tuning must update the DiT");
+    fs::remove_file(base_path)?;
+    train_on(&cfg, Stage::Dit, true, Some(&settings), &mut log, |_| {
+        bail!("a completed personal run should return before requesting a device")
+    })?;
+    assert!(
+        train_on(&cfg, Stage::Dit, true, None, &mut log, |_| {
+            bail!("the base training command must reject a personal checkpoint")
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("finetune_dit --resume")
+    );
+    Ok(())
+}
+
+#[test]
 fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     let cfg: Config = toml_edit::de::from_str(include_str!("../../diffmath-paper.toml"))?;
     cfg.dit.validate()?;
@@ -36,6 +183,7 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
         optimizer: OptimizerConfig::default(),
         dit_adamw: true,
         vae: None,
+        finetune: None,
         selection: DataSelection {
             splits: vec!["train".into()],
             fraction: 1.,

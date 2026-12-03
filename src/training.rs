@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     cache::{LatentBatch, LatentCache, Prefetch},
     checkpoint::{self, Archive, Entry, LATEST, ModelWeights, Parameters, last},
-    config::{Config, DitSampling, Stage},
+    config::{Config, DitSampling, Finetune, Runtime, Stage},
     corpus::{self, BatchSource, InkBatch},
     hip_graph::{self, PackedReplay},
     model::{
@@ -57,6 +57,13 @@ struct VaeMetadata {
     tokens: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct FinetuneOrigin {
+    checkpoint: PathBuf,
+    step: usize,
+    learning_rate_scale: f64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: usize,
@@ -72,6 +79,8 @@ struct Manifest {
     dit_adamw: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vae: Option<VaeMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finetune: Option<FinetuneOrigin>,
     selection: DataSelection,
     batch_size: usize,
     #[serde(default = "single_batch")]
@@ -586,14 +595,32 @@ fn validation(
 }
 
 pub fn train(cfg: &Config, stage: Stage, resume: bool) -> Result<()> {
+    train_run(cfg, stage, resume, None)
+}
+
+pub fn finetune(mut cfg: Config, resume: bool) -> Result<()> {
+    let settings = cfg
+        .finetune
+        .take()
+        .context("add a [finetune] table to your config")?;
+    cfg.dit.training = settings.training()?;
+    train_run(&cfg, Stage::Dit, resume, Some(&settings))
+}
+
+fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetune>) -> Result<()> {
     let training = cfg.stage(stage);
     training.validate_run(stage)?;
     let run = training.run(stage);
     let _lock = run_lock(run)?;
     let mut log = RunLog::open(run, training.quiet)?;
-    let mode = if resume { "resume" } else { "start" };
+    let mode = match (finetune.is_some(), resume) {
+        (false, false) => "start",
+        (false, true) => "resume",
+        (true, false) => "fine-tune",
+        (true, true) => "resume fine-tune",
+    };
     log.line(format_args!("=== {} | {mode} ===", run.display()))?;
-    let result = train_on(cfg, stage, resume, &mut log);
+    let result = train_on(cfg, stage, resume, finetune, &mut log, runtime::rocm);
     if let Err(error) = &result
         && let Err(write_error) = log.write(format_args!("diffmath: {error:#}"))
     {
@@ -602,7 +629,14 @@ pub fn train(cfg: &Config, stage: Stage, resume: bool) -> Result<()> {
     result
 }
 
-fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Result<()> {
+fn train_on(
+    cfg: &Config,
+    stage: Stage,
+    resume: bool,
+    finetune: Option<&Finetune>,
+    log: &mut RunLog,
+    device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
+) -> Result<()> {
     let training = cfg.stage(stage);
     let data = &cfg.data;
     let dit = &cfg.dit;
@@ -634,7 +668,6 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     } else {
         1
     };
-    cfg.model(stage).validate()?;
     if latest.exists() != resume {
         if resume {
             bail!(
@@ -654,29 +687,104 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         max_examples: data.train_max_examples,
         seed: training.seed,
     };
-    let tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
-    let mut model = cfg.model(stage).clone();
+    let previous = resume.then(|| Archive::open(&latest)).transpose()?;
+    let previous = previous.as_ref().map(Archive::tensors).transpose()?;
+    let saved = previous.as_ref().map(decode).transpose()?;
+    if let Some(saved) = &saved {
+        ensure!(
+            saved.finetune.is_some() == finetune.is_some(),
+            "use finetune_dit --resume for a personal run and train_dit --resume for a base DiT run"
+        );
+    }
+    let base_path = finetune
+        .filter(|_| !resume)
+        .map(|settings| {
+            settings.base_checkpoint.as_deref().context(
+                "set finetune.base_checkpoint to a trained DiT run directory or checkpoint file",
+            )
+        })
+        .transpose()?;
+    let base = base_path.map(Archive::open).transpose()?;
+    let base = base.as_ref().map(Archive::tensors).transpose()?;
+    let base_manifest = base.as_ref().map(decode).transpose()?;
+    let inherited = finetune.and_then(|_| base_manifest.as_ref().or(saved.as_ref()));
+    let corpus_tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
+    let (tokens, max_points, max_tokens) = if let Some(source) = inherited {
+        ensure!(
+            source.stage == Stage::Dit && source.step > 0 && source.vae.is_some(),
+            "fine-tuning requires a trained DiT checkpoint with an embedded VAE"
+        );
+        ensure!(
+            corpus.max_points <= source.max_points && corpus.max_tokens <= source.max_tokens,
+            "personal corpus limits exceed the base checkpoint. Prepare it with data.max_points <= {} and data.max_tokens <= {}",
+            source.max_points,
+            source.max_tokens
+        );
+        let unknown: Vec<_> = corpus_tokens
+            .iter()
+            .filter(|token| !source.tokens.contains(token))
+            .collect();
+        ensure!(
+            unknown.is_empty(),
+            "training labels contain tokens absent from the base vocabulary: {unknown:?}"
+        );
+        (source.tokens.clone(), source.max_points, source.max_tokens)
+    } else {
+        (corpus_tokens, corpus.max_points, corpus.max_tokens)
+    };
+    let mut model =
+        inherited.map_or_else(|| cfg.model(stage).clone(), |source| source.model.clone());
     model.dit_rope &= stage == Stage::Dit;
+    model.validate()?;
+    let mut optimizer = cfg.optimizer(stage).clone();
+    let mut origin = None;
+    if let (Some(settings), Some(saved)) = (finetune, &saved) {
+        let saved_origin = saved
+            .finetune
+            .as_ref()
+            .context("missing fine-tune provenance")?;
+        ensure!(
+            saved_origin.learning_rate_scale == settings.learning_rate_scale
+                && saved.optimizer.decay_steps == settings.steps,
+            "fine-tune resume requires the original steps and learning_rate_scale"
+        );
+        optimizer = saved.optimizer.clone();
+        origin = Some(saved_origin.clone());
+    } else if let (Some(settings), Some(source), Some(path)) = (finetune, &base_manifest, base_path)
+    {
+        optimizer = settings.optimizer(&source.optimizer);
+        origin = Some(FinetuneOrigin {
+            checkpoint: last(path),
+            step: source.step,
+            learning_rate_scale: settings.learning_rate_scale,
+        });
+    }
+    if let Some(origin) = &origin {
+        log.line(format_args!(
+            "Base DiT {} at step {}  LR scale {}",
+            origin.checkpoint.display(),
+            origin.step,
+            origin.learning_rate_scale
+        ))?;
+    }
     let mut manifest = Manifest {
         version: VERSION,
         stage,
         step: 0,
         corpus: corpus.fingerprint,
-        max_points: corpus.max_points,
-        max_tokens: corpus.max_tokens,
+        max_points,
+        max_tokens,
         tokens,
         model,
-        optimizer: cfg.optimizer(stage).clone(),
+        optimizer,
         dit_adamw: stage == Stage::Dit,
-        vae: None,
+        vae: inherited.and_then(|source| source.vae.clone()),
+        finetune: origin,
         selection,
         batch_size: training.batch_size,
         accumulation_steps,
     };
-    let previous = resume.then(|| Archive::open(&latest)).transpose()?;
-    let previous = previous.as_ref().map(Archive::tensors).transpose()?;
-    if let Some(archive) = &previous {
-        let saved = decode(archive)?;
+    if let Some(saved) = saved {
         if let Some(vae) = saved.vae {
             manifest.model.latent = vae.model.latent;
             manifest.vae = Some(vae);
@@ -710,7 +818,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     if limit.is_some_and(|limit| manifest.step >= limit) {
         return log.line(format_args!("Run already reached step {}.", manifest.step));
     }
-    let pretrained = if stage == Stage::Dit && previous.is_none() {
+    let pretrained = if stage == Stage::Dit && previous.is_none() && base.is_none() {
         let path = dit
             .vae_checkpoint
             .as_deref()
@@ -767,11 +875,11 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
     {
         runtime_config.precision = precision;
     }
-    let gpu = runtime::rocm(&runtime_config)?;
+    let gpu = device_for(&runtime_config)?;
     gpu.apply_vram_limit(&runtime_config)?;
     let device = gpu.device.clone().autodiff();
     seed(&device, training.seed, 0);
-    let weights = Parameters::new(previous.as_ref(), "model", &device);
+    let weights = Parameters::new(previous.as_ref().or(base.as_ref()), "model", &device);
     Net::load(
         &ModelWeights::new(&weights, false, false),
         &manifest,
@@ -784,7 +892,7 @@ fn train_on(cfg: &Config, stage: Stage, resume: bool, log: &mut RunLog) -> Resul
         previous.as_ref(),
     )?;
     let frozen_archive = if stage == Stage::Dit {
-        previous.as_ref().or(pretrained.as_ref())
+        previous.as_ref().or(base.as_ref()).or(pretrained.as_ref())
     } else {
         None
     };
@@ -1221,7 +1329,12 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
         eval.batch_size > 0 && eval.max_batches != Some(0),
         "evaluation batch limits must be positive"
     );
-    let archive = Archive::open(&eval.checkpoint)?;
+    let checkpoint = eval
+        .checkpoint
+        .as_deref()
+        .or_else(|| cfg.finetune.as_ref().map(|settings| settings.run.as_path()))
+        .unwrap_or_else(|| Path::new("runs/dit-default"));
+    let archive = Archive::open(checkpoint)?;
     let archive = archive.tensors()?;
     let manifest = decode(&archive)?;
     let corpus = corpus::metadata(&cfg.data.database)?;
@@ -1295,6 +1408,7 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
     let checkpoint = request
         .checkpoint
         .as_deref()
+        .or_else(|| cfg.finetune.as_ref().map(|settings| settings.run.as_path()))
         .unwrap_or_else(|| cfg.dit.training.run(Stage::Dit));
     let default_svg = last(checkpoint).with_file_name("sample.svg");
     let svg = request.svg.as_deref().unwrap_or(&default_svg);

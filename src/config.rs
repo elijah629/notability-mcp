@@ -74,14 +74,16 @@ pub struct Config {
     pub vae: Vae,
     #[serde(default)]
     pub dit: Dit,
+    pub finetune: Option<Finetune>,
     #[serde(default)]
     pub evaluation: Evaluation,
 }
 
 impl Config {
-    pub fn read() -> Result<Self> {
-        let path = std::env::var_os("DIFFMATH_CONFIG")
-            .map_or_else(|| PathBuf::from(CONFIG_PATH), PathBuf::from);
+    pub fn read(path: Option<PathBuf>) -> Result<Self> {
+        let path = path
+            .or_else(|| std::env::var_os("DIFFMATH_CONFIG").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(CONFIG_PATH));
         let input = fs::read_to_string(&path)
             .with_context(|| format!("Read {} from the repository root", path.display()))?;
         toml_edit::de::from_str(&input)
@@ -106,6 +108,66 @@ impl Config {
         match stage {
             Stage::Vae => &self.vae.optimizer,
             Stage::Dit => &self.dit.optimizer,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Finetune {
+    pub base_checkpoint: Option<PathBuf>,
+    pub run: PathBuf,
+    pub steps: usize,
+    pub batch_size: usize,
+    pub learning_rate_scale: f64,
+    pub seed: u64,
+    pub save_every: usize,
+    pub validate_every: usize,
+}
+
+impl Default for Finetune {
+    fn default() -> Self {
+        Self {
+            base_checkpoint: None,
+            run: "runs/dit-personal".into(),
+            steps: 1_000,
+            batch_size: 16,
+            learning_rate_scale: 0.1,
+            seed: 42,
+            save_every: 100,
+            validate_every: 100,
+        }
+    }
+}
+
+impl Finetune {
+    pub fn training(&self) -> Result<Training> {
+        ensure!(self.steps > 0, "finetune.steps must be positive");
+        ensure!(
+            (0.0..=1.0).contains(&self.learning_rate_scale) && self.learning_rate_scale > 0.0,
+            "finetune.learning_rate_scale must be in (0, 1]"
+        );
+        let training = Training {
+            run: Some(self.run.clone()),
+            steps: Some(self.steps),
+            batch_size: self.batch_size,
+            seed: self.seed,
+            save_every: self.save_every,
+            validate_every: self.validate_every,
+            ..Training::default()
+        };
+        training.validate()?;
+        Ok(training)
+    }
+
+    pub fn optimizer(&self, base: &OptimizerConfig) -> OptimizerConfig {
+        OptimizerConfig {
+            muon_lr: base.muon_lr * self.learning_rate_scale,
+            adamw_lr: base.adamw_lr * self.learning_rate_scale,
+            dit_warmup_steps: (self.steps / 10).min(50),
+            decay_steps: self.steps,
+            decay_extension: None,
+            ..base.clone()
         }
     }
 }
@@ -426,7 +488,7 @@ impl Training {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Evaluation {
-    pub checkpoint: PathBuf,
+    pub checkpoint: Option<PathBuf>,
     pub split: String,
     pub batch_size: usize,
     pub max_batches: Option<usize>,
@@ -436,7 +498,7 @@ pub struct Evaluation {
 impl Default for Evaluation {
     fn default() -> Self {
         Self {
-            checkpoint: "runs/dit-default".into(),
+            checkpoint: None,
             split: "valid".into(),
             batch_size: 32,
             max_batches: None,

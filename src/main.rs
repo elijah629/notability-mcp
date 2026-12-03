@@ -11,29 +11,38 @@ mod run_log;
 mod runtime;
 mod training;
 
-use std::{ffi::OsString, str::FromStr};
+use std::{ffi::OsString, path::PathBuf, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use config::{Config, Stage};
 use training::SampleRequest;
 
 const USAGE: &str = "\
-Usage: nix run .#pipeline -- <action>
+Usage: nix run .#pipeline -- [--config PATH] <action>
 
   device     Show the selected ROCm device
   prepare    Build the MathWriting database
   inspect    Show database statistics
   train_vae [--resume]  Train the trajectory autoencoder
   train_dit [--resume]  Train the latent diffusion model
+  finetune_dit [--resume]  Adapt a trained DiT to your handwriting
   evaluate   Measure held-out losses
   sample '<latex>' [options]  Generate SVG ink from LaTeX
 
-Set DIFFMATH_CONFIG to select a settings file (default: diffmath.toml).";
+Config selection: --config PATH, then DIFFMATH_CONFIG, then diffmath.toml.";
+
+const FINETUNE_USAGE: &str = "\
+Usage: nix run .#pipeline -- --config diffmath-personal.toml finetune_dit [--resume]
+
+Set [data] to your prepared handwriting corpus and [finetune].base_checkpoint
+to a trained DiT run directory or checkpoint file. Adjust steps, batch_size,
+and learning_rate_scale in [finetune]. Checkpoints are saved to [finetune].run.
+Use --resume to continue the personal run from its own checkpoint.";
 
 const SAMPLE_USAGE: &str = "\
 Usage: nix run .#pipeline -- sample '<latex>' [options]
 
-  --checkpoint PATH          DiT run directory or checkpoint file (default: configured DiT run)
+  --checkpoint PATH          Override the configured DiT or personal run
   --svg PATH                 SVG output (default: sample.svg beside the checkpoint)
   --json PATH                Also write stroke data to a new JSON file
   --seed N                   Reuse a seed (default: random)
@@ -51,6 +60,7 @@ enum Action {
     Prepare,
     Inspect,
     Train(Stage, bool),
+    Finetune(bool),
     Evaluate,
     Sample(String, SampleRequest),
     Help(&'static str),
@@ -75,6 +85,12 @@ impl Action {
                 };
                 Self::Train(stage, resume)
             }
+            "finetune_dit" | "finetune-dit" => match args.next().as_deref() {
+                None => Self::Finetune(false),
+                Some(flag) if flag == "--resume" => Self::Finetune(true),
+                Some(flag) if flag == "--help" || flag == "-h" => Self::Help(FINETUNE_USAGE),
+                _ => bail!("{FINETUNE_USAGE}"),
+            },
             "evaluate" => Self::Evaluate,
             "sample" => return Self::parse_sample(args),
             "-h" | "--help" => Self::Help(USAGE),
@@ -149,7 +165,17 @@ fn sample_number<T: FromStr>(flag: &str, value: OsString) -> Result<T> {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let name = args.next().with_context(|| USAGE)?;
+    let mut name = args.next().with_context(|| USAGE)?;
+    let config_path = if name == "--config" {
+        let path = args
+            .next()
+            .filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
+            .context("--config requires a path")?;
+        name = args.next().with_context(|| USAGE)?;
+        Some(PathBuf::from(path))
+    } else {
+        None
+    };
     let action = Action::parse(name.to_str().context("action must be valid UTF-8")?, args)?;
     match &action {
         Action::Help(usage) => {
@@ -158,7 +184,7 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    let settings = Config::read()?;
+    let settings = Config::read(config_path)?;
     match action {
         Action::Prepare => {
             let data = &settings.data;
@@ -184,6 +210,7 @@ fn run() -> Result<()> {
             );
         }
         Action::Train(stage, resume) => training::train(&settings, stage, resume)?,
+        Action::Finetune(resume) => training::finetune(settings, resume)?,
         Action::Evaluate => training::evaluate(&settings)?,
         Action::Sample(latex, request) => training::sample(&settings, &latex, &request)?,
         Action::Help(_) => unreachable!(),
@@ -217,6 +244,18 @@ fn main() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn finetune_command_distinguishes_start_resume_and_help() -> Result<()> {
+        let parse = |args: &[&str]| {
+            Action::parse("finetune_dit", args.iter().copied().map(OsString::from))
+        };
+        assert!(matches!(parse(&[])?, Action::Finetune(false)));
+        assert!(matches!(parse(&["--resume"])?, Action::Finetune(true)));
+        assert!(matches!(parse(&["--help"])?, Action::Help(FINETUNE_USAGE)));
+        assert!(parse(&["--resume", "--unknown"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn sample_flags_preserve_quoted_latex_and_override_defaults() -> Result<()> {

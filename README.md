@@ -21,6 +21,55 @@ The DiT saves a comparison set every 10,000 updates under `runs/dit-paper-w384-l
 
 The recipe uses this implementation’s RelAST parser, train-only vocabulary, and prepared stroke resampling. Sampling estimates trajectory length from the symbol count when `--points` is omitted. Use `--points` when comparing checkpoints at the same trajectory length.
 
+## Fine-tune on your handwriting
+
+Put one InkML file per expression in `data/personal-ink/train/` or
+`data/personal-ink/valid/`. With about 2,000 examples, reserve roughly 200 for
+validation. Keep repeats of the same formula in one split. Label each expression
+with its normalized LaTeX and provide one ordered `x y` trace per pen stroke.
+This InkML example shows two strokes for `x`.
+
+```xml
+<ink xmlns="http://www.w3.org/2003/InkML">
+  <annotation type="normalizedLabel">x</annotation>
+  <trace>0 0, 1 1, 2 2</trace>
+  <trace>2 0, 1 1, 0 2</trace>
+</ink>
+```
+
+From the repository root, package the ink, prepare it, then start from the
+trained DiT in [diffmath-personal.toml](diffmath-personal.toml).
+
+```sh
+tar -czf data/personal-ink.tgz -C data/personal-ink train valid
+nix run .#pipeline -- --config diffmath-personal.toml prepare
+nix run .#pipeline -- --config diffmath-personal.toml finetune_dit
+```
+
+`finetune.base_checkpoint` accepts a run directory or a `.safetensors` file.
+The personal run inherits the model, token IDs, embedded frozen VAE, and latent
+normalization. It starts at step zero with fresh optimizer state and its own
+cosine schedule. Keep labels within the base model's vocabulary. The template
+starts with 1,000 updates, batches of 16, and 10% of the base optimizer's peak
+learning rates. It saves previews and reports validation loss every 100 updates.
+Put expressions you held out into `[dit.sampling]` to compare new checkpoints.
+
+```sh
+nix run .#pipeline -- --config diffmath-personal.toml finetune_dit --resume
+nix run .#pipeline -- --config diffmath-personal.toml evaluate
+```
+
+With the personal config, `evaluate` and `sample` default to `finetune.run`.
+Compare base and personal samples using the same formula and sampling options.
+
+```sh
+nix run .#pipeline -- --config diffmath-personal.toml sample '8(x-2)+2(x^{2})' --checkpoint runs/dit-paper-w384-l10-z256-stroke --seed 2026 --length-variation 0 --svg runs/base-style.svg
+nix run .#pipeline -- --config diffmath-personal.toml sample '8(x-2)+2(x^{2})' --seed 2026 --length-variation 0 --svg runs/personal-style.svg
+```
+
+To try different optimizer settings, start another personal run from the base
+checkpoint by changing `finetune.run`.
+
 ## Train on the Radeon RX 9070 XT
 
 Run these commands from the repository root. The checked-in [diffmath.toml](diffmath.toml) contains separate model, optimizer, and training settings under `[vae.*]` and `[dit.*]`. The stages share the runtime and MathWriting database. The `[dit]` table also sets the frozen VAE and batch accumulation.
