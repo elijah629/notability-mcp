@@ -522,14 +522,14 @@ fn save(
     ))
 }
 
-fn cache_key(
+fn cache_keys(
     manifest: &Manifest,
     archive: &SafeTensors<'_>,
     gpu: &Gpu,
     cfg: &Config,
-    legacy: bool,
+    resume: bool,
     frozen: &FrozenVae<'_>,
-) -> Result<String> {
+) -> Result<Vec<String>> {
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
         &manifest.corpus,
@@ -546,11 +546,38 @@ fn cache_key(
         digest.update(b"glyph-alias-v1");
         digest.update(serde_json::to_vec(&aliases)?);
     }
-    if legacy {
-        digest.update(gpu.legacy_cache_description(cfg.runtime.fast_fp32_matmul));
-    } else {
-        digest.update(b"burn-0.22.1-rocm-fp32");
+    let read_stats = || {
+        Transaction::default()
+            .register(frozen.mean.clone())
+            .register(frozen.std.clone())
+            .try_execute()
+            .map_err(Into::into)
+    };
+    let mut current = digest.clone();
+    current.update(b"burn-0.22.1-rocm-fp32");
+    let mut keys = vec![hash_cache_tensors(
+        current.clone(),
+        archive,
+        false,
+        read_stats,
+    )?];
+    // Earlier versions hashed embedded normalization as named tensors.
+    if archive.tensor("latent.mean").is_ok() {
+        keys.push(hash_cache_tensors(current, archive, true, read_stats)?);
     }
+    if resume {
+        digest.update(gpu.legacy_cache_description(cfg.runtime.fast_fp32_matmul));
+        keys.push(hash_cache_tensors(digest, archive, true, read_stats)?);
+    }
+    Ok(keys)
+}
+
+fn hash_cache_tensors(
+    mut digest: Sha256,
+    archive: &SafeTensors<'_>,
+    named_stats: bool,
+    read_stats: impl FnOnce() -> Result<Vec<TensorData>>,
+) -> Result<String> {
     let embedded = archive.tensor("latent.mean").is_ok();
     let prefix = if embedded { "vae." } else { "model." };
     let tensors: BTreeMap<_, _> = archive
@@ -559,9 +586,8 @@ fn cache_key(
         .filter_map(|(name, tensor)| {
             let name = name
                 .strip_prefix(prefix)
-                .map(str::to_owned)
-                .or_else(|| name.starts_with("latent.").then_some(name.clone()))?;
-            Some((name, tensor))
+                .or_else(|| (named_stats && name.starts_with("latent.")).then_some(name.as_str()))?;
+            Some((name.to_owned(), tensor))
         })
         .collect();
     for (name, tensor) in tensors {
@@ -569,14 +595,15 @@ fn cache_key(
         digest.update(serde_json::to_vec(tensor.shape())?);
         digest.update(tensor.data());
     }
+    // Match the original fresh-training key: hash weights first, then raw mean/std.
+    // Embedding the same FP32 statistics in a DiT checkpoint must preserve this key.
     if !embedded {
-        for data in Transaction::default()
-            .register(frozen.mean.clone())
-            .register(frozen.std.clone())
-            .try_execute()?
-        {
+        for data in read_stats()? {
             digest.update(data.as_bytes());
         }
+    } else if !named_stats {
+        digest.update(archive.tensor("latent.mean")?.data());
+        digest.update(archive.tensor("latent.std")?.data());
     }
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -1191,32 +1218,23 @@ fn train_on(
     if dit.cache_latents
         && let (Some(frozen), Some(archive)) = (&frozen, frozen_archive)
     {
-        let key = cache_key(&manifest, archive, &gpu, cfg, false, frozen)?;
-        let legacy_key = previous
-            .as_ref()
-            .map(|_| cache_key(&manifest, archive, &gpu, cfg, true, frozen))
-            .transpose()?;
+        let keys = cache_keys(&manifest, archive, &gpu, cfg, resume, frozen)?;
         let channels = manifest.model.latent as usize;
         let mut prepare = |source: &mut BatchSource| -> Result<LatentCache> {
-            let cached = legacy_key
-                .as_ref()
-                .map(|key| LatentCache::path(run, key, source))
-                .filter(|path| path.exists());
-            let path = if let Some(path) = cached {
-                log.line(format_args!("Using latent cache {}", path.display()))?;
-                path
-            } else {
-                LatentCache::prepare(
-                    run,
-                    &key,
-                    source,
-                    &device,
-                    channels,
-                    |ink| frozen.encode(ink),
-                    || STOP.load(Ordering::Relaxed),
-                    log,
-                )?
-            };
+            let key = keys
+                .iter()
+                .find(|key| LatentCache::path(run, key, source).exists())
+                .unwrap_or(&keys[0]);
+            let path = LatentCache::prepare(
+                run,
+                key,
+                source,
+                &device,
+                channels,
+                |ink| frozen.encode(ink),
+                || STOP.load(Ordering::Relaxed),
+                log,
+            )?;
             LatentCache::open(&path, channels)
         };
         train_cache = Some(prepare(&mut source)?);

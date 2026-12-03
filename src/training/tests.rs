@@ -2,6 +2,54 @@ use super::*;
 use crate::config::Precision;
 
 #[test]
+fn latent_cache_key_survives_embedding_frozen_vae_in_dit_checkpoint() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let standalone = temp.path().join("vae.safetensors");
+    let embedded = temp.path().join("dit.safetensors");
+    let weights = TensorData::new(vec![1_f32, 2.], [2]);
+    let mean = TensorData::new(vec![0_f32, 1.], [2]);
+    let std = TensorData::new(vec![2_f32, 3.], [2]);
+    checkpoint::save(
+        &standalone,
+        vec![(
+            "model.encoder.weight".into(),
+            Entry::float_data(weights.clone(), vec![2])?,
+        )],
+    )?;
+    checkpoint::save(
+        &embedded,
+        vec![
+            (
+                "vae.encoder.weight".into(),
+                Entry::float_data(weights, vec![2])?,
+            ),
+            (
+                "latent.mean".into(),
+                Entry::float_data(mean.clone(), vec![2])?,
+            ),
+            (
+                "latent.std".into(),
+                Entry::float_data(std.clone(), vec![2])?,
+            ),
+        ],
+    )?;
+    let fresh = hash_cache_tensors(
+        Sha256::new(),
+        &Archive::open(&standalone)?.tensors()?,
+        false,
+        || Ok(vec![mean, std]),
+    )?;
+    let resumed = hash_cache_tensors(
+        Sha256::new(),
+        &Archive::open(&embedded)?.tensors()?,
+        false,
+        || unreachable!("normalization is already in the checkpoint"),
+    )?;
+    assert_eq!(fresh, resumed);
+    Ok(())
+}
+
+#[test]
 fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("[data]\nprepare_splits = [\"train\", \"valid\"]\n[finetune]\n")?;

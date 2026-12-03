@@ -69,6 +69,7 @@ impl LatentCache {
                 "incomplete latent cache {}",
                 path.display()
             );
+            log.line(format_args!("Using latent cache {}", path.display()))?;
             return Ok(path);
         }
 
