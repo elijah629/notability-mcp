@@ -155,7 +155,7 @@ To train the DiT with a larger effective batch, set `dit.accumulation_steps`. Fo
 
 For cached DiT training with zero symbol loss weight, `dit.microbatch_pack` controls how many logical microbatches share a forward and backward pass. The RX 9070 XT config groups four microbatches per pass (64 examples), with two passes per optimizer update. Packing preserves per-microbatch loss weighting and random draws and can be changed when resuming. Use one for devices with less VRAM.
 
-The checked-in config uses BF16 mixed precision, BF16 Muon iterations, with microbatches of 32 for the VAE and 16 for the DiT on the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `vae.training_precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
+The checked-in config uses BF16 mixed precision, BF16 Muon iterations, with microbatches of 64 for the VAE and 16 for the DiT on the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `vae.training_precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
 The Nix launcher supplies the ROCm libraries and CubeCL compiler dependencies. Use `nix develop` for a local Cargo build.
 
