@@ -1,7 +1,7 @@
 use std::{
     fmt,
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -28,7 +28,7 @@ impl RunLog {
         self.write(message)?;
         if !self.quiet {
             // Disk logging should continue even if a terminal or pipe disconnects.
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            crate::terminal::stderr(message);
         }
         Ok(())
     }

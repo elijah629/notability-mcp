@@ -52,10 +52,10 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
     let output = cache.join(format!("union-{fingerprint}.sqlite"));
     if output.exists() {
         ensure!(metadata(&output)?.fingerprint == fingerprint, "invalid union cache");
-        eprintln!("Using cached corpus {}", output.display());
+        crate::term_err!("Using cached corpus {}", output.display());
         return Ok(output);
     }
-    eprintln!("Pooling human ink; deterministic content-based splits: 90% train / 5% valid / 5% test (approximate)");
+    crate::term_err!("Pooling human ink; deterministic content-based splits: 90% train / 5% valid / 5% test (approximate)");
     let temp = tempfile::Builder::new().prefix(".union-").tempdir_in(&cache)?;
     let path = temp.path().join("union.sqlite");
     let mut db = Connection::open(&path)?;
@@ -86,12 +86,12 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
             let reader = BufReader::new(MultiGzDecoder::new(BufReader::new(File::open(&source)?)));
             let mut stats = DatasetStats::default();
             let mut accepted = 0usize;
-            eprintln!("Reading {name}: {}", source.display());
+            crate::term_err!("Reading {name}: {}", source.display());
             for (index, line) in reader.lines().enumerate() {
                 let line = line?;
                 if line.trim().is_empty() { continue; }
                 stats.read += 1;
-                if stats.read.is_multiple_of(10000) { eprintln!("{name}: {} read | {accepted} usable | {} skipped | {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>()); }
+                if stats.read.is_multiple_of(10000) { crate::term_err!("{name}: {} read | {accepted} usable | {} skipped | {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>()); }
                 let record: Record = match serde_json::from_str(&line) {
                     Ok(record) => record,
                     Err(error) => {
@@ -146,7 +146,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
                 }
             }
             ensure!(accepted > 0, "no usable examples from {name}: {:?}", stats.rejected);
-            eprintln!("{name}: {accepted}/{} usable records (before union deduplication); {} skipped, {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>());
+            crate::term_err!("{name}: {accepted}/{} usable records (before union deduplication); {} skipped, {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>());
             summary.datasets.insert(name.to_string(), stats);
         }
     }
@@ -176,7 +176,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         }
         Err(error) => return Err(error.into()),
     }
-    for line in summary.report_lines() { eprintln!("{line}"); }
+    for line in summary.report_lines() { crate::term_err!("{line}"); }
     Ok(output)
 }
 

@@ -535,6 +535,15 @@ fn cache_key(
         &manifest.vae,
         &manifest.model,
     ))?);
+    // Cached graphs contain vocabulary IDs, so invalidate them only when alias
+    // resolution changes a symbol in this corpus. Unaffected runs keep their caches.
+    let meta = corpus::metadata(&cfg.data.database)?;
+    let splits: Vec<_> = meta.frequencies.keys().cloned().collect();
+    let aliases = meta.alias_matches(&splits, &manifest.tokens);
+    if !aliases.is_empty() {
+        digest.update(b"glyph-alias-v1");
+        digest.update(serde_json::to_vec(&aliases)?);
+    }
     if legacy {
         digest.update(gpu.legacy_cache_description(cfg.runtime.fast_fp32_matmul));
     } else {
@@ -668,6 +677,16 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+fn log_aliases(meta: &corpus::Metadata, splits: &[String], tokens: &[String], log: &mut RunLog) -> Result<()> {
+    let aliases = meta.alias_matches(splits, tokens);
+    let recovered = aliases.iter().map(|(_, _, count)| count).sum::<usize>();
+    log.line(format_args!("Symbol aliases: {} spellings mapped to existing IDs | {} recovered occurrences", aliases.len(), recovered))?;
+    for (from, to, count) in aliases {
+        log.line(format_args!("  alias {from:?} -> {to:?}: {count}"))?;
+    }
+    Ok(())
+}
+
 /// Migrate a base checkpoint independently of training. The checkpoint manifest
 /// is the only tensor changed; model weights and optimizer state remain byte-exact.
 pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Result<()> {
@@ -689,6 +708,7 @@ pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Resul
     ensure!(meta.max_points <= manifest.max_points && meta.max_tokens <= manifest.max_tokens,
         "new corpus exceeds checkpoint limits ({} points, {} tokens)", manifest.max_points, manifest.max_tokens);
     let splits = vec!["train".to_owned()];
+    log_aliases(&meta, &splits, &manifest.tokens, &mut log)?;
     let (total, unknown) = meta.unknown_symbols(&splits, &manifest.tokens);
     let occurrences = unknown.iter().map(|(_, count)| count).sum::<usize>();
     log.line(format_args!("Vocabulary: {} existing tokens | {} unknown types | {occurrences}/{total} occurrences",
@@ -737,16 +757,16 @@ pub fn status_stage(run: &Path, stage: Option<Stage>) -> Result<()> {
     let archive = Archive::open(run)?;
     let manifest = decode(&archive.tensors()?)?;
     ensure!(stage.is_none_or(|stage| stage == manifest.stage), "checkpoint stage does not match model command");
-    println!("Run: {}", run.display());
-    println!("Stage: {} | mode: {} | saved step: {}", manifest.stage.name(),
+    crate::term_out!("Run: {}", run.display());
+    crate::term_out!("Stage: {} | mode: {} | saved step: {}", manifest.stage.name(),
         if manifest.finetune.is_some() { "fine-tune" } else { "base" }, manifest.step);
-    println!("Corpus: {} | vocabulary: {} tokens | batch: {} x {}", manifest.corpus, manifest.tokens.len(), manifest.batch_size, manifest.accumulation_steps);
-    println!("Model: width {} | latent {} | layers {} | heads {}", manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads);
+    crate::term_out!("Corpus: {} | vocabulary: {} tokens | batch: {} x {}", manifest.corpus, manifest.tokens.len(), manifest.batch_size, manifest.accumulation_steps);
+    crate::term_out!("Model: width {} | latent {} | layers {} | heads {}", manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads);
     if let Some(origin) = manifest.finetune {
-        println!("Parent: {} | parent step: {} | LR scale: {}", origin.checkpoint.display(), origin.step, origin.learning_rate_scale);
+        crate::term_out!("Parent: {} | parent step: {} | LR scale: {}", origin.checkpoint.display(), origin.step, origin.learning_rate_scale);
     }
     for migration in manifest.migrations {
-        println!("Migration at step {}: {} -> {} ({})", migration.step, migration.previous, migration.next, migration.datasets);
+        crate::term_out!("Migration at step {}: {} -> {} ({})", migration.step, migration.previous, migration.next, migration.datasets);
     }
     Ok(())
 }
@@ -785,7 +805,7 @@ fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetun
     if let Err(error) = &result
         && let Err(write_error) = log.write(format_args!("diffmath: {error:#}"))
     {
-        eprintln!("diffmath: {write_error:#}");
+        crate::term_err!("diffmath: {write_error:#}");
     }
     result
 }
@@ -884,6 +904,7 @@ fn train_on(
             source.max_points,
             source.max_tokens
         );
+        log_aliases(&corpus, &selection.splits, &source.tokens, log)?;
         let (total, unknown) = corpus.unknown_symbols(&selection.splits, &source.tokens);
         let occurrences = unknown.iter().map(|(_, count)| count).sum::<usize>();
         log.line(format_args!("Vocabulary: {} checkpoint tokens | {} corpus tokens | {} unknown types / {} occurrences ({:.4}% of training tokens)",
@@ -1586,7 +1607,7 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
         None,
         &gpu.device,
     )?;
-    println!("{}  step {}  {metrics}", eval.split, manifest.step);
+    crate::term_out!("{}  step {}  {metrics}", eval.split, manifest.step);
     Ok(())
 }
 pub struct SampleRequest {
@@ -1697,7 +1718,7 @@ pub fn sample(cfg: &Config, latex: &str, request: &SampleRequest) -> Result<()> 
     let frozen = FrozenVae::load(&archive, &saved, device, None)?;
     let (strokes, seed) =
         render_sample(&prompt, request, svg, saved.max_points, &dit, &frozen, device)?;
-    println!("Saved {strokes} strokes to {}  seed {seed}", svg.display());
+    crate::term_out!("Saved {strokes} strokes to {}  seed {seed}", svg.display());
     Ok(())
 }
 
@@ -1720,7 +1741,7 @@ fn sample_prompt<'a>(
     let mut unknown: Vec<_> = rows
         .iter()
         .map(|row| row.0.as_str())
-        .filter(|&name| !vocab.contains_key(name))
+        .filter(|&name| relast::resolve_symbol(name, vocab).is_none())
         .collect();
     unknown.sort_unstable();
     unknown.dedup();

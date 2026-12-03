@@ -415,15 +415,155 @@ pub fn symbol_count(rows: &[Row]) -> i64 {
         .count() as i64
 }
 
+// Alias groups contain alternate spellings of the same mathematical glyph.
+// Exact matches always take precedence: old checkpoint token IDs are immutable.
+const SYMBOL_ALIASES: &[&[&str]] = &[
+    &[r"\ne", r"\neq", "≠"],
+    &[r"\le", r"\leq", "≤"],
+    &[r"\ge", r"\geq", "≥"],
+    &[r"\to", r"\rightarrow", "→"],
+    &[r"\gets", r"\leftarrow", "←"],
+    &[r"\leftrightarrow", "↔"],
+    &[r"\Rightarrow", "⇒"],
+    &[r"\Leftarrow", "⇐"],
+    &[r"\Leftrightarrow", "⇔"],
+    &[r"\uparrow", "↑"],
+    &[r"\downarrow", "↓"],
+    &[r"\Uparrow", "⇑"],
+    &[r"\Downarrow", "⇓"],
+    &[r"\land", r"\wedge", "∧"],
+    &[r"\lor", r"\vee", "∨"],
+    &[r"\lnot", r"\neg", "¬"],
+    &[r"\lt", "<"],
+    &[r"\gt", ">"],
+    &[r"\lbrack", "["],
+    &[r"\rbrack", "]"],
+    &[r"\lbrace", r"\{", "{"],
+    &[r"\rbrace", r"\}", "}"],
+    &[r"\vert", r"\lvert", r"\rvert", r"\mid", "|"],
+    &[r"\bot", r"\perp", "⊥"],
+    &[r"\Vert", r"\lVert", r"\rVert", r"\|", "‖"],
+    &[r"\ast", "*", "∗"],
+    &[r"\cdot", "⋅"],
+    &[r"\times", "×"],
+    &[r"\div", "÷"],
+    &[r"\pm", "±"],
+    &[r"\mp", "∓"],
+    &[r"\square", r"\Box", "□"],
+    &[r"\blacksquare", "■"],
+    &[r"\ldots", r"\dotsc", "…"],
+    &[r"\cdots", "⋯"],
+    &[r"\vdots", "⋮"],
+    &[r"\ddots", "⋱"],
+    &[r"\iddots", "⋰"],
+    &[r"\infty", "∞"],
+    &[r"\therefore", "∴"],
+    &[r"\because", "∵"],
+    &[r"\degree", "°"],
+    &[r"\S", r"\mathsection", "§"],
+    &[r"\P", r"\mathparagraph", "¶"],
+    &[r"\copyright", "©"],
+    &[r"\circledR", "®"],
+    &[r"\AA", "Å"],
+    &[r"\aa", "å"],
+    &[r"\AE", "Æ"],
+    &[r"\ae", "æ"],
+    &[r"\O", "Ø"],
+    &[r"\o", "ø"],
+    &[r"\ss", "ß"],
+    &[r"\L", "Ł"],
+    &[r"\pounds", "£"],
+    &[r"\clubsuit", "♣"],
+    &[r"\heartsuit", "♡"],
+    &[r"\diamondsuit", "♢"],
+    &[r"\spadesuit", "♠"],
+    &[r"\female", "♀"],
+    &[r"\male", "♂"],
+    &[r"\checkmark", "✓"],
+    &[r"\ell", "ℓ"],
+    &[r"\wp", "℘"],
+    &[r"\Re", "ℜ"],
+    &[r"\Im", "ℑ"],
+    &[r"\epsilon", "ϵ"],
+    &[r"\varepsilon", "ε"],
+    &[r"\varrho", "ϱ"],
+    &[r"\varkappa", "ϰ"],
+    &[r"\setminus", "∖"],
+    &[r"\colon", ":"],
+    &[r"\prime", "′"],
+    &[r"\angle", "∠"],
+    &[r"\triangle", r"\vartriangle", "△"],
+    &[r"\nexists", "∄"],
+    &[r"\nmid", "∤"],
+    &[r"\parallel", "∥"],
+    &[r"\prec", "≺"],
+    &[r"\succ", "≻"],
+    &[r"\preceq", "≼"],
+    &[r"\succeq", "≽"],
+    &[r"\subsetneq", "⊊"],
+    &[r"\nsubseteq", "⊈"],
+    &[r"\oplus", "⊕"],
+    &[r"\otimes", "⊗"],
+    &[r"\boxplus", "⊞"],
+    &[r"\boxtimes", "⊠"],
+    &[r"\sqcap", "⊓"],
+    &[r"\sqcup", "⊔"],
+    &[r"\triangledown", "▽"],
+    &[r"\dag", r"\dagger", "†"],
+];
+
+fn alias_group(symbol: &str) -> Option<&'static [&'static str]> {
+    use std::sync::OnceLock;
+    static INDEX: OnceLock<HashMap<&'static str, &'static [&'static str]>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = HashMap::new();
+        for &group in SYMBOL_ALIASES {
+            for &symbol in group { index.insert(symbol, group); }
+        }
+        index
+    }).get(symbol).copied()
+}
+
+pub fn resolve_symbol<'a>(symbol: &str, vocabulary: &'a HashMap<String, i64>) -> Option<(&'a str, i64)> {
+    if let Some((known, &id)) = vocabulary.get_key_value(symbol) {
+        return Some((known.as_str(), id));
+    }
+    alias_group(symbol)?.iter().find_map(|alias| {
+        vocabulary.get_key_value(*alias).map(|(known, &id)| (known.as_str(), id))
+    })
+}
+
 pub fn encode(rows: &[Row], vocabulary: &HashMap<String, i64>) -> Vec<i64> {
     rows.iter()
         .flat_map(|Row(symbol, relation, depth, parent)| {
             [
-                vocabulary.get(symbol).copied().unwrap_or(1),
+                resolve_symbol(symbol, vocabulary).map_or(1, |(_, id)| id),
                 *relation,
                 *depth,
                 *parent + 1,
             ]
         })
         .collect()
+}
+
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_preserve_exact_ids_and_do_not_merge_distinct_shapes() -> Result<()> {
+        let vocab = [(r"\ne".to_owned(), 2), (r"\le".to_owned(), 3),
+            (r"\rightarrow".to_owned(), 4), (r"\epsilon".to_owned(), 5),
+            (r"\leqslant".to_owned(), 6), (r"\neq".to_owned(), 7),
+            ("<unk>".to_owned(), 1)].into_iter().collect();
+        assert_eq!(resolve_symbol(r"\neq", &vocab), Some((r"\neq", 7)));
+        assert_eq!(resolve_symbol("≠", &vocab), Some((r"\ne", 2)));
+        assert_eq!(resolve_symbol(r"\leq", &vocab), Some((r"\le", 3)));
+        assert_eq!(resolve_symbol(r"\to", &vocab), Some((r"\rightarrow", 4)));
+        assert_eq!(resolve_symbol(r"\varepsilon", &vocab), None);
+        assert_eq!(resolve_symbol(r"\sin", &vocab), None);
+        assert_eq!(encode(&parse(r"x\leq y")?, &vocab)[4], 3);
+        Ok(())
+    }
 }

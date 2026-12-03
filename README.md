@@ -7,7 +7,7 @@ nix develop -c cargo run --release --locked -- model vae migrate runs/vae-stroke
 nix develop -c cargo run --release --locked -- model vae resume runs/vae-stroke-w512-l16-z192 --steps 150000
 ```
 
-Migration is CPU-only and changes only the checkpoint manifest, not any training tensors or step counter. It preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. Resume is a separate operation. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
+Migration is CPU-only and changes only the checkpoint manifest, not any training tensors or step counter. It preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. Resume is a separate operation. The existing token IDs remain fixed. Equivalent LaTeX/Unicode glyph aliases (e.g. `\neq`/`\ne`, `\leq`/`\le`, `\to`/`\rightarrow`) reuse an existing ID only if there is no exact match. Migration reports recovered counts. Other VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects remaining unknown training symbols. Aliases also work when sampling; no corpus rebuild or tensor resize is needed. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
 
 
 Import all archives directly with the Rust CLI (CPU-only, parallel preprocessing):
@@ -257,3 +257,5 @@ nix run .#pipeline -- sample --help
 Evaluation reports held-out VAE losses or DiT denoising and length losses according to the checkpoint. Pass the formula as a single quoted argument to `sample`. Use `--checkpoint` to select a different run directory or checkpoint file. By default, the sampler draws a random seed and writes or replaces `sample.svg` beside the checkpoint. Use a fresh filename with `--json` to also export stroke data. Compare generated formulas separately from held-out losses.
 
 The VAE compresses coordinates and stroke starts at stride four and uses coordinate, tangent, focal pen-start, KL, and auxiliary recognition losses. The DiT predicts clean latents from cosine-scheduled noise with RelAST cross-attention, AdaLN conditioning, and a learned length distribution. Sampling uses classifier-free guidance and DDIM.
+
+Interactive terminal output uses ANSI colors and formatted sections; `train.log`, redirected logs and JSON remain plain. Set `NO_COLOR=1` to disable color, or `CLICOLOR_FORCE=1` to force it.

@@ -267,7 +267,7 @@ impl Importer<'_> {
         }
         let processed = self.stats.accepted.values().sum::<usize>() + self.stats.rejected.values().sum::<usize>();
         if processed % 10000 < CHUNK {
-            eprintln!("{}: {} read | {} usable | {} skipped | {} rejected | {:.0} samples/s",
+            crate::term_err!("{}: {} read | {} usable | {} skipped | {} rejected | {:.0} samples/s",
                 self.name, self.stats.read, self.stats.accepted.values().sum::<usize>(),
                 self.stats.skipped.values().sum::<usize>(), self.stats.rejected.values().sum::<usize>(),
                 processed as f64 / self.start.elapsed().as_secs_f64().max(0.001));
@@ -376,10 +376,10 @@ fn import_one(data: &Data, name: &str) -> Result<PathBuf> {
     let output = folder.join(format!("prepared-{fingerprint}.sqlite"));
     if output.is_file() {
         ensure!(metadata(&output)?.fingerprint == fingerprint, "invalid prepared dataset");
-        eprintln!("{name}: using {}", output.display());
+        crate::term_err!("{name}: using {}", output.display());
         return Ok(output);
     }
-    eprintln!("Importing {name} directly from {} ({} CPU workers)", archive.display(), rayon::current_num_threads());
+    crate::term_err!("Importing {name} directly from {} ({} CPU workers)", archive.display(), rayon::current_num_threads());
     let temp = tempfile::Builder::new().prefix(".import-").tempdir_in(&folder)?;
     let path = temp.path().join("prepared.sqlite");
     let mut db = Connection::open(&path)?;
@@ -408,7 +408,7 @@ fn import_one(data: &Data, name: &str) -> Result<PathBuf> {
     finish(&transaction, &mut meta)?;
     transaction.commit()?;
     publish(db, &path, &output, &fingerprint)?;
-    for line in meta.report_lines() { eprintln!("{line}"); }
+    for line in meta.report_lines() { crate::term_err!("{line}"); }
     Ok(output)
 }
 
@@ -436,7 +436,7 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
     let output = cache.join(format!("union-{fingerprint}.sqlite"));
     if output.exists() {
         ensure!(metadata(&output)?.fingerprint == fingerprint, "invalid union cache");
-        eprintln!("Using cached corpus {}", output.display());
+        crate::term_err!("Using cached corpus {}", output.display());
         return Ok(output);
     }
     let temp = tempfile::Builder::new().prefix(".union-").tempdir_in(&cache)?;
@@ -455,14 +455,14 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
         transaction.execute("INSERT OR IGNORE INTO ink SELECT NULL,sample,split,latex,points,xy,graph,symbols FROM source.ink ORDER BY id", [])?;
         transaction.commit()?;
         db.execute("DETACH DATABASE source", [])?;
-        eprintln!("Merged {name} without re-parsing or re-normalizing ink");
+        crate::term_err!("Merged {name} without re-parsing or re-normalizing ink");
     }
     let transaction = db.transaction()?;
     finish(&transaction, &mut meta)?;
     ensure!(meta.accepted.contains_key("train"), "union contains no training examples");
     transaction.commit()?;
     publish(db, &path, &output, &fingerprint)?;
-    for line in meta.report_lines() { eprintln!("{line}"); }
+    for line in meta.report_lines() { crate::term_err!("{line}"); }
     Ok(output)
 }
 

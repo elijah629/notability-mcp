@@ -361,7 +361,7 @@ pub fn prepare(
             }
             total += 1usize;
             if total.is_multiple_of(10_000) {
-                eprintln!(
+                crate::term_err!(
                     "Prepared {:?}  skipped {:?}",
                     summary.accepted, summary.rejected
                 );
@@ -449,15 +449,36 @@ impl Metadata {
         lines
     }
 
+    /// Show aliases that will reuse existing token IDs, without modifying either the
+    /// checkpoint vocabulary or the cached source graph.
+    pub fn alias_matches(&self, splits: &[String], tokens: &[String]) -> Vec<(String, String, usize)> {
+        let known: HashMap<String, i64> = tokens.iter().cloned().zip(0_i64..).collect();
+        let mut matched = BTreeMap::<(String, String), usize>::new();
+        for split in splits {
+            if let Some(counts) = self.frequencies.get(split) {
+                for (symbol, count) in counts {
+                    if let Some((target, _)) = crate::relast::resolve_symbol(symbol, &known)
+                        && target != symbol.as_str()
+                    {
+                        *matched.entry((symbol.clone(), target.to_owned())).or_default() += count;
+                    }
+                }
+            }
+        }
+        let mut matched: Vec<_> = matched.into_iter().map(|((from, to), count)| (from, to, count)).collect();
+        matched.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        matched
+    }
+
     pub fn unknown_symbols(&self, splits: &[String], tokens: &[String]) -> (usize, Vec<(String, usize)>) {
-        let known: std::collections::HashSet<&str> = tokens.iter().map(String::as_str).collect();
+        let known: HashMap<String, i64> = tokens.iter().cloned().zip(0_i64..).collect();
         let mut total = 0usize;
         let mut unknown = BTreeMap::<String, usize>::new();
         for split in splits {
             if let Some(counts) = self.frequencies.get(split) {
                 for (symbol, count) in counts {
                     total += count;
-                    if !known.contains(symbol.as_str()) { *unknown.entry(symbol.clone()).or_default() += count; }
+                    if crate::relast::resolve_symbol(symbol, &known).is_none() { *unknown.entry(symbol.clone()).or_default() += count; }
                 }
             }
         }

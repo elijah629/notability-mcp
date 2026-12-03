@@ -10,6 +10,7 @@ mod render;
 mod run_log;
 mod runtime;
 mod training;
+mod terminal;
 
 use std::{ffi::OsString, path::PathBuf, str::FromStr};
 
@@ -374,7 +375,7 @@ fn run() -> Result<()> {
     let action = Action::parse(name.to_str().context("action must be valid UTF-8")?, args)?;
     match &action {
         Action::Help(usage) => {
-            println!("{usage}");
+            crate::term_out!("{usage}");
             return Ok(());
         }
         _ => {}
@@ -386,7 +387,7 @@ fn run() -> Result<()> {
         Action::Migrate(stage, run, sets) => training::migrate(&settings, stage, &run, &sets)?,
         Action::Datasets => {
             let root = &settings.data.dataset_dir;
-            println!("Datasets in {}:", root.display());
+            crate::term_out!("Datasets in {}:", root.display());
             if root.is_dir() {
                 let mut names = Vec::new();
                 for item in std::fs::read_dir(root)? {
@@ -397,8 +398,8 @@ fn run() -> Result<()> {
                     }
                 }
                 names.sort();
-                for name in names { println!("  {name}"); }
-            } else { println!("  none; run scripts/datasets converters first"); }
+                for name in names { crate::term_out!("  {name}"); }
+            } else { crate::term_out!("  none; run scripts/datasets converters first"); }
         }
         Action::Prepare => {
             let data = &settings.data;
@@ -417,7 +418,7 @@ fn run() -> Result<()> {
         Action::Inspect => print_metadata(&corpus::metadata(&settings.data.database)?)?,
         Action::Device => {
             let gpu = runtime::rocm(&settings.runtime)?;
-            println!(
+            crate::term_out!(
                 "{}  ({} visible)",
                 gpu.description(),
                 gpu.visible
@@ -426,7 +427,7 @@ fn run() -> Result<()> {
         Action::Train(stage, resume) => {
             if !resume {
                 let run = generated_run(stage, false, &["legacy".into()])?;
-                println!("Run: {}", run.display());
+                crate::term_out!("Run: {}", run.display());
                 match stage {
                     Stage::Vae => settings.vae.training.run = Some(run),
                     Stage::Dit => settings.dit.training.run = Some(run),
@@ -437,7 +438,7 @@ fn run() -> Result<()> {
         Action::SelectedCorpus(action, sets) => {
             if action == "import" {
                 for path in corpus::import_selected(&settings.data, &sets)? {
-                    println!("Prepared: {}", path.display());
+                    crate::term_out!("Prepared: {}", path.display());
                 }
                 return Ok(());
             }
@@ -445,9 +446,9 @@ fn run() -> Result<()> {
             settings.data.train_splits = vec!["train".into()];
             match action.as_str() {
                 "prepare" | "inspect" => {
-                    println!("Corpus: {}", settings.data.database.display());
+                    crate::term_out!("Corpus: {}", settings.data.database.display());
                     let meta = corpus::metadata(&settings.data.database)?;
-                    for line in meta.report_lines() { println!("{line}"); }
+                    for line in meta.report_lines() { crate::term_out!("{line}"); }
                     print_metadata(&meta)?;
                 }
                 "evaluate" => training::evaluate(&settings)?,
@@ -488,7 +489,7 @@ fn run() -> Result<()> {
                 }
             } else {
                 let run = generated_run(stage, request.from.is_some(), &request.sets)?;
-                println!("Run: {}", run.display());
+                crate::term_out!("Run: {}", run.display());
                 if let Some(base) = request.from {
                     let train = settings.stage(stage);
                     let branch = config::Finetune {
@@ -516,7 +517,7 @@ fn run() -> Result<()> {
         Action::Finetune(resume) => {
             if !resume {
                 let run = generated_run(Stage::Dit, true, &["legacy".into()])?;
-                println!("Run: {}", run.display());
+                crate::term_out!("Run: {}", run.display());
                 settings.finetune.as_mut().context("add a [finetune] table to your config")?.run = run;
             }
             training::finetune(settings, resume)?;
@@ -545,7 +546,7 @@ fn print_metadata(metadata: &corpus::Metadata) -> Result<()> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("diffmath: {error:#}");
+        crate::term_err!("diffmath: {error:#}");
         std::process::exit(1);
     }
 }
