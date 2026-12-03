@@ -9,7 +9,7 @@ Export the observed training tokens as a JSON array, edit that file to keep only
 ```sh
 nix develop -c cargo run --release --locked -- vocab --sets mathwriting,crohme23,hwrt | save -f vocab.json
 nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme23,hwrt --vocab vocab.json
-nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json --steps 150000
+nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
 ```
 
 The optional `data.vocab_file` config setting also selects the allowlist. Filtering rejects entire samples containing an excluded token across all three splits, not individual labels or strokes. `<table>`, `<row>`, `<cell>`, and `<empty>` are retained automatically; `<pad>` and `<unk>` remain reserved model IDs. The file is normalized, sorted and included in the union fingerprint; changing it rebuilds only the union, not prepared source caches. Resume uses the saved filtered corpus. Imports remain unfiltered. Logs report excluded counts by split and offending symbols. The JSON array is emitted alone on stdout by `vocab`. The export lists observed training tokens; validation-only and test-only tokens are not included. `save -f` in the example is Nushell syntax.
@@ -125,11 +125,11 @@ Run these commands from the repository root. The checked-in [diffmath.toml](diff
    nix run .#pipeline -- device
    ```
    If needed, set `runtime.gpu_index` explicitly. The host needs the AMDGPU driver and access to `/dev/kfd` and the DRM render device. [AMD ROCm requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.0/reference/system-requirements.html)
-2. Train the VAE for 150,000 updates on the filtered corpus. The CLI prints the run directory and reuses the prepared cache when available.
+2. Train the VAE for 189,300 updates on the filtered corpus, roughly 100 passes at an effective batch of 128. The CLI prints the run directory and reuses the prepared cache when available.
    ```sh
    nix develop -c cargo run --release --locked -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
    ```
-3. Train the DiT for 125,000 updates using the VAE from the printed run directory.
+3. Train the DiT for 125,000 updates, roughly 66 passes at an effective batch of 128, using the VAE from the printed run directory.
    ```sh
    nix develop -c cargo run --release --locked -- model dit train --sets mathwriting,crohme23,hwrt --vocab vocab.json --vae-checkpoint runs/vae-REPLACE-WITH-PRINTED-NAME
    ```
@@ -155,7 +155,7 @@ To train the DiT with a larger effective batch, set `dit.accumulation_steps`. Fo
 
 For cached DiT training with zero symbol loss weight, `dit.microbatch_pack` controls how many logical microbatches share a forward and backward pass. The RX 9070 XT config groups four microbatches per pass (64 examples), with two passes per optimizer update. Packing preserves per-microbatch loss weighting and random draws and can be changed when resuming. Use one for devices with less VRAM.
 
-The checked-in config uses BF16 mixed precision, BF16 Muon iterations, and microbatches of 16 for the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `vae.training_precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
+The checked-in config uses BF16 mixed precision, BF16 Muon iterations, with microbatches of 32 for the VAE and 16 for the DiT on the RX 9070 XT (`gfx1201`). The length buckets limit padding. For full FP32, set `runtime.precision = "fp32"`, `vae.training_precision = "fp32"`, and `muon_bf16 = false` under the stage’s optimizer table. [AMD GPU specifications](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html)
 
 The Nix launcher supplies the ROCm libraries and CubeCL compiler dependencies. Use `nix develop` for a local Cargo build.
 
@@ -218,8 +218,8 @@ it is an implementation choice, not an exact reproduction of the paper.
 DiT uses Burn's Muon for hidden matrices and AdamW for auxiliary parameters
 (input projection, embeddings, output heads, biases, norms, and scalars).
 AdamW uses bias-corrected moments, per-parameter update counts in checkpoints,
-and decoupled decay only on matrix weights. Both optimizers share a 1,000-step
-warmup followed by cosine decay to 10% of their peak LR at step 150,000.
+and decoupled decay only on matrix weights. The configured DiT schedule warms up
+for 500 steps and reaches 10% of peak LR at step 125,000.
 The default peak rates are 0.003 (Muon) and 0.0003 (AdamW).
 These settings are optional in existing TOML files. See `diffmath.toml` for the current run's settings.
 The VAE uses Burn's Muon and RMSprop. DiT resume requires an AdamW checkpoint.

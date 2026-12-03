@@ -21,14 +21,15 @@ max_tokens = 192
 point_spacing = 0.022
 
 [vae]
-accumulation_steps = 1
+accumulation_steps = 4
 training_precision = "bf16"
-prefetch_batches = 2
+prefetch_batches = 8
 
 [vae.training]
 run = "runs/vae-stroke-w512-l16-z192"
-steps = 150000
-batch_size = 16
+# About 100 passes over 242,253 filtered training examples at batch 128.
+steps = 189300
+batch_size = 32
 seed = 42
 log_every = 25
 save_every = 500
