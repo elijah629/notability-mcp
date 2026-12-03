@@ -25,6 +25,9 @@ pub const TRAIN_SPLITS: &[&str] = &["train", "synthetic", "symbols"];
 
 type Point = [f64; 2];
 
+mod datasets;
+pub use datasets::prepare_selected;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub schema: u32,

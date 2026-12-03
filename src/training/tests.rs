@@ -409,3 +409,72 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
     eprintln!("Packed DiT loss and gradients match separate microbatches");
     Ok(())
 }
+
+
+#[test]
+fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut cfg: Config = toml_edit::de::from_str("")?;
+    let base_path = temp.path().join("base.safetensors");
+    let settings = Finetune {
+        base_checkpoint: Some(base_path.clone()),
+        run: temp.path().join("branch"),
+        steps: 1,
+        batch_size: 1,
+        validate_every: 0,
+        ..Finetune::default()
+    };
+    cfg.vae.training = settings.training()?;
+    cfg.vae.prefetch_batches = 0;
+    cfg.data.dataset_dir = temp.path().join("datasets");
+    cfg.data.max_points = 32;
+    cfg.data.max_tokens = 8;
+    let folder = cfg.data.dataset_dir.join("new");
+    fs::create_dir_all(&folder)?;
+    {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
+        writeln!(gzip, "{}", serde_json::json!({"id":"a","latex":"y","split":"train","strokes":[[[0.,0.],[1.,1.],[2.,2.]]]}))?;
+        gzip.finish()?;
+    }
+    cfg.data.database = corpus::prepare_selected(&cfg.data, &["new".into()])?;
+    let base = Manifest {
+        version: VERSION,
+        stage: Stage::Vae,
+        step: 100,
+        corpus: "old".into(),
+        max_points: 32,
+        max_tokens: 8,
+        tokens: vec!["<pad>".into(), "<unk>".into(), "x".into()],
+        model: ModelConfig {
+            width: 32, latent: 8, heads: 2, layers: 1,
+            ..ModelConfig::default()
+        },
+        optimizer: OptimizerConfig::default(),
+        dit_adamw: false,
+        vae: None,
+        finetune: None,
+        selection: DataSelection { splits: vec!["train".into()], fraction: 1., max_examples: None, seed: 42 },
+        batch_size: 1,
+        accumulation_steps: 1,
+    };
+    let device = &Device::ndarray();
+    let weights = Parameters::new(None, "model", device);
+    Net::load(&ModelWeights::new(&weights, false, false), &base, device)?;
+    let mut entries = vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&base)?))];
+    entries.extend(weights.entries("model")?);
+    checkpoint::save(&base_path, entries)?;
+    let original = fs::read(&base_path)?;
+    fs::create_dir(&settings.run)?;
+    let mut log = RunLog::open(&settings.run, true)?;
+    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, |_| Ok(Gpu::test_cpu()))?;
+    let branch = Archive::open(&settings.run)?;
+    let tensors = branch.tensors()?;
+    let saved = decode(&tensors)?;
+    assert_eq!(saved.step, 1);
+    assert_eq!(saved.tokens, base.tokens);
+    assert_eq!(saved.optimizer.aux_lr, base.optimizer.aux_lr * settings.learning_rate_scale);
+    assert_eq!(saved.finetune.unwrap().step, 100);
+    assert_eq!(fs::read(base_path)?, original);
+    Ok(())
+}

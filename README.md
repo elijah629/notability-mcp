@@ -1,3 +1,34 @@
+# Multi-dataset training (new CLI)
+
+Convert each source once (Python standard library only; the Nix shell includes Python):
+
+```sh
+nix develop -c python3 scripts/datasets/mathwriting.py
+nix develop -c python3 scripts/datasets/crohme.py
+nix develop -c python3 scripts/datasets/hwrt.py
+```
+
+All converted data live under data/datasets/ and are ignored by Git. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
+
+```sh
+# Fresh base training; the run path is printed at startup.
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt
+# Branch from existing weights into a distinct, automatically named output.
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt --from runs/vae-stroke-w512-l16-z192 --steps 25000 --lr-scale 0.1
+# Resume the printed run, using the same data selection.
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt --resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
+# Fresh DiT with an explicit trained VAE.
+nix develop -c cargo run --release --locked -- train dit --sets mathwriting,crohme,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
+# Prepare or inspect without a GPU.
+nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme,hwrt
+```
+
+Use the same train command with --from for DiT fine-tuning. Branching loads model weights and inherited architecture/vocabulary but resets optimizer state and update count; it never writes to the source run. A VAE branch maps new symbols to its existing unknown token; a DiT branch rejects training labels outside its fixed vocabulary. Train a new DiT if a larger vocabulary is required. Resume preserves the original corpus fingerprint, vocabulary, optimizer, and training state. You can omit --sets on resume to locate the original cached union (or use the original configured MathWriting database). Legacy fresh commands now also generate names; prefer the unified command and explicit --resume RUN.
+
+For evaluation set [evaluation].checkpoint to the run to evaluate, then use evaluate --sets with its original selection. For sampling use sample --checkpoint with the desired DiT.
+
+---
+
 # DiffMath
 
 Generate handwritten math from LaTeX as ordered pen trajectories. The Rust implementation ports the RelAST, MathVAE, and MathDiT pipeline from the original implementation of the [DiffMath paper](https://arxiv.org/pdf/2606.19939). It trains on [MathWriting 2024](https://github.com/google-research/google-research/tree/master/mathwriting).

@@ -164,6 +164,8 @@ impl Finetune {
         OptimizerConfig {
             muon_lr: base.muon_lr * self.learning_rate_scale,
             adamw_lr: base.adamw_lr * self.learning_rate_scale,
+            aux_lr: base.aux_lr * self.learning_rate_scale,
+            warmup_steps: (self.steps / 10).min(50),
             dit_warmup_steps: (self.steps / 10).min(50),
             decay_steps: self.steps,
             decay_extension: None,
@@ -177,6 +179,7 @@ impl Finetune {
 pub struct Data {
     pub archive: PathBuf,
     pub database: PathBuf,
+    pub dataset_dir: PathBuf,
     pub prepare_splits: Vec<String>,
     pub prepare_limit_per_split: Option<usize>,
     pub train_splits: Vec<String>,
@@ -192,6 +195,7 @@ impl Default for Data {
         Self {
             archive: "data/mathwriting-2024.tgz".into(),
             database: "data/mathwriting.sqlite".into(),
+            dataset_dir: "data/datasets".into(),
             prepare_splits: ["train", "valid", "test"].map(str::to_owned).to_vec(),
             prepare_limit_per_split: None,
             train_splits: vec!["train".into()],

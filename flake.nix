@@ -39,7 +39,7 @@
       };
 
       toolchain = pkgs.mkShell (buildEnvironment // runtimeEnvironment // {
-        nativeBuildInputs = buildTools ++ [ pkgs.cargo pkgs.rustc pkgs.rustfmt ];
+        nativeBuildInputs = buildTools ++ [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.python3 ];
         buildInputs = buildLibraries;
         shellHook = ''
           export LD_LIBRARY_PATH="${runtimeLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

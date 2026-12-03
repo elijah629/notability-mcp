@@ -607,6 +607,54 @@ pub fn finetune(mut cfg: Config, resume: bool) -> Result<()> {
     train_run(&cfg, Stage::Dit, resume, Some(&settings))
 }
 
+/// Explicit checkpoint branching for either stage; preserve the configured GPU execution settings.
+pub fn finetune_stage(mut cfg: Config, stage: Stage, settings: Finetune, resume: bool) -> Result<()> {
+    settings.training()?;
+    let training = match stage {
+        Stage::Vae => &mut cfg.vae.training,
+        Stage::Dit => &mut cfg.dit.training,
+    };
+    training.run = Some(settings.run.clone());
+    training.steps = Some(settings.steps);
+    training.batch_size = settings.batch_size;
+    training.seed = settings.seed;
+    training.save_every = settings.save_every;
+    training.validate_every = settings.validate_every;
+    train_run(&cfg, stage, resume, Some(&settings))
+}
+
+/// Recover the exact immutable union used by a run, without asking the caller
+/// to repeat the original --sets. Legacy checkpoints use the configured database.
+pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
+    let archive = Archive::open(run)?;
+    let saved = decode(&archive.tensors()?)?;
+    if corpus::metadata(&cfg.data.database).is_ok_and(|meta| meta.fingerprint == saved.corpus) {
+        return Ok(None);
+    }
+    ensure!(saved.corpus.len() == 64 && saved.corpus.bytes().all(|b| b.is_ascii_hexdigit()), "invalid checkpoint corpus fingerprint");
+    let path = cfg.data.dataset_dir.join(".cache").join(format!("union-{}.sqlite", saved.corpus));
+    ensure!(path.is_file(), "checkpoint corpus is not cached; provide its original --sets or restore the legacy database");
+    ensure!(corpus::metadata(&path)?.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
+    Ok(Some(path))
+}
+
+/// Determine branch provenance from the output checkpoint, not the original base file.
+pub fn resume_finetune(cfg: &Config, stage: Stage, run: &Path) -> Result<Option<Finetune>> {
+    let archive = Archive::open(run)?;
+    let saved = decode(&archive.tensors()?)?;
+    ensure!(saved.stage == stage, "checkpoint stage does not match train command");
+    Ok(saved.finetune.map(|origin| Finetune {
+        base_checkpoint: Some(origin.checkpoint),
+        run: run.to_owned(),
+        steps: saved.optimizer.decay_steps,
+        batch_size: saved.batch_size,
+        seed: saved.selection.seed,
+        learning_rate_scale: origin.learning_rate_scale,
+        save_every: cfg.stage(stage).save_every,
+        validate_every: cfg.stage(stage).validate_every,
+    }))
+}
+
 fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetune>) -> Result<()> {
     let training = cfg.stage(stage);
     training.validate_run(stage)?;
@@ -700,7 +748,7 @@ fn train_on(
         .filter(|_| !resume)
         .map(|settings| {
             settings.base_checkpoint.as_deref().context(
-                "set finetune.base_checkpoint to a trained DiT run directory or checkpoint file",
+                "set finetune.base_checkpoint to a trained run directory or checkpoint file",
             )
         })
         .transpose()?;
@@ -711,8 +759,8 @@ fn train_on(
     let corpus_tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
     let (tokens, max_points, max_tokens) = if let Some(source) = inherited {
         ensure!(
-            source.stage == Stage::Dit && source.step > 0 && source.vae.is_some(),
-            "fine-tuning requires a trained DiT checkpoint with an embedded VAE"
+            source.stage == stage && source.step > 0 && (stage != Stage::Dit || source.vae.is_some()),
+            "fine-tuning requires a trained checkpoint of the selected stage"
         );
         ensure!(
             corpus.max_points <= source.max_points && corpus.max_tokens <= source.max_tokens,
@@ -724,10 +772,14 @@ fn train_on(
             .iter()
             .filter(|token| !source.tokens.contains(token))
             .collect();
-        ensure!(
-            unknown.is_empty(),
-            "training labels contain tokens absent from the base vocabulary: {unknown:?}"
-        );
+        if stage == Stage::Dit {
+            ensure!(
+                unknown.is_empty(),
+                "training labels contain tokens absent from the base vocabulary: {unknown:?}; start a new DiT to expand the vocabulary"
+            );
+        } else if !unknown.is_empty() {
+            log.line(format_args!("VAE checkpoint vocabulary retained; new symbols map to <unk>: {unknown:?}"))?;
+        }
         (source.tokens.clone(), source.max_points, source.max_tokens)
     } else {
         (corpus_tokens, corpus.max_points, corpus.max_tokens)
@@ -761,8 +813,8 @@ fn train_on(
     }
     if let Some(origin) = &origin {
         log.line(format_args!(
-            "Base DiT {} at step {}  LR scale {}",
-            origin.checkpoint.display(),
+            "Base {} {} at step {}  LR scale {}",
+            stage.name(), origin.checkpoint.display(),
             origin.step,
             origin.learning_rate_scale
         ))?;
