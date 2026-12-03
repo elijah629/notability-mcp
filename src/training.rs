@@ -642,8 +642,26 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     ensure!(saved.corpus.len() == 64 && saved.corpus.bytes().all(|b| b.is_ascii_hexdigit()), "invalid checkpoint corpus fingerprint");
-    let path = cfg.data.dataset_dir.join(".cache").join(format!("union-{}.sqlite", saved.corpus));
-    ensure!(path.is_file(), "checkpoint corpus is not cached; provide its original --sets or restore the legacy database");
+    // Existing checkpoints can still reference the old MathWriting database
+    // even after the raw archives and converted datasets have been reorganized.
+    for candidate in [
+        cfg.data.dataset_dir.join("mathwriting.sqlite"),
+        cfg.data.dataset_dir.join("mathwriting").join("mathwriting.sqlite"),
+        PathBuf::from("data/mathwriting.sqlite"),
+    ] {
+        if candidate != cfg.data.database
+            && corpus::metadata(&candidate).is_ok_and(|meta| meta.fingerprint == saved.corpus)
+        {
+            return Ok(Some(candidate));
+        }
+    }
+    let filename = format!("union-{}.sqlite", saved.corpus);
+    let path = [
+        cfg.data.dataset_dir.join(".cache").join(&filename),
+        cfg.data.dataset_dir.join("datasets").join(".cache").join(&filename),
+        PathBuf::from("data/datasets/.cache").join(&filename),
+    ].into_iter().find(|path| path.is_file())
+        .context("checkpoint corpus is not cached; provide its original --sets or restore the legacy database")?;
     let meta = corpus::metadata(&path)?;
     ensure!(meta.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
     ensure!(!meta.datasets.is_empty() || !meta.archive.split(',').any(|name| name == "mathwriting"), "old MathWriting union may contain synthetic ink; resume with --sets mathwriting,... --migrate-data to use human-only data");

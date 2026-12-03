@@ -436,7 +436,9 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     {
         use std::io::Write;
         let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
-        writeln!(gzip, "{}", serde_json::json!({"id":"a","latex":"y","split":"train","strokes":[[[0.,0.],[1.,1.],[2.,2.]]]}))?;
+        for i in 1..=32 {
+            writeln!(gzip, "{}", serde_json::json!({"id":i.to_string(),"latex":"y","strokes":[[[0.,0.],[1.,i as f64 / 32.],[2.,0.]]]}))?;
+        }
         gzip.finish()?;
     }
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["new".into()])?;
@@ -505,7 +507,9 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
         let folder = cfg.data.dataset_dir.join(name);
         fs::create_dir_all(&folder)?;
         let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
-        writeln!(gzip, "{}", serde_json::json!({"id":"a","latex":label,"split":"train","strokes":[[[0.,0.],[1.,1.],[2.,2.]]]}))?;
+        for i in 1..=32 {
+            writeln!(gzip, "{}", serde_json::json!({"id":i.to_string(),"latex":label,"strokes":[[[0.,0.],[1.,i as f64 / 32.],[2.,0.]]]}))?;
+        }
         gzip.finish()?;
     }
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into()])?;

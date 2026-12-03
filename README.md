@@ -1,9 +1,9 @@
 # Multi-dataset training (new CLI)
 
-MathWriting is human-only: synthetic inks and its isolated-symbol subset are excluded, including when reading previously converted archives. To expand an existing base run without restarting:
+MathWriting is human-only: synthetic inks are excluded, including when reading previously converted archives. All real records, including isolated symbols and former official train/validation/test splits, are pooled. Rust independently partitions the union by trajectory hash (approximately 90/5/5). Reconvert MathWriting to recover isolated symbols excluded by earlier converters. These new splits are not official benchmarks, and a resumed model may already have seen some newly held-out ink. To expand an existing base run without restarting:
 
 ```sh
-nix develop -c cargo run --release --locked -- train vae --resume runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme,hwrt --migrate-data --steps 150000
+nix develop -c cargo run --release --locked -- train vae --resume runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme23,hwrt --migrate-data --steps 150000
 ```
 
 Migration preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
@@ -17,19 +17,19 @@ nix develop -c python3 scripts/datasets/crohme.py
 nix develop -c python3 scripts/datasets/hwrt.py
 ```
 
-All converted data live under data/datasets/ and are ignored by Git. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
+All converted data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
 
 ```sh
 # Fresh base training; the run path is printed at startup.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt
 # Branch from existing weights into a distinct, automatically named output.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt --from runs/vae-stroke-w512-l16-z192 --steps 25000 --lr-scale 0.1
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt --from runs/vae-stroke-w512-l16-z192 --steps 25000 --lr-scale 0.1
 # Resume the printed run, using the same data selection.
-nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme,hwrt --resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
+nix develop -c cargo run --release --locked -- train vae --sets mathwriting,crohme23,hwrt --resume runs/vae-ft-REPLACE-WITH-PRINTED-NAME
 # Fresh DiT with an explicit trained VAE.
-nix develop -c cargo run --release --locked -- train dit --sets mathwriting,crohme,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
+nix develop -c cargo run --release --locked -- train dit --sets mathwriting,crohme23,hwrt --vae-checkpoint runs/vae-base-REPLACE-WITH-PRINTED-NAME
 # Prepare or inspect without a GPU.
-nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme,hwrt
+nix develop -c cargo run --release --locked -- inspect --sets mathwriting,crohme23,hwrt
 ```
 
 Use the same train command with --from for DiT fine-tuning. Branching loads model weights and inherited architecture/vocabulary but resets optimizer state and update count; it never writes to the source run. A VAE branch maps new symbols to its existing unknown token; a DiT branch rejects training labels outside its fixed vocabulary. Train a new DiT if a larger vocabulary is required. Resume preserves the original corpus fingerprint, vocabulary, optimizer, and training state. You can omit --sets on resume to locate the original cached union (or use the original configured MathWriting database). Legacy fresh commands now also generate names; prefer the unified command and explicit --resume RUN.
@@ -159,7 +159,7 @@ The Nix launcher supplies the ROCm libraries and CubeCL compiler dependencies. U
 
 ## Data and model sizes
 
-The default archive is `data/mathwriting-2024.tgz`. The default training selection is the human-written `train` split. `valid` and `test` stay available for evaluation. To include synthetic expressions, add `"synthetic"` to both `data.prepare_splits` and `data.train_splits` and choose a new database before preparing. The vocabulary uses the selected training splits.
+The legacy archive preparation command uses the original human `train`, `valid`, and `test` splits for checkpoint compatibility. The unified `train --sets ...` workflow pools all human samples and creates fresh deterministic splits. Vocabulary is fitted only on the selected training split.
 
 Set `data.train_fraction` to use a fraction of the prepared training records. Optionally also set `data.train_max_examples` to cap the result. Those two settings work against an existing database. The preprocessing limits and point spacing are applied when you prepare a database. Each expression is normalized with a single isotropic transform and resampled by stroke arc length.
 

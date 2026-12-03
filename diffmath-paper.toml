@@ -4,8 +4,8 @@ fast_fp32_matmul = false
 memory_efficient_attention = false
 
 [data]
-archive = "data/mathwriting-2024.tgz"
-database = "data/mathwriting.sqlite"
+archive = "data/mathwriting/mathwriting-2024.tgz"
+database = "data/mathwriting/mathwriting.sqlite"
 prepare_splits = ["train", "valid", "test"]
 train_splits = ["train"]
 train_fraction = 1.0

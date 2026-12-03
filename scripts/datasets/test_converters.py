@@ -6,6 +6,7 @@ import json
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import mathwriting
 import crohme
 import hwrt
 
-XML = b'<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">x</annotation><annotation type="truth">x</annotation><trace>1 2, 3 4</trace></ink>'
+XML = b'<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">x</annotation><annotation type="truth">x</annotation><annotation type="label">x</annotation><trace>1 2, 3 4</trace></ink>'
 
 def add(tar, name, raw):
     info = tarfile.TarInfo(name)
@@ -22,6 +23,20 @@ def add(tar, name, raw):
     tar.addfile(info, io.BytesIO(raw))
 
 class Converters(unittest.TestCase):
+    def test_default_paths_follow_dataset_root(self):
+        for name, filename in (("mathwriting", "mathwriting-2024.tgz"),
+                               ("crohme23", "CROHME23.zip"),
+                               ("hwrt", "HWRT-2015-01-28.tar")):
+            with patch("sys.argv", ["converter"]):
+                opts = common.args(name, filename)
+                self.assertEqual(opts.archive, Path("data") / name / filename)
+                self.assertEqual(opts.root, "data")
+            with patch("sys.argv", ["converter", "--root", "other"]):
+                opts = common.args(name, filename)
+                self.assertEqual(opts.archive, Path("other") / name / filename)
+            with patch("sys.argv", ["converter", "custom.zip"]):
+                self.assertEqual(common.args(name, filename).archive, "custom.zip")
+
     def test_all_sources_have_identical_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -30,6 +45,8 @@ class Converters(unittest.TestCase):
                 add(tar, "train/1.inkml", XML)
                 add(tar, "synthetic/2.inkml", XML)
                 add(tar, "symbols/3.inkml", XML)
+                add(tar, "valid/4.inkml", XML)
+                add(tar, "test/5.inkml", XML)
             cr = root / "cr.zip"
             with zipfile.ZipFile(cr, "w") as archive:
                 archive.writestr("INKML/train/1.inkml", XML)
@@ -45,21 +62,22 @@ class Converters(unittest.TestCase):
                 add(tar, "symbols.csv", csv_bytes(["symbol_id", "latex"], ["1", "x"]))
                 for name in ("train-data.csv", "test-data.csv"):
                     add(tar, name, csv_bytes(["symbol_id", "data"], ["1", raw]))
-            for name, converter, archive, expected_split in (
-                ("mathwriting", mathwriting, mw, "train"),
-                ("crohme", crohme, cr, "train"),
-                ("hwrt", hwrt, hw, "train_valid"),
+            for name, converter, archive, expected_count in (
+                ("mathwriting", mathwriting, mw, 4),
+                ("crohme23", crohme, cr, 1),
+                ("hwrt", hwrt, hw, 2),
             ):
                 common.convert(name, converter.rows(archive), root)
                 path = root / name / "ink.jsonl.gz"
                 with gzip.open(path, "rt") as output:
-                    row = json.loads(next(output))
-                    if name == "mathwriting":
-                        self.assertEqual(list(output), [])
+                    records = [json.loads(line) for line in output]
+                    self.assertEqual(len(records), expected_count)
+                    self.assertTrue(all(record["split"] is None for record in records))
+                    row = records[0]
                 self.assertEqual(set(row), {"id", "latex", "strokes", "split"})
                 self.assertEqual(row["latex"], "x")
                 self.assertEqual(row["strokes"], [[ [1., 2.], [3., 4.] ]])
-                self.assertEqual(row["split"], expected_split)
+                self.assertIsNone(row["split"])
 
 if __name__ == "__main__":
     unittest.main()

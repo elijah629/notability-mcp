@@ -18,7 +18,8 @@ def rows(archive):
     with tarfile.open(archive, "r:*") as tar:
         members = {PurePosixPath(m.name).name: m for m in tar.getmembers() if m.isfile()}
         labels = {r["symbol_id"]: r["latex"] for r in table(tar, members["symbols.csv"])}
-        for filename, split in (("train-data.csv", "train_valid"), ("test-data.csv", "test")):
+        files = sorted(name for name in members if name.endswith("-data.csv") and "synthetic" not in name.lower())
+        for filename in files:
             for index, row in enumerate(table(tar, members[filename])):
                 try:
                     try:
@@ -26,11 +27,11 @@ def rows(archive):
                     except json.JSONDecodeError:
                         raw = ast.literal_eval(row["data"])
                     strokes = [[[float(p["x"]), float(p["y"])] for p in s] for s in raw if s]
-                    yield record(f"{filename}:{index}", labels[row["symbol_id"]], strokes, split)
+                    yield record(f"{filename}:{index}", labels[row["symbol_id"]], strokes)
                 except (ValueError, TypeError, KeyError, IndexError, SyntaxError):
                     rejected += 1
     report("hwrt", rejected)
 
 if __name__ == "__main__":
-    opts = args("data/external/HWRT-2015-01-28.tar")
+    opts = args("hwrt", "HWRT-2015-01-28.tar")
     convert("hwrt", rows(opts.archive), opts.root)

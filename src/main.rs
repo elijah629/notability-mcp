@@ -87,8 +87,13 @@ struct TrainRequest {
 
 fn parse_sets(value: OsString) -> Result<Vec<String>> {
     let value = value.into_string().map_err(|_| anyhow::anyhow!("dataset names must be UTF-8"))?;
-    let names: Vec<_> = value.split(',').map(|s| s.trim().to_owned()).collect();
+    let names: Vec<_> = value.split(',').map(|s| {
+        let name = s.trim();
+        if name == "crohme" { "crohme23".to_owned() } else { name.to_owned() }
+    }).collect();
     ensure!(names.iter().all(|s| !s.is_empty()), "empty dataset name");
+    let unique: std::collections::HashSet<_> = names.iter().collect();
+    ensure!(unique.len() == names.len(), "duplicate dataset name");
     Ok(names)
 }
 
@@ -375,8 +380,10 @@ fn run() -> Result<()> {
                 ensure!(run.is_dir(), "--resume expects a run directory");
                 if request.sets.is_empty() {
                     if let Some(path) = training::resume_corpus(&settings, &run)? {
+                        if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("union-")) {
+                            settings.data.train_splits = vec!["train".into()];
+                        }
                         settings.data.database = path;
-                        settings.data.train_splits = vec!["train".into()];
                     }
                 }
                 if let Some(branch) = training::resume_finetune(&settings, stage, &run)? {

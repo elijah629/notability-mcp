@@ -42,7 +42,7 @@ def record(id_, latex, strokes, split=None):
         raise ValueError("invalid coordinates")
     return {"id": str(id_), "latex": latex.strip(), "strokes": strokes, "split": split}
 
-def convert(name, records, root="data/datasets"):
+def convert(name, records, root="data"):
     folder = Path(root) / name
     folder.mkdir(parents=True, exist_ok=True)
     output = folder / "ink.jsonl.gz"
@@ -66,12 +66,15 @@ def convert(name, records, root="data/datasets"):
         if os.path.exists(temp):
             os.unlink(temp)
 
-def args(default):
+def args(name, filename):
     import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("archive", nargs="?", default=default)
-    parser.add_argument("--root", default="data/datasets")
-    return parser.parse_args()
+    parser = argparse.ArgumentParser(description=f"Convert {name} into <root>/{name}/ink.jsonl.gz")
+    parser.add_argument("archive", nargs="?", help="override the source archive")
+    parser.add_argument("--root", default="data", help="dataset root (default: data)")
+    options = parser.parse_args()
+    if options.archive is None:
+        options.archive = Path(options.root) / name / filename
+    return options
 
 def report(name, rejected):
     if rejected:

@@ -195,9 +195,9 @@ pub struct Data {
 impl Default for Data {
     fn default() -> Self {
         Self {
-            archive: "data/mathwriting-2024.tgz".into(),
-            database: "data/mathwriting.sqlite".into(),
-            dataset_dir: "data/datasets".into(),
+            archive: "data/mathwriting/mathwriting-2024.tgz".into(),
+            database: "data/mathwriting/mathwriting.sqlite".into(),
+            dataset_dir: "data".into(),
             migrate_data: false,
             prepare_splits: ["train", "valid", "test"].map(str::to_owned).to_vec(),
             prepare_limit_per_split: None,

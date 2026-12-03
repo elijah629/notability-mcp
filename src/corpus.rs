@@ -400,7 +400,7 @@ impl Metadata {
         }
         if !self.datasets.is_empty() {
             let before = self.datasets.values().map(|stats| stats.accepted.values().sum::<usize>()).sum::<usize>();
-            lines.push(format!("Deduplicated: {} records (held-out copies take priority)", before.saturating_sub(self.accepted.values().sum::<usize>())));
+            lines.push(format!("Deduplicated: {} records", before.saturating_sub(self.accepted.values().sum::<usize>())));
         }
         for (reason, example) in &self.rejection_examples {
             lines.push(format!("  rejection example [{reason}]: {example}"));

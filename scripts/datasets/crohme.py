@@ -11,18 +11,15 @@ def rows(archive):
             if path.suffix.lower() != ".inkml":
                 continue
             parts = [p.lower() for p in path.parts]
-            if "inkml" not in parts:
-                continue
-            split = next((p for p in parts[parts.index("inkml") + 1:] if p in ("train", "val", "valid", "validation", "test")), None)
-            if not split:
+            if any("synthetic" in p for p in parts):
                 continue
             try:
                 latex, strokes = inkml(z.read(name), ("normalizedLabel", "truth", "label", "latex"))
-                yield record(name, latex, strokes, split)
+                yield record(name, latex, strokes)
             except (ValueError, IndexError, KeyError, SyntaxError):
                 rejected += 1
-    report("crohme", rejected)
+    report("crohme23", rejected)
 
 if __name__ == "__main__":
-    opts = args("data/external/CROHME23.zip")
-    convert("crohme", rows(opts.archive), opts.root)
+    opts = args("crohme23", "CROHME23.zip")
+    convert("crohme23", rows(opts.archive), opts.root)
