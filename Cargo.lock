@@ -2265,6 +2265,7 @@ dependencies = [
  "burn-cubecl",
  "burn-dispatch",
  "burn-std",
+ "bzip2",
  "flate2",
  "libc",
  "rand 0.8.8",

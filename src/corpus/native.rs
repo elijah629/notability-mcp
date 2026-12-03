@@ -276,9 +276,24 @@ impl Importer<'_> {
     }
 }
 
+/// HWRT's official .tar is actually bzip2-compressed. Detect the stream
+/// signature without consuming input or relying on the filename extension.
+fn open_tar(path: &Path) -> Result<tar::Archive<Box<dyn Read>>> {
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)
+        .with_context(|| format!("open TAR {}", path.display()))?);
+    let header = reader.fill_buf()?;
+    let stream: Box<dyn Read> = if header.starts_with(b"BZh") {
+        Box::new(bzip2::read::MultiBzDecoder::new(reader))
+    } else if header.starts_with(&[0x1f, 0x8b]) {
+        Box::new(MultiGzDecoder::new(reader))
+    } else {
+        Box::new(reader)
+    };
+    Ok(tar::Archive::new(stream))
+}
+
 fn mathwriting(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
-    let decoder = MultiGzDecoder::new(BufReader::with_capacity(1024 * 1024, File::open(path)?));
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = open_tar(path)?;
     for entry in archive.entries()? {
         let mut entry = entry?;
         if !entry.header().entry_type().is_file() { continue; }
@@ -314,7 +329,7 @@ fn crohme(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
 
 fn hwrt(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
     // First pass finds the label dictionary regardless of TAR member order.
-    let mut archive = tar::Archive::new(BufReader::new(File::open(path)?));
+    let mut archive = open_tar(path)?;
     for entry in archive.entries()? {
         let entry = entry?;
         if entry.path()?.file_name().and_then(|s| s.to_str()) != Some("symbols.csv") { continue; }
@@ -331,7 +346,7 @@ fn hwrt(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
         break;
     }
     ensure!(!importer.labels.is_empty(), "HWRT symbols.csv is missing or empty");
-    let mut archive = tar::Archive::new(BufReader::with_capacity(1024 * 1024, File::open(path)?));
+    let mut archive = open_tar(path)?;
     for entry in archive.entries()? {
         let entry = entry?;
         if !entry.header().entry_type().is_file() { continue; }
@@ -468,6 +483,35 @@ mod tests {
     }
 
     #[test]
+    fn tar_compression_detected_by_magic_bytes() -> Result<()> {
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let mut tar = tar::Builder::new(Vec::new());
+        let text = b"test";
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(text.len() as u64);
+        tar.append_data(&mut header, "test.txt", &text[..])?;
+        let raw = tar.into_inner()?;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&raw)?;
+        let mut bzip = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bzip.write_all(&raw)?;
+        for (i, bytes) in [raw, gzip.finish()?, bzip.finish()?].into_iter().enumerate() {
+            let path = tmp.path().join(format!("archive-{i}.tar"));
+            fs::write(&path, bytes)?;
+            let mut archive = open_tar(&path)?;
+            let mut entries = archive.entries()?;
+            let mut entry = entries.next().context("missing test entry")??;
+            let mut decoded = Vec::new();
+            entry.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, text);
+            assert_eq!(entry.path()?.as_ref(), Path::new("test.txt"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_crohme_and_hwrt_import() -> Result<()> {
         use std::io::Write;
         let tmp = tempfile::tempdir()?;
@@ -484,7 +528,12 @@ mod tests {
             zip.write_all(xml)?;
         }
         zip.finish()?;
-        let mut tar = tar::Builder::new(File::create(hw.join("HWRT-2015-01-28.tar"))?);
+        // Match the official HWRT download: bzip2 stream with a plain .tar name.
+        let encoder = bzip2::write::BzEncoder::new(
+            File::create(hw.join("HWRT-2015-01-28.tar"))?,
+            bzip2::Compression::fast(),
+        );
+        let mut tar = tar::Builder::new(encoder);
         for (path, text) in [
             ("symbols.csv", "symbol_id;latex\n1;x\n"),
             ("train-data.csv", "symbol_id;user_id;user_agent;data\n1;1;test;'[[{\"x\":0,\"y\":0},{\"x\":1,\"y\":1},{\"x\":2,\"y\":0}]]'\n"),
@@ -495,7 +544,7 @@ mod tests {
             header.set_size(text.len() as u64);
             tar.append_data(&mut header, path, text.as_bytes())?;
         }
-        tar.finish()?;
+        tar.into_inner()?.finish()?;
         let paths = import_selected(&data, &["hwrt".into(), "crohme23".into()])?;
         assert_eq!(metadata(&paths[0])?.datasets["crohme23"].skipped["synthetic ink disabled"], 1);
         assert_eq!(metadata(&paths[1])?.accepted.values().sum::<usize>(), 2);

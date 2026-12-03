@@ -16,7 +16,7 @@ Import all archives directly with the Rust CLI (CPU-only, parallel preprocessing
 nix develop -c cargo run --release --locked -- import --sets mathwriting,crohme23,hwrt
 ```
 
-Each dataset is prepared as a content-addressed binary SQLite database alongside its archive; no JSONL or extracted archive is written. The train/inspect commands import automatically if needed and merge prepared databases using SQL without reprocessing. The old Python converters are deprecated and retained only for legacy custom JSONL workflows.
+TAR compression (plain, gzip, or bzip2) is detected by magic bytes; the official HWRT .tar download is bzip2-compressed. Each dataset is prepared as a content-addressed binary SQLite database alongside its archive; no JSONL or extracted archive is written. The train/inspect commands import automatically if needed and merge prepared databases using SQL without reprocessing. The old Python converters are deprecated and retained only for legacy custom JSONL workflows.
 
 All prepared data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
 
