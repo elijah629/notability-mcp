@@ -1,3 +1,7 @@
+# Legacy Python converters (deprecated)
+
+Built-in datasets now use the native Rust importer: `nix develop -c cargo run --release --locked -- import --sets mathwriting,crohme23,hwrt`. It directly creates binary SQLite databases from archives, excluding synthetic and artificial ink. These scripts remain only for backwards-compatible custom JSONL inputs.
+
 # Dataset interchange (v1)
 
 All converters write data/<name>/ink.jsonl.gz, one UTF-8 JSON object per line:

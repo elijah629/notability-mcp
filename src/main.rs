@@ -21,7 +21,8 @@ const USAGE: &str = "\
 Usage: nix run .#pipeline -- [--config PATH] <action>
 
   device     Show the selected ROCm device
-  datasets   List converted dataset names
+  datasets   List available dataset archives
+  import --sets a,b   Import archives directly to binary SQLite (CPU only)
   status RUN Show saved step and checkpoint provenance (no GPU)
   prepare    Build the MathWriting database
   inspect    Show database statistics
@@ -138,11 +139,12 @@ impl Action {
             "device" => Self::Device,
             "datasets" => Self::Datasets,
             "status" => Self::Status(args.next().context("status requires a run directory or checkpoint")?.into()),
-            "prepare" | "inspect" | "evaluate" => {
+            "import" | "prepare" | "inspect" | "evaluate" => {
                 match args.next() {
                     None => match name {
                         "prepare" => Self::Prepare,
                         "inspect" => Self::Inspect,
+                        "import" => bail!("import requires --sets NAME[,NAME...]"),
                         _ => Self::Evaluate,
                     },
                     Some(flag) if flag == "--sets" => Self::SelectedCorpus(
@@ -311,7 +313,7 @@ fn run() -> Result<()> {
                 for item in std::fs::read_dir(root)? {
                     let item = item?;
                     let name = item.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with('.') && !name.to_ascii_lowercase().contains("casia") && item.path().join("ink.jsonl.gz").is_file() {
+                    if !name.starts_with('.') && !name.to_ascii_lowercase().contains("casia") && corpus::dataset_available(root, &name) {
                         names.push(name);
                     }
                 }
@@ -354,6 +356,12 @@ fn run() -> Result<()> {
             training::train(&settings, stage, resume)?;
         }
         Action::SelectedCorpus(action, sets) => {
+            if action == "import" {
+                for path in corpus::import_selected(&settings.data, &sets)? {
+                    println!("Prepared: {}", path.display());
+                }
+                return Ok(());
+            }
             settings.data.database = corpus::prepare_selected(&settings.data, &sets)?;
             settings.data.train_splits = vec!["train".into()];
             match action.as_str() {

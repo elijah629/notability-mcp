@@ -26,7 +26,48 @@ pub const TRAIN_SPLITS: &[&str] = &["train", "synthetic", "symbols"];
 type Point = [f64; 2];
 
 mod datasets;
-pub use datasets::prepare_selected;
+mod native;
+pub use native::{prepare_selected, import_selected, dataset_available};
+
+/// Versioned compact graph storage: symbol length + UTF-8 + three little-endian i32s.
+/// The existing legacy JSON graph representation remains readable for old runs.
+fn pack_graph(rows: &[Row]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(rows.len() * 16 + 4);
+    bytes.extend(u32::try_from(rows.len())?.to_le_bytes());
+    for Row(symbol, relation, depth, parent) in rows {
+        bytes.extend(u16::try_from(symbol.len())?.to_le_bytes());
+        bytes.extend(symbol.as_bytes());
+        for value in [relation, depth, parent] {
+            bytes.extend(i32::try_from(*value)?.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+fn unpack_graph(value: rusqlite::types::ValueRef<'_>) -> Result<Vec<Row>> {
+    use rusqlite::types::ValueRef;
+    if let ValueRef::Text(text) = value {
+        return Ok(serde_json::from_slice(text)?);
+    }
+    let mut input = value.as_blob()?;
+    fn take<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
+        ensure!(input.len() >= size, "truncated binary graph");
+        let (head, tail) = input.split_at(size);
+        *input = tail;
+        Ok(head)
+    }
+    let n = u32::from_le_bytes(take(&mut input, 4)?.try_into()?) as usize;
+    ensure!(n <= input.len() / 14, "invalid binary graph row count");
+    let mut rows = Vec::with_capacity(n);
+    for _ in 0..n {
+        let size = u16::from_le_bytes(take(&mut input, 2)?.try_into()?) as usize;
+        let symbol = std::str::from_utf8(take(&mut input, size)?)?.to_owned();
+        let mut number = || -> Result<i64> { Ok(i32::from_le_bytes(take(&mut input, 4)?.try_into()?) as i64) };
+        rows.push(Row(symbol, number()?, number()?, number()?));
+    }
+    ensure!(input.is_empty(), "trailing bytes in binary graph");
+    Ok(rows)
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DatasetStats {
@@ -622,7 +663,7 @@ impl BatchSource {
         while let Some(row) = rows.next()? {
             let points: usize = row.get(1)?;
             let xy: Vec<u8> = row.get(2)?;
-            let graph: Vec<Row> = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            let graph = unpack_graph(row.get_ref(3)?)?;
             ensure!(
                 xy.len() == points * 12 && points > 0 && !graph.is_empty(),
                 "invalid cached ink row"

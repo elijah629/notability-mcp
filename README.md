@@ -9,15 +9,15 @@ nix develop -c cargo run --release --locked -- train vae --resume runs/vae-strok
 Migration preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
 
 
-Convert each source once (Python standard library only; the Nix shell includes Python):
+Import all archives directly with the Rust CLI (CPU-only, parallel preprocessing):
 
 ```sh
-nix develop -c python3 scripts/datasets/mathwriting.py
-nix develop -c python3 scripts/datasets/crohme.py
-nix develop -c python3 scripts/datasets/hwrt.py
+nix develop -c cargo run --release --locked -- import --sets mathwriting,crohme23,hwrt
 ```
 
-All converted data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
+Each dataset is prepared as a content-addressed binary SQLite database alongside its archive; no JSONL or extracted archive is written. The train/inspect commands import automatically if needed and merge prepared databases using SQL without reprocessing. The old Python converters are deprecated and retained only for legacy custom JSONL workflows.
+
+All prepared data live alongside their source archives (`data/mathwriting/`, `data/crohme23/`, `data/hwrt/`) and are ignored by Git. Combined SQLite corpora are cached under `data/.cache/`. The former `crohme` CLI spelling remains an alias for `crohme23`. See [dataset format](scripts/datasets/README.md). CASIA is not supported. The existing database and checkpoints remain untouched.
 
 ```sh
 # Fresh base training; the run path is printed at startup.

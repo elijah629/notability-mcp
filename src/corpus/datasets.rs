@@ -19,7 +19,7 @@ fn split_for(hash: &[u8]) -> &'static str {
 }
 
 /// Select immutable converted datasets, then materialize a content-keyed union.
-pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<PathBuf> {
+pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<PathBuf> {
     data.validate_prepare()?;
     // Canonical folder names are also dataset identifiers. Keep the old CROHME
     // spelling accepted as an alias, but never ingest it twice.
@@ -104,7 +104,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
                 // Old converter files may retain a source split; only synthetic
                 // provenance matters. All other hints are ignored for partitioning.
                 if record.split.as_deref() == Some("synthetic")
-                    || record.id.split('/').any(|part| part.eq_ignore_ascii_case("synthetic"))
+                    || super::native::synthetic(&record.id)
                 {
                     *stats.skipped.entry("synthetic ink disabled".into()).or_default() += 1;
                     continue;
