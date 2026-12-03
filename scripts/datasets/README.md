@@ -4,7 +4,7 @@ All converters write data/datasets/<name>/ink.jsonl.gz, one UTF-8 JSON object pe
 
     {"id":"source-stable-id","latex":"x^2","strokes":[[[10,20],[11,21]],[[4,7]]],"split":"train"}
 
-Coordinates are raw absolute XY in chronological stroke order. Keep labels in LaTeX. Do not normalize, tokenize, pad or resample here; Rust does that once using the active config. Optional split: train, valid, test, train_valid (deterministically derive 5% validation), synthetic, symbols, or null (deterministic 90/5/5). Official held-out splits are preserved. Exact packed ink+graph duplicates are deduplicated across the selected sets, with held-out priority. All source files and outputs remain ignored by Git.
+Coordinates are raw absolute XY in chronological stroke order. Keep labels in LaTeX. Do not normalize, tokenize, pad or resample here; Rust does that once using the active config. Optional split: train, valid, test, train_valid (deterministically derive 5% validation), symbols, or null (deterministic 90/5/5). Synthetic records are excluded by Rust even if present in an older conversion. MathWriting uses only human train/valid/test; its isolated symbols are excluded from the expression corpus. Official held-out splits are preserved. Exact packed ink+graph duplicates are deduplicated across the selected sets, with held-out priority. All source files and outputs remain ignored by Git.
 
 From the repository root:
 

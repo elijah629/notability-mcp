@@ -48,17 +48,20 @@ def convert(name, records, root="data/datasets"):
     output = folder / "ink.jsonl.gz"
     fd, temp = tempfile.mkstemp(prefix=".ink-", dir=folder)
     count = 0
+    splits = {}
     try:
         with os.fdopen(fd, "wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=3, mtime=0) as compressed:
             for row in records:
                 compressed.write((json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
                 count += 1
+                split = row.get("split") or "unassigned"
+                splits[split] = splits.get(split, 0) + 1
                 if count % 10000 == 0:
                     print(f"{name}: {count:,} records", file=sys.stderr)
         if not count:
             raise ValueError(f"{name}: no records converted")
         os.replace(temp, output)
-        print(f"{output}: {count:,} records")
+        print(f"{output}: {count:,} records | " + " | ".join(f"{name}: {n:,}" for name, n in sorted(splits.items())))
     finally:
         if os.path.exists(temp):
             os.unlink(temp)

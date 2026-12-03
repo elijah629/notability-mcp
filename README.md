@@ -1,5 +1,14 @@
 # Multi-dataset training (new CLI)
 
+MathWriting is human-only: synthetic inks and its isolated-symbol subset are excluded, including when reading previously converted archives. To expand an existing base run without restarting:
+
+```sh
+nix develop -c cargo run --release --locked -- train vae --resume runs/vae-stroke-w512-l16-z192 --sets mathwriting,crohme,hwrt --migrate-data --steps 150000
+```
+
+Migration preserves all model/optimizer tensors, step and learning-rate schedule; an immutable pre-migration checkpoint is retained. The existing token IDs remain fixed: VAE unknown symbols map to `<unk>` (trajectories still train), and DiT migration rejects new unknown training symbols. The logs report per-source split counts, rejection reasons, and unknown symbol frequencies. Use `datasets`, `status RUN`, and `inspect --sets ...` to inspect your inputs and checkpoints without the GPU. Fine-tune runs must still branch into new outputs.
+
+
 Convert each source once (Python standard library only; the Nix shell includes Python):
 
 ```sh

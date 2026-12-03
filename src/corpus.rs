@@ -28,6 +28,14 @@ type Point = [f64; 2];
 mod datasets;
 pub use datasets::prepare_selected;
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DatasetStats {
+    pub read: usize,
+    pub accepted: BTreeMap<String, usize>,
+    pub skipped: BTreeMap<String, usize>,
+    pub rejected: BTreeMap<String, usize>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub schema: u32,
@@ -41,6 +49,8 @@ pub struct Metadata {
     pub accepted: BTreeMap<String, usize>,
     pub rejected: BTreeMap<String, usize>,
     pub rejection_examples: BTreeMap<String, String>,
+    #[serde(default)]
+    pub datasets: BTreeMap<String, DatasetStats>,
 }
 
 fn read_ink(xml: &str, label_kind: &str) -> Result<(String, Vec<Vec<Point>>)> {
@@ -230,6 +240,7 @@ pub fn prepare(
         accepted: BTreeMap::new(),
         rejected: BTreeMap::new(),
         rejection_examples: BTreeMap::new(),
+        datasets: BTreeMap::new(),
     };
     let transaction = db.transaction()?;
     let file = File::open(archive)
@@ -364,6 +375,55 @@ pub fn metadata(path: &Path) -> Result<Metadata> {
         "corpus schema differs; prepare a new database"
     );
     Ok(result)
+}
+
+impl Metadata {
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Datasets: {} | corpus {}", self.archive, self.fingerprint),
+            format!("Limits: {} points, {} tokens", self.max_points, self.max_tokens),
+            format!("Combined unique samples: {} | train {} | valid {} | test {}",
+                self.accepted.values().sum::<usize>(),
+                self.accepted.get("train").copied().unwrap_or(0),
+                self.accepted.get("valid").copied().unwrap_or(0),
+                self.accepted.get("test").copied().unwrap_or(0)),
+        ];
+        for (name, stats) in &self.datasets {
+            lines.push(format!("  {name}: read {} | usable {} | train {} | valid {} | test {} | skipped {} | rejected {}",
+                stats.read, stats.accepted.values().sum::<usize>(),
+                stats.accepted.get("train").copied().unwrap_or(0),
+                stats.accepted.get("valid").copied().unwrap_or(0),
+                stats.accepted.get("test").copied().unwrap_or(0),
+                stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>()));
+            for (reason, count) in &stats.skipped { lines.push(format!("    skipped {count}: {reason}")); }
+            for (reason, count) in &stats.rejected { lines.push(format!("    rejected {count}: {reason}")); }
+        }
+        if !self.datasets.is_empty() {
+            let before = self.datasets.values().map(|stats| stats.accepted.values().sum::<usize>()).sum::<usize>();
+            lines.push(format!("Deduplicated: {} records (held-out copies take priority)", before.saturating_sub(self.accepted.values().sum::<usize>())));
+        }
+        for (reason, example) in &self.rejection_examples {
+            lines.push(format!("  rejection example [{reason}]: {example}"));
+        }
+        lines
+    }
+
+    pub fn unknown_symbols(&self, splits: &[String], tokens: &[String]) -> (usize, Vec<(String, usize)>) {
+        let known: std::collections::HashSet<&str> = tokens.iter().map(String::as_str).collect();
+        let mut total = 0usize;
+        let mut unknown = BTreeMap::<String, usize>::new();
+        for split in splits {
+            if let Some(counts) = self.frequencies.get(split) {
+                for (symbol, count) in counts {
+                    total += count;
+                    if !known.contains(symbol.as_str()) { *unknown.entry(symbol.clone()).or_default() += count; }
+                }
+            }
+        }
+        let mut unknown: Vec<_> = unknown.into_iter().collect();
+        unknown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        (total, unknown)
+    }
 }
 
 pub fn fit_vocabulary(data: &Metadata, splits: &[String]) -> Result<Vec<String>> {

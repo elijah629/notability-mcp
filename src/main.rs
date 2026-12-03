@@ -21,6 +21,8 @@ const USAGE: &str = "\
 Usage: nix run .#pipeline -- [--config PATH] <action>
 
   device     Show the selected ROCm device
+  datasets   List converted dataset names
+  status RUN Show saved step and checkpoint provenance (no GPU)
   prepare    Build the MathWriting database
   inspect    Show database statistics
   train <vae|dit> --sets a,b [options]  Train, branch, or resume
@@ -62,19 +64,22 @@ Usage: diffmath train <vae|dit> --sets NAME[,NAME...] [options]
 
   --from PATH             Fine-tune from a checkpoint into a new generated run
   --resume RUN            Resume an existing run (including a fine-tuned run)
+  --migrate-data          Explicitly switch a base run to the selected datasets
   --steps N               Step limit; fine-tuning defaults to 10000 new updates
   --lr-scale N            Fine-tuning LR multiplier (default 0.1)
   --vae-checkpoint PATH   Frozen VAE for a new DiT
   --help                  Show this help
 
 Fresh and fine-tuned run names are generated automatically. Resume requires
-the original datasets and settings. Without --sets, resume locates its cached corpus.";
+the original settings. Use --migrate-data with --resume and --sets to change the
+corpus without resetting step/optimizer. Without --sets, resume finds its cached corpus.";
 
 #[derive(Default)]
 struct TrainRequest {
     sets: Vec<String>,
     from: Option<PathBuf>,
     resume: Option<PathBuf>,
+    migrate_data: bool,
     steps: Option<usize>,
     lr_scale: Option<f64>,
     vae_checkpoint: Option<PathBuf>,
@@ -109,6 +114,8 @@ fn generated_run(stage: Stage, branch: bool, names: &[String]) -> Result<PathBuf
 
 enum Action {
     Device,
+    Datasets,
+    Status(PathBuf),
     Prepare,
     Inspect,
     Train(Stage, bool),
@@ -124,6 +131,8 @@ impl Action {
     fn parse(name: &str, mut args: impl Iterator<Item = OsString>) -> Result<Self> {
         let action = match name {
             "device" => Self::Device,
+            "datasets" => Self::Datasets,
+            "status" => Self::Status(args.next().context("status requires a run directory or checkpoint")?.into()),
             "prepare" | "inspect" | "evaluate" => {
                 match args.next() {
                     None => match name {
@@ -175,6 +184,11 @@ impl Action {
         while let Some(arg) = args.next() {
             let flag = arg.to_str().context("option must be UTF-8")?;
             if matches!(flag, "--help" | "-h") { return Ok(Self::Help(TRAIN_USAGE)); }
+            if flag == "--migrate-data" {
+                ensure!(!request.migrate_data, "repeated --migrate-data");
+                request.migrate_data = true;
+                continue;
+            }
             let (flag, inline) = flag.split_once('=').map_or((flag, None), |(f, v)| (f, Some(v)));
             let value = inline.map(OsString::from).or_else(|| args.next())
                 .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
@@ -190,6 +204,7 @@ impl Action {
             }
         }
         ensure!(request.from.is_none() || request.resume.is_none(), "--from and --resume are mutually exclusive");
+        ensure!(!request.migrate_data || (request.resume.is_some() && !request.sets.is_empty()), "--migrate-data requires --resume RUN and --sets NAME[,NAME...]");
         ensure!(!request.sets.is_empty() || request.resume.is_some(), "--sets is required for new runs");
         ensure!(request.lr_scale.is_none() || request.from.is_some(), "--lr-scale requires --from");
         ensure!(request.vae_checkpoint.is_none() || (stage == Stage::Dit && request.from.is_none() && request.resume.is_none()), "--vae-checkpoint only applies to a new DiT");
@@ -282,6 +297,23 @@ fn run() -> Result<()> {
     }
     let mut settings = Config::read(config_path)?;
     match action {
+        Action::Status(run) => training::status(&run)?,
+        Action::Datasets => {
+            let root = &settings.data.dataset_dir;
+            println!("Datasets in {}:", root.display());
+            if root.is_dir() {
+                let mut names = Vec::new();
+                for item in std::fs::read_dir(root)? {
+                    let item = item?;
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with('.') && !name.to_ascii_lowercase().contains("casia") && item.path().join("ink.jsonl.gz").is_file() {
+                        names.push(name);
+                    }
+                }
+                names.sort();
+                for name in names { println!("  {name}"); }
+            } else { println!("  none; run scripts/datasets converters first"); }
+        }
         Action::Prepare => {
             let data = &settings.data;
             data.validate_prepare()?;
@@ -322,13 +354,16 @@ fn run() -> Result<()> {
             match action.as_str() {
                 "prepare" | "inspect" => {
                     println!("Corpus: {}", settings.data.database.display());
-                    print_metadata(&corpus::metadata(&settings.data.database)?)?;
+                    let meta = corpus::metadata(&settings.data.database)?;
+                    for line in meta.report_lines() { println!("{line}"); }
+                    print_metadata(&meta)?;
                 }
                 "evaluate" => training::evaluate(&settings)?,
                 _ => unreachable!(),
             }
         }
         Action::SelectedTrain(stage, request) => {
+            settings.data.migrate_data = request.migrate_data;
             if !request.sets.is_empty() {
                 settings.data.database = corpus::prepare_selected(&settings.data, &request.sets)?;
                 settings.data.train_splits = vec!["train".into()];
@@ -345,6 +380,7 @@ fn run() -> Result<()> {
                     }
                 }
                 if let Some(branch) = training::resume_finetune(&settings, stage, &run)? {
+                    ensure!(!request.migrate_data, "fine-tune runs cannot migrate datasets; create a new branch with --from");
                     ensure!(request.steps.is_none() || request.steps == Some(branch.steps), "fine-tune resume retains its original step limit");
                     training::finetune_stage(settings, stage, branch, true)?;
                 } else {
@@ -435,6 +471,8 @@ mod tests {
         assert!(parse(&["dit", "--sets", "mathwriting", "--resume", "runs/dit-old", "--from", "runs/dit-base"]).is_err());
         assert!(parse(&["vae", "--sets", "mathwriting", "--vae-checkpoint", "foo"]).is_err());
         assert!(parse(&["vae", "--resume", "runs/vae-old"]).is_ok());
+        assert!(parse(&["vae", "--resume", "runs/vae-old", "--sets", "mathwriting,hwrt", "--migrate-data"]).is_ok());
+        assert!(parse(&["vae", "--sets", "mathwriting", "--migrate-data"]).is_err());
         Ok(())
     }
 

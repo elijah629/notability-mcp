@@ -77,6 +77,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
         },
         batch_size: 128,
         accumulation_steps: 1,
+        migrations: Vec::new(),
     };
     let device = &Device::ndarray();
     let dit_weights = Parameters::new(None, "model", device);
@@ -192,6 +193,7 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
         },
         batch_size: 1,
         accumulation_steps: 1,
+        migrations: Vec::new(),
     };
     let weights = Parameters::new(None, "model", device);
     let dit = MathDit::load(&ModelWeights::new(&weights, false, false), &model, tokens.len(), device)?;
@@ -457,6 +459,7 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
         selection: DataSelection { splits: vec!["train".into()], fraction: 1., max_examples: None, seed: 42 },
         batch_size: 1,
         accumulation_steps: 1,
+        migrations: Vec::new(),
     };
     let device = &Device::ndarray();
     let weights = Parameters::new(None, "model", device);
@@ -476,5 +479,63 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     assert_eq!(saved.optimizer.aux_lr, base.optimizer.aux_lr * settings.learning_rate_scale);
     assert_eq!(saved.finetune.unwrap().step, 100);
     assert_eq!(fs::read(base_path)?, original);
+    Ok(())
+}
+
+
+#[test]
+fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut cfg: Config = toml_edit::de::from_str("")?;
+    cfg.vae.training.run = Some(temp.path().join("base"));
+    cfg.vae.training.steps = Some(1);
+    cfg.vae.training.batch_size = 1;
+    cfg.vae.training.save_every = 1;
+    cfg.vae.training.validate_every = 0;
+    cfg.vae.prefetch_batches = 0;
+    cfg.vae.model = ModelConfig {
+        width: 32, latent: 8, heads: 2, layers: 1,
+        ..ModelConfig::default()
+    };
+    cfg.data.dataset_dir = temp.path().join("datasets");
+    cfg.data.max_points = 32;
+    cfg.data.max_tokens = 8;
+    for (name, label) in [("old", "x"), ("new", "y")] {
+        use std::io::Write;
+        let folder = cfg.data.dataset_dir.join(name);
+        fs::create_dir_all(&folder)?;
+        let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
+        writeln!(gzip, "{}", serde_json::json!({"id":"a","latex":label,"split":"train","strokes":[[[0.,0.],[1.,1.],[2.,2.]]]}))?;
+        gzip.finish()?;
+    }
+    cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into()])?;
+    let run = cfg.vae.training.run(Stage::Vae).to_owned();
+    fs::create_dir(&run)?;
+    let mut log = RunLog::open(&run, true)?;
+    train_on(&cfg, Stage::Vae, false, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    let before_bytes = fs::read(run.join(LATEST))?;
+    let original = Archive::open(&run)?;
+    let original_tensors = original.tensors()?;
+    let original_manifest = decode(&original_tensors)?;
+    assert_eq!(original_manifest.step, 1);
+    cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into(), "new".into()])?;
+    cfg.vae.training.steps = Some(2);
+    let error = train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("must reject before device"));
+    assert!(error.unwrap_err().to_string().contains("--migrate-data"));
+    cfg.data.migrate_data = true;
+    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    let after = Archive::open(&run)?;
+    let after_tensors = after.tensors()?;
+    let manifest = decode(&after_tensors)?;
+    assert_eq!(manifest.step, 2);
+    assert_eq!(manifest.tokens, original_manifest.tokens);
+    assert_eq!(manifest.optimizer, original_manifest.optimizer);
+    assert_eq!(manifest.migrations.len(), 1);
+    assert_eq!(manifest.migrations[0].step, 1);
+    assert_eq!(manifest.migrations[0].previous, original_manifest.corpus);
+    assert_eq!(manifest.migrations[0].next, manifest.corpus);
+    assert_eq!(fs::read(run.join("before-data-migration-1-1.safetensors"))?, before_bytes);
+    cfg.data.migrate_data = false;
+    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("completed run should not request GPU"))?;
     Ok(())
 }

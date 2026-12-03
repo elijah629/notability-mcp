@@ -33,7 +33,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
     ensure!(names.windows(2).all(|w| w[0] != w[1]), "duplicate dataset");
     let mut inputs = Vec::new();
     let mut key = Sha256::new();
-    key.update(serde_json::to_vec(&("union-v1", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
+    key.update(serde_json::to_vec(&("union-v2-human", data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
     for name in &names {
         ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "invalid dataset name {name:?}");
         ensure!(!name.to_ascii_lowercase().contains("casia"), "CASIA is not supported");
@@ -54,6 +54,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
     let output = cache.join(format!("union-{fingerprint}.sqlite"));
     if output.exists() {
         ensure!(metadata(&output)?.fingerprint == fingerprint, "invalid union cache");
+        eprintln!("Using cached corpus {}", output.display());
         return Ok(output);
     }
     let temp = tempfile::Builder::new().prefix(".union-").tempdir_in(&cache)?;
@@ -73,7 +74,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
         schema: SCHEMA, fingerprint: fingerprint.clone(), archive: names.join(","),
         max_points: data.max_points, max_tokens: data.max_tokens, limit: data.prepare_limit_per_split,
         frequencies: BTreeMap::new(), seen: BTreeMap::new(), accepted: BTreeMap::new(),
-        rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(),
+        rejected: BTreeMap::new(), rejection_examples: BTreeMap::new(), datasets: BTreeMap::new(),
     };
     let transaction = db.transaction()?;
     {
@@ -87,21 +88,39 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
         )?;
         for (name, source) in inputs {
             let reader = BufReader::new(MultiGzDecoder::new(BufReader::new(File::open(&source)?)));
-            let mut seen = 0usize;
+            let mut stats = DatasetStats::default();
             let mut accepted = 0usize;
-            let mut counts = BTreeMap::<String, usize>::new();
+            eprintln!("Reading {name}: {}", source.display());
             for (index, line) in reader.lines().enumerate() {
                 let line = line?;
                 if line.trim().is_empty() { continue; }
-                let record: Record = serde_json::from_str(&line)
-                    .with_context(|| format!("{name} line {}", index + 1))?;
-                seen += 1;
+                stats.read += 1;
+                if stats.read.is_multiple_of(10000) { eprintln!("{name}: {} read | {accepted} usable | {} skipped | {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>()); }
+                let record: Record = match serde_json::from_str(&line) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        *stats.rejected.entry("invalid JSON record".into()).or_default() += 1;
+                        *summary.rejected.entry(name.to_string()).or_default() += 1;
+                        summary.rejection_examples.entry(format!("{name}: invalid JSON")).or_insert_with(|| format!("line {}: {error}", index + 1));
+                        continue;
+                    }
+                };
+                // Exclude synthetic samples even when using a previously converted archive.
+                // MathWriting is expression-only by default; HWRT provides isolated symbols.
+                if record.split.as_deref() == Some("synthetic") {
+                    *stats.skipped.entry("synthetic ink disabled".into()).or_default() += 1;
+                    continue;
+                }
+                if name == "mathwriting" && record.split.as_deref() == Some("symbols") {
+                    *stats.skipped.entry("isolated MathWriting symbols (expression set only)".into()).or_default() += 1;
+                    continue;
+                }
                 let processed = (|| {
                     ensure!(!record.id.is_empty() && !record.strokes.is_empty(), "empty ink or id");
                     ensure!(record.strokes.iter().all(|s| !s.is_empty() && s.iter().flatten().all(|v| v.is_finite())), "invalid stroke");
-                    let graph = parse(&record.latex)?;
+                    let graph = parse(&record.latex).context("unsupported or malformed LaTeX")?;
                     ensure!(!graph.is_empty() && graph.len() <= data.max_tokens, "invalid graph length");
-                    let (points, xy) = pack_ink(&record.strokes, data.max_points, data.point_spacing)?;
+                    let (points, xy) = pack_ink(&record.strokes, data.max_points, data.point_spacing).context("trajectory normalization failed")?;
                     let graph_json = serde_json::to_string(&graph)?;
                     let mut hash = Sha256::new();
                     hash.update(&xy);
@@ -113,23 +132,28 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
                 match processed {
                     Ok((id, split, points, xy, graph, symbols)) => {
                         *summary.seen.entry(split.into()).or_default() += 1;
-                        let count = counts.entry(split.into()).or_default();
-                        if data.prepare_limit_per_split.is_some_and(|limit| *count >= limit) { continue; }
+                        let count = stats.accepted.entry(split.into()).or_default();
+                        if data.prepare_limit_per_split.is_some_and(|limit| *count >= limit) {
+                            *stats.skipped.entry("configured split limit".into()).or_default() += 1;
+                            continue;
+                        }
                         insert.execute(params![id, split, record.latex, points, xy, graph, symbols])?;
                         *count += 1;
                         accepted += 1;
                     }
                     Err(error) => {
                         *summary.rejected.entry(name.to_string()).or_default() += 1;
-                        if summary.rejection_examples.len() < 16 {
-                            summary.rejection_examples.entry(error.to_string()).or_insert(format!("{name}:{}", record.id));
+                        *stats.rejected.entry(error.to_string()).or_default() += 1;
+                        if summary.rejection_examples.len() < 32 {
+                            summary.rejection_examples.entry(format!("{name}: {error}"))
+                                .or_insert_with(|| format!("{} | label {:?} | {error:#}", record.id, record.latex));
                         }
                     }
                 }
-                if seen.is_multiple_of(10000) { eprintln!("{name}: {accepted}/{seen} usable records"); }
             }
-            ensure!(accepted > 0, "no usable examples from {name}");
-            eprintln!("{name}: {accepted}/{seen} usable records (before union deduplication)");
+            ensure!(accepted > 0, "no usable examples from {name}: {:?}", stats.rejected);
+            eprintln!("{name}: {accepted}/{} usable records (before union deduplication); {} skipped, {} rejected", stats.read, stats.skipped.values().sum::<usize>(), stats.rejected.values().sum::<usize>());
+            summary.datasets.insert(name.to_string(), stats);
         }
     }
     {
@@ -138,7 +162,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
         while let Some(row) = rows.next()? {
             let split: String = row.get(0)?;
             *summary.accepted.entry(split.clone()).or_default() += 1;
-            if split == "train" {
+            {
                 let graph: Vec<Row> = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
                 let counts = summary.frequencies.entry(split).or_default();
                 for Row(symbol, ..) in graph { *counts.entry(symbol).or_default() += 1; }
@@ -158,7 +182,7 @@ pub fn prepare_selected(data: &crate::config::Data, names: &[String]) -> Result<
         }
         Err(error) => return Err(error.into()),
     }
-    eprintln!("Combined {names:?}: {:?}", summary.accepted);
+    for line in summary.report_lines() { eprintln!("{line}"); }
     Ok(output)
 }
 
@@ -172,7 +196,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let data = crate::config::Data { dataset_dir: tmp.path().into(), ..Default::default() };
         for (name, rows) in [
-            ("a", vec![("1", "x", "train"), ("2", "y", "train")]),
+            ("a", vec![("1", "x", "train"), ("2", "y", "train"), ("3", "w", "synthetic")]),
             ("b", vec![("1", "x", "test"), ("2", "z", "valid")]),
         ] {
             let directory = tmp.path().join(name);
@@ -190,6 +214,7 @@ mod tests {
         assert_eq!(meta.accepted.get("train"), Some(&1));
         assert_eq!(meta.accepted.get("valid"), Some(&1));
         assert_eq!(meta.accepted.get("test"), Some(&1));
+        assert_eq!(meta.datasets["a"].skipped["synthetic ink disabled"], 1);
         assert_eq!(fit_vocabulary(&meta, &["train".into()])?, vec!["<pad>", "<unk>", "y"]);
         Ok(())
     }

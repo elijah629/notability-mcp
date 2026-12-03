@@ -28,6 +28,8 @@ class Converters(unittest.TestCase):
             mw = root / "mw.tgz"
             with tarfile.open(mw, "w:gz") as tar:
                 add(tar, "train/1.inkml", XML)
+                add(tar, "synthetic/2.inkml", XML)
+                add(tar, "symbols/3.inkml", XML)
             cr = root / "cr.zip"
             with zipfile.ZipFile(cr, "w") as archive:
                 archive.writestr("INKML/train/1.inkml", XML)
@@ -52,6 +54,8 @@ class Converters(unittest.TestCase):
                 path = root / name / "ink.jsonl.gz"
                 with gzip.open(path, "rt") as output:
                     row = json.loads(next(output))
+                    if name == "mathwriting":
+                        self.assertEqual(list(output), [])
                 self.assertEqual(set(row), {"id", "latex", "strokes", "split"})
                 self.assertEqual(row["latex"], "x")
                 self.assertEqual(row["strokes"], [[ [1., 2.], [3., 4.] ]])

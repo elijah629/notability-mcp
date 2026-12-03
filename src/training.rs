@@ -64,6 +64,14 @@ struct FinetuneOrigin {
     learning_rate_scale: f64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct CorpusMigration {
+    step: usize,
+    previous: String,
+    next: String,
+    datasets: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: usize,
@@ -85,6 +93,8 @@ struct Manifest {
     batch_size: usize,
     #[serde(default = "single_batch")]
     accumulation_steps: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    migrations: Vec<CorpusMigration>,
 }
 
 fn single_batch() -> usize {
@@ -634,8 +644,28 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
     ensure!(saved.corpus.len() == 64 && saved.corpus.bytes().all(|b| b.is_ascii_hexdigit()), "invalid checkpoint corpus fingerprint");
     let path = cfg.data.dataset_dir.join(".cache").join(format!("union-{}.sqlite", saved.corpus));
     ensure!(path.is_file(), "checkpoint corpus is not cached; provide its original --sets or restore the legacy database");
-    ensure!(corpus::metadata(&path)?.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
+    let meta = corpus::metadata(&path)?;
+    ensure!(meta.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
+    ensure!(!meta.datasets.is_empty() || !meta.archive.split(',').any(|name| name == "mathwriting"), "old MathWriting union may contain synthetic ink; resume with --sets mathwriting,... --migrate-data to use human-only data");
     Ok(Some(path))
+}
+
+/// Report checkpoint provenance without initializing a GPU.
+pub fn status(run: &Path) -> Result<()> {
+    let archive = Archive::open(run)?;
+    let manifest = decode(&archive.tensors()?)?;
+    println!("Run: {}", run.display());
+    println!("Stage: {} | mode: {} | saved step: {}", manifest.stage.name(),
+        if manifest.finetune.is_some() { "fine-tune" } else { "base" }, manifest.step);
+    println!("Corpus: {} | vocabulary: {} tokens | batch: {} x {}", manifest.corpus, manifest.tokens.len(), manifest.batch_size, manifest.accumulation_steps);
+    println!("Model: width {} | latent {} | layers {} | heads {}", manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads);
+    if let Some(origin) = manifest.finetune {
+        println!("Parent: {} | parent step: {} | LR scale: {}", origin.checkpoint.display(), origin.step, origin.learning_rate_scale);
+    }
+    for migration in manifest.migrations {
+        println!("Migration at step {}: {} -> {} ({})", migration.step, migration.previous, migration.next, migration.datasets);
+    }
+    Ok(())
 }
 
 /// Determine branch provenance from the output checkpoint, not the original base file.
@@ -729,6 +759,8 @@ fn train_on(
         );
     }
     let corpus = corpus::metadata(&data.database)?;
+    log.line(format_args!("Corpus database: {}", data.database.display()))?;
+    for line in corpus.report_lines() { log.line(format_args!("{line}"))?; }
     let selection = DataSelection {
         splits: data.train_splits.clone(),
         fraction: data.train_fraction,
@@ -756,8 +788,9 @@ fn train_on(
     let base = base.as_ref().map(Archive::tensors).transpose()?;
     let base_manifest = base.as_ref().map(decode).transpose()?;
     let inherited = finetune.and_then(|_| base_manifest.as_ref().or(saved.as_ref()));
+    let vocab_source = saved.as_ref().or(inherited);
     let corpus_tokens = corpus::fit_vocabulary(&corpus, &selection.splits)?;
-    let (tokens, max_points, max_tokens) = if let Some(source) = inherited {
+    let (tokens, max_points, max_tokens) = if let Some(source) = vocab_source {
         ensure!(
             source.stage == stage && source.step > 0 && (stage != Stage::Dit || source.vae.is_some()),
             "fine-tuning requires a trained checkpoint of the selected stage"
@@ -768,20 +801,30 @@ fn train_on(
             source.max_points,
             source.max_tokens
         );
-        let unknown: Vec<_> = corpus_tokens
-            .iter()
-            .filter(|token| !source.tokens.contains(token))
-            .collect();
-        if stage == Stage::Dit {
-            ensure!(
-                unknown.is_empty(),
-                "training labels contain tokens absent from the base vocabulary: {unknown:?}; start a new DiT to expand the vocabulary"
-            );
+        let (total, unknown) = corpus.unknown_symbols(&selection.splits, &source.tokens);
+        let occurrences = unknown.iter().map(|(_, count)| count).sum::<usize>();
+        log.line(format_args!("Vocabulary: {} checkpoint tokens | {} corpus tokens | {} unknown types / {} occurrences ({:.4}% of training tokens)",
+            source.tokens.len(), corpus_tokens.len(), unknown.len(), occurrences,
+            100. * occurrences as f64 / total.max(1) as f64))?;
+        for (symbol, count) in &unknown {
+            log.line(format_args!("  unknown training symbol {symbol:?}: {count} occurrences"))?;
+        }
+        for split in ["valid", "test"] {
+            let (total, unknown) = corpus.unknown_symbols(&[split.into()], &source.tokens);
+            if total > 0 {
+                let occurrences = unknown.iter().map(|(_, count)| count).sum::<usize>();
+                log.line(format_args!("  {split} vocabulary: {} unknown types / {occurrences}/{total} occurrences", unknown.len()))?;
+                for (symbol, count) in &unknown { log.line(format_args!("    {symbol:?}: {count}"))?; }
+            }
+        }
+        if stage == Stage::Dit && (finetune.is_some() || data.migrate_data) {
+            ensure!(unknown.is_empty(), "DiT cannot learn new symbol IDs without changing checkpoint shapes; start a fresh DiT to expand vocabulary");
         } else if !unknown.is_empty() {
-            log.line(format_args!("VAE checkpoint vocabulary retained; new symbols map to <unk>: {unknown:?}"))?;
+            log.line(format_args!("WARNING: new symbols map to <unk>; trajectories are retained, not discarded. Checkpoint vocabulary and tensor shapes are unchanged."))?;
         }
         (source.tokens.clone(), source.max_points, source.max_tokens)
     } else {
+        log.line(format_args!("Vocabulary: {} newly fitted tokens (including pad and unk)", corpus_tokens.len()))?;
         (corpus_tokens, corpus.max_points, corpus.max_tokens)
     };
     let mut model =
@@ -835,17 +878,38 @@ fn train_on(
         selection,
         batch_size: training.batch_size,
         accumulation_steps,
+        migrations: Vec::new(),
     };
+    let mut migration_pending = false;
     if let Some(saved) = saved {
+        let changed = saved.corpus != manifest.corpus;
+        ensure!(!changed || data.migrate_data, "corpus changed; use --migrate-data with --resume and --sets to explicitly continue on a different corpus");
+        ensure!(!data.migrate_data || changed || saved.selection == manifest.selection, "data selection changed without a new corpus");
+        ensure!(saved.max_points == manifest.max_points && saved.max_tokens == manifest.max_tokens, "checkpoint point/token limits changed");
+        let same_selection = saved.selection == manifest.selection;
+        let compatible_selection = saved.selection.seed == manifest.selection.seed
+            && saved.selection.fraction == manifest.selection.fraction
+            && saved.selection.max_examples == manifest.selection.max_examples;
+        manifest.migrations = saved.migrations.clone();
+        if changed {
+            ensure!(saved.finetune.is_none(), "dataset migration is only allowed for base runs; create a new fine-tune branch instead");
+            ensure!(compatible_selection, "migration requires the original seed, fraction, and example limit");
+            manifest.migrations.push(CorpusMigration {
+                step: saved.step, previous: saved.corpus.clone(), next: manifest.corpus.clone(), datasets: corpus.archive.clone(),
+            });
+            migration_pending = true;
+            log.line(format_args!("DATA MIGRATION at step {}: {} -> {} ({})", saved.step, saved.corpus, manifest.corpus, corpus.archive))?;
+            log.line(format_args!("Preserving model weights, optimizer tensors, token IDs, step counter and LR schedule; batches will be drawn from the new corpus."))?;
+        }
         if let Some(vae) = saved.vae {
             manifest.model.latent = vae.model.latent;
             manifest.vae = Some(vae);
         }
         ensure!(
             saved.stage == stage
-                && saved.corpus == manifest.corpus
+                && (!changed || data.migrate_data)
                 && saved.tokens == manifest.tokens
-                && saved.selection == manifest.selection
+                && (same_selection || (changed && compatible_selection))
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
                 && saved.accumulation_steps == accumulation_steps
@@ -867,8 +931,26 @@ fn train_on(
     } else {
         manifest.optimizer = manifest.optimizer.fresh_config(manifest.dit_adamw)?;
     }
+    log.line(format_args!("Progress: saved step {} | target {} | remaining {}", manifest.step,
+        limit.map_or_else(|| "unlimited".into(), |n| n.to_string()),
+        limit.map_or_else(|| "unlimited".into(), |n| n.saturating_sub(manifest.step).to_string())))?;
     if limit.is_some_and(|limit| manifest.step >= limit) {
+        ensure!(!migration_pending, "migration requires a target above the saved step");
         return log.line(format_args!("Run already reached step {}.", manifest.step));
+    }
+    if migration_pending {
+        // latest is replaced atomically when training saves. Keep the previous checkpoint
+        // reachable, even if the new dataset causes a regression.
+        let backup = run.join(format!("before-data-migration-{}-{}.safetensors", manifest.step, manifest.migrations.len()));
+        match fs::hard_link(&latest, &backup) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Repeated attempt after an interrupted migration: verify identical data.
+                ensure!(fs::read(&latest)? == fs::read(&backup)?, "migration backup exists with different contents");
+            }
+            Err(error) => return Err(error).context("preserve pre-migration checkpoint"),
+        }
+        log.line(format_args!("Original checkpoint preserved: {}", backup.display()))?;
     }
     let pretrained = if stage == Stage::Dit && previous.is_none() && base.is_none() {
         let path = dit
