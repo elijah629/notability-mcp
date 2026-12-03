@@ -727,6 +727,49 @@ mod alias_tests {
     }
 
     #[test]
+    fn inverse_trig_notations_preserve_written_glyphs() -> Result<()> {
+        let arc = parse(r"\arctan x")?;
+        let letters: Vec<_> = arc.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(letters, ["a","r","c","t","a","n","x"]);
+        assert_eq!(serde_json::to_vec(&arc)?, serde_json::to_vec(&parse(r"\operatorname{arctan}x")?)?);
+        let atan = parse("atan x")?;
+        let reciprocal = parse(r"\tan^{-1}x")?;
+        assert_ne!(serde_json::to_vec(&arc)?, serde_json::to_vec(&atan)?);
+        assert_ne!(serde_json::to_vec(&arc)?, serde_json::to_vec(&reciprocal)?);
+        assert!(reciprocal.iter().any(|row| row.0 == "-" && row.1 == Relation::Sup as i64));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_matrices_have_valid_parents_and_structural_nodes() -> Result<()> {
+        let rows = parse(r"\begin{pmatrix}\frac{x^2}{3}&\sqrt{y}\\\sin z&\boxed{1}\end{pmatrix}")?;
+        assert_eq!(rows.iter().filter(|r| r.0 == "<table>").count(), 1);
+        assert_eq!(rows.iter().filter(|r| r.0 == "<row>").count(), 2);
+        assert_eq!(rows.iter().filter(|r| r.0 == "<cell>").count(), 4);
+        for (i,row) in rows.iter().enumerate() {
+            if i == 0 { assert_eq!(row.3, -1); }
+            else { assert!(row.3 >= 0 && (row.3 as usize) < i); }
+            assert!((0..RELATIONS.len() as i64).contains(&row.1));
+        }
+        assert!(parse(r"\begin{pmatrix}x\end{bmatrix}").is_err());
+        assert!(parse(r"\frac{x}").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn precomputed_alias_ids_preserve_exact_matches() -> Result<()> {
+        let tokens = ["<pad>", "<unk>", r"\ne", r"\neq", r"\le"].map(str::to_owned);
+        let vocab = encoding_vocabulary(&tokens);
+        assert_eq!(vocab[r"\ne"], 2);
+        assert_eq!(vocab[r"\neq"], 3);
+        assert_eq!(vocab["≠"], 2);
+        assert_eq!(vocab[r"\leq"], 4);
+        assert_eq!(encode(&parse(r"x\leq y")?, &vocab)[4], 4);
+        assert_eq!(encode(&parse("z")?, &vocab)[0], 1);
+        Ok(())
+    }
+
+    #[test]
     fn aliases_preserve_exact_ids_and_do_not_merge_distinct_shapes() -> Result<()> {
         let vocab = [(r"\ne".to_owned(), 2), (r"\le".to_owned(), 3),
             (r"\rightarrow".to_owned(), 4), (r"\epsilon".to_owned(), 5),

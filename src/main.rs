@@ -610,6 +610,21 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn inspection_commands_preserve_vocab_and_dataset_options() -> Result<()> {
+        for action in ["inspect", "inspect_json", "vocab"] {
+            let args = ["--vocab=vocab.json", "--sets", "mathwriting,hwrt"];
+            let Action::SelectedCorpus(name, sets, vocab) = Action::parse(action, args.into_iter().map(OsString::from))? else {
+                panic!("incorrect corpus command");
+            };
+            assert_eq!(name, action);
+            assert_eq!(sets, vec!["mathwriting", "hwrt"]);
+            assert_eq!(vocab.as_deref(), Some(Path::new("vocab.json")));
+        }
+        assert!(Action::parse("import", ["--sets", "hwrt", "--vocab", "vocab.json"].into_iter().map(OsString::from)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn model_operations_are_explicit() -> Result<()> {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(parse(&["vae", "train", "--sets", "mathwriting"])?, Action::SelectedTrain(Stage::Vae, _)));

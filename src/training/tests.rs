@@ -416,9 +416,12 @@ fn mixed_precision_reuses_weights_and_preserves_masked_shapes() -> Result<()> {
 
 
 #[test]
+#[ignore = "requires a BF16-capable ROCm GPU"]
 fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("")?;
+    cfg.runtime.precision = Precision::Bf16;
+    cfg.vae.training_precision = Some(Precision::Bf16);
     let base_path = temp.path().join("base.safetensors");
     let settings = Finetune {
         base_checkpoint: Some(base_path.clone()),
@@ -466,7 +469,8 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
         accumulation_steps: 1,
         migrations: Vec::new(),
     };
-    let device = &Device::ndarray();
+    let gpu = runtime::rocm(&cfg.runtime)?;
+    let device = &gpu.device;
     let weights = Parameters::new(None, "model", device);
     Net::load(&ModelWeights::new(&weights, false, false), &base, device)?;
     let mut entries = vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&base)?))];
@@ -475,7 +479,7 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
     let original = fs::read(&base_path)?;
     fs::create_dir(&settings.run)?;
     let mut log = RunLog::open(&settings.run, true)?;
-    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, |_| Ok(Gpu::test_cpu()))?;
+    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, runtime::rocm)?;
     let branch = Archive::open(&settings.run)?;
     let tensors = branch.tensors()?;
     let saved = decode(&tensors)?;
@@ -488,10 +492,72 @@ fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
 }
 
 
+// The independent migration operation is CPU-only even when the checkpoint
+// originated on ROCm. Exercise it without constructing any Burn tensors.
 #[test]
+fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
+    use std::io::Write;
+    let tmp = tempfile::tempdir()?;
+    let mut cfg: Config = toml_edit::de::from_str("")?;
+    cfg.data.dataset_dir = tmp.path().join("data");
+    cfg.data.max_points = 32;
+    cfg.data.max_tokens = 8;
+    for (name, label) in [("old", "x"), ("new", "y")] {
+        let folder = cfg.data.dataset_dir.join(name);
+        fs::create_dir_all(&folder)?;
+        let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
+        for i in 1..=32 {
+            writeln!(gzip, "{}", serde_json::json!({"id": i.to_string(), "latex": label,
+                "strokes": [[[0.,0.],[1.,i as f64 / 32.],[2.,0.]]]}))?;
+        }
+        gzip.finish()?;
+    }
+    let old = corpus::prepare_selected(&cfg.data, &["old".into()])?;
+    let manifest = Manifest {
+        version: VERSION, stage: Stage::Vae, step: 123,
+        corpus: corpus::metadata(&old)?.fingerprint, relast_version: crate::relast::VERSION,
+        max_points: 32, max_tokens: 8,
+        tokens: vec!["<pad>".into(), "<unk>".into(), "x".into()],
+        model: ModelConfig { width: 32, latent: 8, heads: 2, layers: 1, ..Default::default() },
+        optimizer: OptimizerConfig::default(), dit_adamw: false, vae: None, finetune: None,
+        selection: DataSelection { splits: vec!["train".into()], fraction: 1., max_examples: None, seed: 42 },
+        batch_size: 1, accumulation_steps: 1, migrations: Vec::new(),
+    };
+    let run = tmp.path().join("vae-fixture");
+    fs::create_dir(&run)?;
+    let latest = run.join(LATEST);
+    checkpoint::save(&latest, vec![
+        ("manifest".into(), Entry::bytes(serde_json::to_vec(&manifest)?)),
+        ("model.fixture".into(), Entry::bytes(vec![1,2,3,4])),
+        ("optimizer.fixture".into(), Entry::bytes(vec![5,6,7,8])),
+    ])?;
+    let before = fs::read(&latest)?;
+    let sets = ["old".into(), "new".into()];
+    migrate(&cfg, Stage::Vae, &run, &sets)?;
+    let archive = Archive::open(&latest)?;
+    let tensors = archive.tensors()?;
+    let updated = decode(&tensors)?;
+    assert_eq!(updated.step, 123);
+    assert_eq!(updated.tokens, manifest.tokens);
+    assert_eq!(updated.optimizer, manifest.optimizer);
+    assert_eq!(updated.migrations.len(), 1);
+    assert_ne!(updated.corpus, manifest.corpus);
+    assert_eq!(tensors.tensor("model.fixture")?.data(), &[1,2,3,4]);
+    assert_eq!(tensors.tensor("optimizer.fixture")?.data(), &[5,6,7,8]);
+    assert_eq!(fs::read(run.join("before-data-migration-123-1.safetensors"))?, before);
+    let after = fs::read(&latest)?;
+    migrate(&cfg, Stage::Vae, &run, &sets)?;
+    assert_eq!(fs::read(latest)?, after);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a BF16-capable ROCm GPU"]
 fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("")?;
+    cfg.runtime.precision = Precision::Bf16;
+    cfg.vae.training_precision = Some(Precision::Bf16);
     cfg.vae.training.run = Some(temp.path().join("base"));
     cfg.vae.training.steps = Some(1);
     cfg.vae.training.batch_size = 1;
@@ -519,7 +585,7 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let run = cfg.vae.training.run(Stage::Vae).to_owned();
     fs::create_dir(&run)?;
     let mut log = RunLog::open(&run, true)?;
-    train_on(&cfg, Stage::Vae, false, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    train_on(&cfg, Stage::Vae, false, None, &mut log, runtime::rocm)?;
     let before_bytes = fs::read(run.join(LATEST))?;
     let original = Archive::open(&run)?;
     let original_tensors = original.tensors()?;
@@ -550,7 +616,7 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let error = train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("must reject before device"));
     assert!(error.unwrap_err().to_string().contains("--migrate-data"));
     cfg.data.migrate_data = true;
-    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    train_on(&cfg, Stage::Vae, true, None, &mut log, runtime::rocm)?;
     let after = Archive::open(&run)?;
     let after_tensors = after.tensors()?;
     let manifest = decode(&after_tensors)?;

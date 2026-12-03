@@ -508,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn project_allowlist_accepts_real_notation_and_rejects_other_glyphs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("vocab.json");
+        fs::write(&path, include_str!("../../vocab.json"))?;
+        let data = Data { vocab_file: Some(path), ..Default::default() };
+        let allowed = load_allowlist(&data)?.unwrap();
+        for expression in [
+            r"\frac{-b\pm\sqrt{b^2-4ac}}{2a}",
+            r"\lim_{x\to0}\frac{\sin{x}}{x}=1",
+            r"\arctan{x}=\tan^{-1}x",
+            r"\begin{pmatrix}1&2\\3&4\end{pmatrix}",
+            r"x\leq y", "x≤y", r"\boxed{x}", r"\$", r"\%",
+        ] {
+            let graph = parse(expression)?;
+            assert!(graph.iter().all(|row| allowed.contains(&row.0)), "{expression}: {:?}", graph.iter().filter(|row| !allowed.contains(&row.0)).collect::<Vec<_>>());
+        }
+        for expression in [r"\square", r"\heartsuit", r"\mathscr{A}"] {
+            assert!(parse(expression)?.iter().any(|row| !allowed.contains(&row.0)), "{expression}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tar_compression_detected_by_magic_bytes() -> Result<()> {
         use std::io::Write;
         let tmp = tempfile::tempdir()?;

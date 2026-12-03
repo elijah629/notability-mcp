@@ -215,6 +215,25 @@ mod tests {
         assert_eq!(meta.accepted.values().sum::<usize>(), 64);
         assert_eq!(meta.vocabulary_filter.as_ref().unwrap().removed.values().sum::<usize>(), 64);
         assert_eq!(fit_vocabulary(&meta, &["train".into()])?, vec!["<pad>", "<unk>", "x"]);
+        for (split, count) in &meta.accepted {
+            let shape = &meta.shapes[split];
+            assert_eq!(shape.points.values().sum::<usize>(), *count);
+            assert_eq!(shape.nodes.get(&1), Some(count));
+            assert_eq!(shape.symbols.get(&1), Some(count));
+            assert_eq!(meta.vocabulary_filter.as_ref().unwrap().removed.get(split), Some(count));
+            assert_eq!(meta.frequencies[split]["x"], *count);
+        }
+        let report = meta.detailed_report_lines().join("\n");
+        assert!(report.contains("64 retained | 50.00% of 128 pre-filter unique"));
+        assert!(report.contains("64 excluded samples (50.00%)"));
+        assert!(report.contains("Deduplicated: 0 records"));
+        assert!(report.contains("single-symbol samples (100.00%)"));
+        let cached = super::super::inspection_metadata(&filtered)?;
+        assert_eq!(serde_json::to_value(&meta.shapes)?, serde_json::to_value(&cached.shapes)?);
+        fs::write(&allowlist, r#"["<unk>"]"#)?;
+        assert!(super::super::prepare_selected(&data, &sets).is_err());
+        fs::write(&allowlist, r#"["z"]"#)?;
+        assert!(super::super::prepare_selected(&data, &sets).is_err());
         fs::write(allowlist, r#"["y","+","x"]"#)?;
         let full = super::super::prepare_selected(&data, &sets)?;
         assert_ne!(filtered, full);

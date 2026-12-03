@@ -281,3 +281,7 @@ Equivalent notation is normalized into canonical ReLaST graphs during import, be
 ### Dataset statistics and training output
 
 `inspect --sets ... --vocab vocab.json` prints a detailed CPU-only report of source records, synthetic exclusions, rejects, duplicates, filter losses, split sizes, vocabulary frequencies, unseen held-out symbols, and length distributions. `inspect_json --sets ...` exports full machine-readable metadata on stdout. New imports store shape histograms in SQLite metadata in the existing statistics pass; inspection of older caches calculates lengths only on request. Training prints a compact dataset and batch plan before GPU setup, then retains the existing periodic metrics, checkpoint and validation schedule. No extra GPU synchronization or per-update analysis is introduced. Existing `train.log` metric lines stay plain and unchanged.
+
+### Tests
+
+`nix develop -c cargo test --release --locked` runs backend-independent and CPU-compatible regressions. GPU-only BF16 integration tests (including VAE branching and resume/migration) are explicitly ignored by default. On a ROCm machine, use `nix develop -c cargo test --release --locked -- --ignored --test-threads=1` to execute them serially. The CPU-only manifest migration test verifies byte preservation without loading a neural network.

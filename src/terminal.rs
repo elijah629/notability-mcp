@@ -105,6 +105,16 @@ macro_rules! term_err {
 mod tests {
     use super::*;
     #[test]
+    fn colored_metric_line_preserves_original_alignment() {
+        let plain = "step     1000  370.1 expr/s  loss 0.1  grad 0.5";
+        let colored = paint(plain);
+        assert!(colored.contains("\x1b["));
+        let stripped = [RESET, CYAN, BOLD_CYAN, BOLD_GREEN, GREEN, YELLOW, RED, DIM, BOLD]
+            .into_iter().fold(colored, |line, color| line.replace(color, ""));
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
     fn redirected_output_stays_exact() {
         let mut output = Vec::new();
         write_line(&mut output, false, format_args!("step     1000  370.1 expr/s  loss 0.1"));
