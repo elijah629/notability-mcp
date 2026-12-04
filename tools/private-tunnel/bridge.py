@@ -4,6 +4,8 @@ import binascii
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -14,7 +16,18 @@ PRIVATE_CACHE = {"ttlMs": 0, "cacheScope": "private"}
 CHUNK_BYTES = 8 * 1024
 MAX_CHUNK_BYTES = 64 * 1024
 INLINE_BYTES = 12 * 1024
-AUTHORS = {"append_ink", "compose_document", "create_worksheet", "copy_native_note", "write_on_note"}
+AUTHORS = {"append_ink", "compose_document", "create_worksheet", "copy_native_note", "write_on_note", "move_strokes"}
+STATUS_URI = "ui://widget/notability-progress-v1.html"
+STATUS_MIME = "text/html;profile=mcp-app"
+STATUS_RESOURCE = {"uri": STATUS_URI, "name": "Notability live job progress", "mimeType": STATUS_MIME}
+STATUS_TOOLS = {"watch_job", "get_job_status"}
+STATUS_ID = re.compile(r"[0-9a-fA-F]{32}")
+STATUS_INSTRUCTIONS = (
+    "When the user asks for a live progress bar, call watch_job with the existing job ID "
+    "after starting authoring in the background. The optional status-only card polls "
+    "get_job_status. Keep get_job/get_file for the original output files; never send "
+    "the status card in place of those attachments."
+)
 FILE_INSTRUCTIONS = (
     "To deliver files in ChatGPT, use the client's file-creation or code tool to "
     "base64-decode the original bytes into separate files with the supplied names "
@@ -42,9 +55,90 @@ def error(id_, code, message):
     return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
 
 
+def status_resource(method, params):
+    if method == "resources/list":
+        return {"resources": [STATUS_RESOURCE]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if params.get("uri") != STATUS_URI:
+        return None
+    ui = {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}
+    meta = {
+        "ui": ui,
+        "openai/widgetDescription": "Live progress for an existing Notability job. This card only shows status.",
+        "openai/widgetPrefersBorder": True,
+        "openai/widgetCSP": {"connect_domains": [], "resource_domains": []},
+        "openai/ui": {"availableDisplayModes": ["inline"]},
+    }
+    # Preserve the existing optional sandbox origin configuration, without added permissions.
+    domain = os.environ.get("NOTABILITY_WIDGET_DOMAIN")
+    if domain:
+        ui["domain"] = domain
+        meta["openai/widgetDomain"] = domain
+    return {"contents": [{
+        "uri": STATUS_URI,
+        "mimeType": STATUS_MIME,
+        "text": Path(__file__).with_name("progress.html").read_text(encoding="utf-8"),
+        "_meta": meta,
+    }]}
+
+
+def status_descriptor(name):
+    watch = name == "watch_job"
+    ui = {"visibility": ["model"] if watch else ["model", "app"]}
+    meta = {"ui": ui}
+    if watch:
+        ui["resourceUri"] = STATUS_URI
+        meta["openai/outputTemplate"] = STATUS_URI
+    else:
+        meta["openai/widgetAccessible"] = True
+    return {
+        "name": name,
+        "title": "Watch Notability job" if watch else "Read Notability job status",
+        "description": (
+            "Show a live status-only progress bar for an existing Notability job when requested. "
+            "No files are returned. Once done, use get_job/get_file for the original files."
+            if watch else
+            "Poll measured progress of an existing Notability job without retrieving files. "
+            "Use this for status only, or get_job/get_file when you need the output files."
+        ),
+        "inputSchema": {
+            "type": "object", "additionalProperties": False, "required": ["id"],
+            "properties": {"id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"}},
+        },
+        "annotations": {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        },
+        "_meta": meta,
+    }
+
+
+def job_status_only(payload):
+    """Keep an allowlist; never give the status widget file data, private URLs or raw errors."""
+    view = {key: payload[key] for key in (
+        "job_id", "status", "elapsed_ms", "poll_after_seconds", "status_summary",
+    ) if key in payload}
+    progress = payload.get("progress")
+    if isinstance(progress, dict):
+        view["progress"] = {key: progress[key] for key in (
+            "phase", "completed_units", "total_units", "estimated_render_seconds_remaining",
+            "render_units_per_second", "completed_phase_ms", "display",
+        ) if key in progress}
+    result = payload.get("result")
+    if (payload.get("status") == "completed" and isinstance(result, dict)
+            and isinstance(result.get("id"), str)):
+        view["result"] = {"id": result["id"]}
+    return view
+
+
 def describe(result):
     tools = result.get("tools", [])
     result["tools"] = [tool for tool in tools if tool.get("name") != "download_link"]
+    names = {tool.get("name") for tool in result["tools"]}
+    if "get_job" in names:
+        result["tools"].extend(status_descriptor(name) for name in
+                               ("watch_job", "get_job_status") if name not in names)
     for tool in result["tools"]:
         name = tool.get("name")
         if name not in AUTHORS | {"get_job", "get_file", "get_files"}:
@@ -169,7 +263,8 @@ def main():
                                 "clientInfo": {"name": "notability-tunnel-adapter", "version": "2"}}}
             initialized = child_call(hello)["result"]
             instructions = initialized.get("instructions", "")
-            initialized["instructions"] = f"{instructions} {FILE_INSTRUCTIONS}".strip()
+            initialized["instructions"] = f"{instructions} {STATUS_INSTRUCTIONS} {FILE_INSTRUCTIONS}".strip()
+            initialized.setdefault("capabilities", {}).setdefault("resources", {})
             emit(child.stdin, {"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def read_bytes(file_id, format_):
@@ -208,11 +303,17 @@ def main():
             if method == "notifications/initialized":
                 continue
             if method in ("resources/list", "resources/templates/list", "resources/read") and "id" in req:
-                if method == "resources/read":
-                    emit(sys.stdout, error(id_, -32602, "No UI resources; use get_file for original file bytes"))
+                try:
+                    resource = status_resource(method, req.get("params") or {})
+                except OSError:
+                    emit(sys.stdout, error(id_, -32603, "Notability status card is unavailable"))
+                    continue
+                if resource is None:
+                    emit(sys.stdout, error(id_, -32602, "Unknown Notability UI resource"))
                 else:
-                    key = "resources" if method == "resources/list" else "resourceTemplates"
-                    emit(sys.stdout, response(id_, {key: [], **({"resultType": "complete", **PRIVATE_CACHE} if modern else {})}))
+                    if modern or initialized is None:
+                        resource.update(resultType="complete", **PRIVATE_CACHE)
+                    emit(sys.stdout, response(id_, resource))
                 continue
             if initialized is None:
                 if method not in ("tools/list", "tools/call", "ping") or "id" not in req:
@@ -226,6 +327,14 @@ def main():
                 continue
             params = req.get("params") or {}
             name = params.get("name")
+            is_status = method == "tools/call" and name in STATUS_TOOLS
+            if is_status:
+                args = params.get("arguments") or {}
+                job_id = args.get("id") if isinstance(args, dict) else None
+                if not isinstance(job_id, str) or not STATUS_ID.fullmatch(job_id):
+                    emit(sys.stdout, error(id_, -32602, "Provide a valid Notability job ID"))
+                    continue
+                req = {**req, "params": {**params, "name": "get_job", "arguments": {"id": job_id}}}
             is_file = method == "tools/call" and name in {"download_link", "get_file"}
             if is_file:
                 args = dict(params.get("arguments") or {})
@@ -243,6 +352,12 @@ def main():
                     describe(result)
                     if modern:
                         result.update(PRIVATE_CACHE)
+                elif is_status and (result.get("isError") or
+                                    not isinstance(result.get("structuredContent"), dict)):
+                    result = {"isError": True, "content": [{
+                        "type": "text", "text": "Could not read the status of this Notability job.",
+                    }]}
+                    reply["result"] = result
                 elif method == "tools/call" and not result.get("isError"):
                     payload = result.get("structuredContent")
                     if isinstance(payload, dict):
@@ -250,6 +365,18 @@ def main():
                             payload.setdefault("elapsed_ms", elapsed_ms)
                         if is_file:
                             payload = original_chunk(payload, limit)
+                        elif is_status:
+                            payload = job_status_only(payload)
+                            result = {"structuredContent": payload, "content": [{
+                                "type": "text",
+                                "text": payload.get("status_summary") or (
+                                    "Export finished. Use get_job/get_file for the original files."
+                                    if payload.get("status") == "completed" else result_text(payload)
+                                ),
+                            }]}
+                            if name == "watch_job":
+                                result["_meta"] = {"notabilityJobStatus": payload}
+                            reply["result"] = result
                         elif name in AUTHORS | {"get_job"}:
                             authoring_reply(payload, read_bytes)
                         elif name == "get_files":

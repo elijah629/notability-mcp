@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Notability progress</title>
+<style>
+body{font:14px system-ui,sans-serif;line-height:1.4;margin:12px;color:var(--color-text-primary,CanvasText)}
+h1{font-size:16px;margin:0 0 .6rem}
+p{margin:.4em 0}
+progress{width:100%;height:14px;accent-color:#168064}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(85px,1fr));gap:.5rem;margin:.7rem 0}
+dt{font-size:12px;opacity:.78}
+dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
+ol{margin:.7rem 0;padding-left:1.4rem}
+#help{opacity:.78;font-size:13px}
+button{font:inherit}
+</style>
+</head>
+<body>
+<h1>Notability job</h1>
+<p id="stage" role="status">Waiting for Notability…</p>
+<progress id="bar" max="100" aria-label="Handwriting progress"></progress>
+<dl>
+  <div><dt>Handwriting</dt><dd id="units">—</dd></div>
+  <div><dt>Elapsed</dt><dd id="elapsed">—</dd></div>
+  <div><dt>Render ETA</dt><dd id="eta">—</dd></div>
+  <div><dt>Throughput</dt><dd id="rate">—</dd></div>
+</dl>
+<ol id="phases" aria-label="Job stages" hidden></ol>
+<p id="help">This card shows status only. Ask in chat for the files when it finishes.</p>
+<button id="resume" type="button" hidden>Resume checking</button>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const post = value => parent.postMessage({jsonrpc:"2.0", ...value}, "*");
+const pending = new Map();
+const terminals = new Set(["completed","failed","interrupted"]);
+const phases = [
+  ["preparing","Prepare source"],
+  ["preparing_ink","Prepare selected ink"],
+  ["handwriting","Render handwriting"],
+  ["writing_note","Write Notability file"],
+  ["exporting_pdf","Export PDF"]
+];
+let serial = 1, current = null, running = false, timer, ready = false, closed = false,
+    failures = 0, bridge = "rpc", stopAt = Date.now() + 30*60*1000, dimensions;
+function rpc(method, params, timeout=10000) {
+  const id = serial++;
+  return new Promise((resolve,reject) => {
+    const timeoutId = setTimeout(()=>{pending.delete(id);reject(new Error("Timeout"));},timeout);
+    pending.set(id,{resolve,reject,timeoutId});
+    post({method,id,params});
+  });
+}
+function resize() {
+  if (!ready || closed) return;
+  const height = Math.ceil(document.body.getBoundingClientRect().height)+24;
+  const width = document.documentElement.clientWidth;
+  const next = height+":"+width;
+  if (next === dimensions) return;
+  dimensions = next;
+  post({method:"ui/notifications/size-changed",params:{height,width}});
+}
+function elapsed(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const s = Math.floor(ms/1000);
+  return s<60 ? s+"s" : Math.floor(s/60)+"m "+String(s%60).padStart(2,"0")+"s";
+}
+function render(job) {
+  const progress=job.progress||{}, display=progress.display||{};
+  const bar=$("bar"), live=job.status==="pending";
+  const done=Number.isSafeInteger(progress.completed_units) && progress.completed_units>=0;
+  const total=Number.isSafeInteger(progress.total_units) && progress.total_units>0;
+  const percent=display.percent;
+  const stage = display.label || ({completed:"Done",failed:"Failed",interrupted:"Interrupted"})[job.status] ||
+    (phases.find(([key])=>key===progress.phase)?.[1] || "Working");
+  if ($("stage").textContent !== stage) $("stage").textContent = stage;
+  bar.hidden=!live && job.status!=="completed";
+  if (Number.isFinite(percent) && percent>=0 && percent<=100) bar.value=percent;
+  else bar.removeAttribute("value");
+  $("units").textContent=done&&total ? progress.completed_units+"/"+progress.total_units+
+    (Number.isFinite(percent) ? " ("+percent+"%)" : "") : "—";
+  $("elapsed").textContent=elapsed(job.elapsed_ms);
+  const eta=progress.estimated_render_seconds_remaining, rate=progress.render_units_per_second;
+  $("eta").textContent=live && !display.finishing && Number.isFinite(eta) && eta>0 ? "≈ "+elapsed(eta*1000) : "—";
+  $("rate").textContent=Number.isFinite(rate) && rate>0 ? rate.toPrecision(2)+" units/s" : "—";
+  const stages=progress.completed_phase_ms||{}, list=$("phases");
+  list.replaceChildren();
+  for (const [key,label] of phases) {
+    const wasDone=Object.hasOwn(stages,key), isCurrent=live && key===progress.phase;
+    if (!wasDone&&!isCurrent) continue;
+    const row=document.createElement("li");
+    row.textContent=label+(isCurrent ? ": running" : ": complete");
+    list.append(row);
+  }
+  list.hidden=!list.children.length;
+  $("help").textContent=job.status==="completed" ?
+    "Export finished. Ask in chat for the original Notability file and PDF." :
+    !live ? "The export did not finish. Ask in chat to check this existing job." :
+    "Render ETA excludes writing and exporting files. Ask in chat for the files when done.";
+  $("resume").hidden=true;
+  resize();
+}
+function receive(job) {
+  if (closed || !job || !/^[a-f0-9]{32}$/i.test(job.job_id||"") ||
+      !["pending",...terminals].includes(job.status) || (current && current.job_id!==job.job_id)) return;
+  if (current && terminals.has(current.status)) return;
+  current=job;
+  render(job);
+  if (job.status==="pending" && ready && !running && timer==null) schedule(0);
+}
+function decode(result) {
+  if (result?.isError) throw new Error("Notability could not read this job");
+  return result?.structuredContent || result?.result?.structuredContent;
+}
+function schedule(ms) {
+  if (closed || document.hidden || !current || terminals.has(current.status)) return;
+  clearTimeout(timer);
+  timer=setTimeout(()=>{timer=null;void poll();}, ms);
+}
+async function readStatus(id) {
+  if (bridge==="legacy") return decode(await window.openai.callTool("get_job_status",{id}));
+  return decode(await rpc("tools/call",{name:"get_job_status",arguments:{id}}));
+}
+function pause(text) {
+  $("help").textContent=text;
+  $("resume").hidden=false;
+  resize();
+}
+async function poll() {
+  if (closed || document.hidden || running || !current || terminals.has(current.status)) return;
+  if (Date.now()>=stopAt) return pause("Live updates paused. Resume here or check the same job in chat.");
+  running=true;
+  try {
+    const job=await readStatus(current.job_id);
+    if (closed) return;
+    if (!job || job.job_id!==current.job_id || !["pending",...terminals].includes(job.status)) throw new Error("Unrecognized job");
+    receive(job);
+    failures=0;
+    const delay=Number(job.poll_after_seconds);
+    schedule(1000*(Number.isFinite(delay)&&delay>0 ? Math.max(2, delay) : 2));
+  } catch (_) {
+    if (closed) return;
+    failures++;
+    if (failures>=3) pause("Could not refresh progress. Resume here or check the same job in chat.");
+    else schedule(2000*failures);
+  } finally {
+    running=false;
+  }
+}
+function receiveResult(result) {
+  receive(result?._meta?.notabilityJobStatus || result?.structuredContent);
+}
+window.addEventListener("message",event=>{
+  if (event.source!==parent || event.data?.jsonrpc!=="2.0") return;
+  const msg=event.data;
+  if (pending.has(msg.id) && !msg.method) {
+    const item=pending.get(msg.id);
+    pending.delete(msg.id);
+    clearTimeout(item.timeoutId);
+    if (msg.error) item.reject(new Error("Host request failed"));
+    else item.resolve(msg.result);
+  } else if (msg.method==="ui/notifications/tool-result") {
+    receiveResult(msg.params);
+  } else if (msg.method==="ui/resource-teardown" && msg.id!=null) {
+    closed=true; clearTimeout(timer);
+    for (const item of pending.values()) {clearTimeout(item.timeoutId);item.reject(new Error("Closed"));}
+    pending.clear();
+    post({id:msg.id,result:{}});
+  }
+});
+window.addEventListener("openai:set_globals",event=>{
+  const globals=event.detail?.globals;
+  receive(globals?.toolResponseMetadata?.notabilityJobStatus || globals?.toolOutput);
+});
+document.addEventListener("visibilitychange",()=>{
+  if (document.hidden) {clearTimeout(timer);timer=null;}
+  else if (ready&&!running&&failures<3) schedule(0);
+});
+$("resume").addEventListener("click",()=>{
+  failures=0;stopAt=Date.now()+30*60*1000;
+  $("resume").hidden=true;
+  schedule(0);
+});
+receive(window.openai?.toolResponseMetadata?.notabilityJobStatus || window.openai?.toolOutput);
+rpc("ui/initialize",{appInfo:{name:"Notability Job Progress",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"},3000)
+  .then(()=>{
+    if (closed) return;
+    ready=true;
+    post({method:"ui/notifications/initialized"});
+    schedule(0);
+    resize();
+    if (typeof ResizeObserver==="function") new ResizeObserver(resize).observe(document.body);
+  }).catch(()=>{
+    if (closed) return;
+    if (typeof window.openai?.callTool==="function") {
+      bridge="legacy";ready=true;schedule(0);resize();
+    } else {
+      $("help").textContent="This client could not start live updates. Ask in chat to check the existing job.";
+    }
+  });
+</script>
+</body>
+</html>

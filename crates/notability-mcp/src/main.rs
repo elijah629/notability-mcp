@@ -6,6 +6,8 @@ mod upload;
 mod jobs;
 mod warmup;
 mod native;
+mod layout;
+mod ink_move;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -397,6 +399,18 @@ impl Server {
         self.run(true, move |config| downloads.with_links(config, native::write(config, input, None)?)).await
     }
 
+    #[tool(description = "Move selected native pen strokes to fix spacing or alignment without regenerating ink. Pick native_curve_index from inspect_ink, group strokes together, and give a page-local delta. Returns a new editable copy and PDF; the input export is unchanged.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn move_strokes(&self, Parameters(input): Parameters<ink_move::MoveInk>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let downloads = self.downloads.clone();
+        self.run(true, move |config| downloads.with_links(config, ink_move::translate(config, input)?)).await
+    }
+
+    #[tool(description = "Read the measured ink bounds, native curve ranges, and possible overlaps on a generated worksheet. Use inspect_ink for the exact strokes and move_strokes to fix a group without rerendering.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn inspect_layout(&self, Parameters(input): Parameters<ink_move::InspectLayout>) -> Result<CallToolResult, ErrorData> {
+        self.run(false, move |config| ink_move::inspect_layout(config, input)).await
+    }
+
     #[tool(description = "Append editable ink to a compatible legacy Notability file. Save a new native copy and keep the original.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn append_ink(&self, Parameters(input): Parameters<AppendInk>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
@@ -413,7 +427,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. For native worksheets use inspect_ink for page coordinates and selected stroke IDs, copy_native_note for a native duplicate, or write_on_note to apply ink to a separate native copy without flattening the original. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. If startup warmup blocks authoring, check model_status instead of submitting a duplicate. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. For native worksheets use inspect_ink for page coordinates and write_on_note for a separate editable copy. Group a signed coefficient or short expression in one handwriting object rather than generating each character separately. Give each group a nonoverlapping cell. Check inspect_layout before delivering, and use move_strokes for positioning-only fixes without regeneration. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. If startup warmup blocks authoring, check model_status instead of submitting a duplicate. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 

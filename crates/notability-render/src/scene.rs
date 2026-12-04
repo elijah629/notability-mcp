@@ -49,6 +49,9 @@ pub struct Background {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Mark {
     Ink {
+        /// Raw curve ordinal in the top-level legacy SpatialHash, if present.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        native_curve_index: Option<usize>,
         start: Point,
         segments: Vec<Segment>,
         width: f64,

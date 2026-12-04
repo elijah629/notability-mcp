@@ -1,5 +1,5 @@
 //! Page-local inspection and non-destructive native worksheet editing.
-use crate::{config::Config, jobs::Progress, library};
+use crate::{config::Config, jobs::Progress, layout, library};
 use anyhow::{Context, Result, ensure};
 use notability_note::{Stroke, handwriting_seed::Seeds};
 use schemars::JsonSchema;
@@ -77,8 +77,14 @@ pub enum Overlay {
         highlighter: bool,
     },
     HandwrittenLatex {
-        /// Page-local top-left origin for DiffMath handwriting.
-        at: Point,
+        /// Page-local origin. Supply either at or cell.
+        at: Option<Point>,
+        /// Optional page-local [x,y,width,height] cell for fitting existing ink.
+        cell: Option<[f32; 4]>,
+        /// Cell padding and alignment, used only with cell.
+        fit: Option<layout::FitOptions>,
+        /// Remove isolated tiny dots from plain integer ink. Defaults to true.
+        clean_specks: Option<bool>,
         latex: String,
         /// Scales the ink in native page points. Defaults to 18.
         size: Option<f32>,
@@ -88,8 +94,12 @@ pub enum Overlay {
         style: Option<String>,
     },
     Handwriting {
-        /// Page-local top-left origin for Scrawler handwriting.
-        at: Point,
+        /// Page-local origin. Supply either at or cell.
+        at: Option<Point>,
+        /// Optional page-local [x,y,width,height] cell for fitting existing ink.
+        cell: Option<[f32; 4]>,
+        /// Cell padding and alignment, used only with cell.
+        fit: Option<layout::FitOptions>,
         text: String,
         size: Option<f32>,
         width: Option<f32>,
@@ -368,7 +378,7 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
         input.title,
         "(Edited Copy)",
     )?;
-    notability_note::validate_native_ink(&path)?;
+    let first_new_curve = notability_note::validate_native_ink(&path)?;
     let scratch = tempfile::tempdir()?;
     let sizes = notability_render::note_page_sizes(&path, scratch.path())?;
     let mut strokes = Vec::new();
@@ -376,6 +386,10 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
     let mut sequence = 0;
     let mut random = None;
     let mut copied_paths = 0;
+    let mut specks_removed = 0;
+    let mut labeled_bounds = Vec::with_capacity(total);
+    let mut object_layout = Vec::with_capacity(total);
+    let mut page_indices = BTreeMap::<usize, usize>::new();
     if let Some(p) = progress {
         p.phase(if total > 0 {
             "handwriting"
@@ -388,6 +402,9 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
         let &size = sizes.get(i).context("Target page is outside the note")?;
         let y_offset = sizes[..i].iter().map(|s| s[1]).sum::<f64>();
         for object in p.objects {
+            let object_index = page_indices.entry(p.page).or_default();
+            *object_index += 1;
+            let object_index = *object_index;
             match object {
                 Overlay::Stroke {
                     points,
@@ -443,32 +460,77 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
                     }
                 }
                 mark => {
-                    let (raw, at, text, scale, width, color, seed, style) = match mark {
-                        Overlay::HandwrittenLatex {
-                            at,
-                            latex,
-                            size,
-                            width,
-                            color,
-                            seed,
-                            style,
-                        } => (true, at, latex, size, width, color, seed, style),
-                        Overlay::Handwriting {
-                            at,
-                            text,
-                            size,
-                            width,
-                            color,
-                            seed,
-                            style,
-                        } => (false, at, text, size, width, color, seed, style),
-                        _ => unreachable!(),
-                    };
+                    let (raw, at, cell, fit, clean_specks, text, scale, width, color, seed, style) =
+                        match mark {
+                            Overlay::HandwrittenLatex {
+                                at,
+                                cell,
+                                fit,
+                                clean_specks,
+                                latex,
+                                size,
+                                width,
+                                color,
+                                seed,
+                                style,
+                            } => (
+                                true,
+                                at,
+                                cell,
+                                fit,
+                                clean_specks.unwrap_or(true),
+                                latex,
+                                size,
+                                width,
+                                color,
+                                seed,
+                                style,
+                            ),
+                            Overlay::Handwriting {
+                                at,
+                                cell,
+                                fit,
+                                text,
+                                size,
+                                width,
+                                color,
+                                seed,
+                                style,
+                            } => (
+                                false, at, cell, fit, false, text, size, width, color, seed, style,
+                            ),
+                            _ => unreachable!(),
+                        };
                     let scale = scale.unwrap_or(18.0);
                     ensure!(
                         scale.is_finite() && (0.1..=300.0).contains(&scale),
                         "Handwriting size must be 0.1 to 300 points"
                     );
+                    ensure!(
+                        at.is_some() != cell.is_some(),
+                        "Provide exactly one of at or cell"
+                    );
+                    ensure!(
+                        cell.is_some() || fit.is_none(),
+                        "Fit options require a cell"
+                    );
+                    let width = width.unwrap_or(0.92);
+                    ensure!(
+                        width.is_finite() && (0.05..=100.0).contains(&width),
+                        "Stroke width must be 0.05 to 100 points"
+                    );
+                    if let Some([x, y, w, h]) = cell {
+                        ensure!(
+                            [x, y, w, h].iter().all(|v| v.is_finite())
+                                && x >= 0.0
+                                && y >= 0.0
+                                && w > 0.0
+                                && h > 0.0
+                                && f64::from(x) + f64::from(w) <= size[0] + 0.001
+                                && f64::from(y) + f64::from(h) <= size[1] + 0.001,
+                            "Handwriting cell must be within the target page"
+                        );
+                    }
                     let base = match (seed, random) {
                         (Some(seed), _) | (None, Some(seed)) => seed,
                         (None, None) => {
@@ -477,30 +539,64 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
                             seed
                         }
                     };
-                    let generated = config.handwriting.generate(
+                    let mut generated = config.handwriting.generate(
                         &text,
                         raw,
                         style.as_deref(),
                         Seeds::new(base).for_object(sequence),
                     )?;
                     sequence += 1;
-                    for pts in generated {
-                        let points = pts
-                            .into_iter()
-                            .map(|[x, y]| [at[0] + x * scale, at[1] + y * scale])
-                            .collect();
+                    for [x, y] in generated.iter_mut().flatten() {
+                        *x *= scale;
+                        *y *= scale;
+                    }
+                    let fit_scale = if let Some(cell) = cell {
+                        let mut options = fit.unwrap_or_default();
+                        ensure!(
+                            options.padding.is_finite() && options.padding >= 0.0,
+                            "Padding must be finite and nonnegative"
+                        );
+                        options.padding = options.padding.max(width * 0.5);
+                        layout::fit_to_cell(&mut generated, cell, options)?.scale
+                    } else {
+                        let [ax, ay] = at.context("Handwriting origin is required")?;
+                        for [x, y] in generated.iter_mut().flatten() {
+                            *x += ax;
+                            *y += ay;
+                        }
+                        1.0
+                    };
+                    let removed = if raw && clean_specks {
+                        layout::remove_math_specks(&text, &mut generated)
+                    } else {
+                        0
+                    };
+                    specks_removed += removed;
+                    let bounds = layout::measure(&generated)?;
+                    labeled_bounds.push(layout::LabeledBounds {
+                        page: p.page,
+                        object_index,
+                        bounds,
+                    });
+                    let first_curve = first_new_curve + strokes.len();
+                    for points in generated {
                         new_stroke(
                             &mut strokes,
                             &mut points_used,
                             points,
                             size,
                             y_offset,
-                            width.unwrap_or(0.92),
+                            width,
                             color,
                             false,
                             false,
                         )?;
                     }
+                    object_layout.push(json!({
+                        "page":p.page, "object_index":object_index, "bounds":bounds,
+                        "fit_scale":fit_scale, "specks_removed":removed,
+                        "first_curve":first_curve, "end_curve_exclusive":first_new_curve + strokes.len(),
+                    }));
                     if let Some(p) = progress {
                         p.tick();
                     }
@@ -508,6 +604,15 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
             }
         }
     }
+    let overlap_report = layout::overlaps(&labeled_bounds, 12)?;
+    let layout_report = json!({
+        "bounds_coordinates":"page-local [min_x,min_y,max_x,max_y], excluding pen width",
+        "object_index_base":1,
+        "curve_index_base":0,
+        "objects":object_layout,
+        "overlaps":overlap_report,
+        "specks_removed":specks_removed,
+    });
     if let Some(p) = progress {
         p.phase("writing_note");
     }
@@ -517,12 +622,17 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
             p.phase("exporting_pdf");
         }
         library::preview(stage)?;
+        fs::write(
+            stage.join("layout.json"),
+            serde_json::to_vec(&layout_report)?,
+        )?;
         fs::write(stage.join("title.txt"), &title)?;
         Ok(())
     })?;
     Ok(
         json!({"id":id,"title":title,"source":input.id,"source_mode":"native_ink_copy",
         "appended_strokes":strokes.len(),"copied_strokes":copied_paths,
+        "specks_removed":specks_removed,"layout_recorded":true,"overlaps":overlap_report,
         "copied_stroke_fidelity":"Geometry, curve controls, color, width and highlighter; pressure/opacity variation is not copied.",
         "files":library::available(config,&id)}),
     )

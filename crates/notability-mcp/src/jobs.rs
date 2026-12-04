@@ -8,6 +8,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -45,6 +46,11 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 struct Timing {
     phase: &'static str,
     phase_start: Instant,
@@ -52,6 +58,8 @@ struct Timing {
     completed: usize,
     first_completed: Option<Instant>,
     remaining_seconds: Option<u64>,
+    render_units_per_second: Option<f64>,
+    estimate_at_ms: Option<u64>,
 }
 
 pub struct Progress {
@@ -59,6 +67,7 @@ pub struct Progress {
     boot: String,
     dir: PathBuf,
     start_ms: u64,
+    start_monotonic_ms: u64,
     total: usize,
     timing: RefCell<Timing>,
 }
@@ -66,7 +75,9 @@ pub struct Progress {
 impl Progress {
     pub fn start(config: &Config, boot: &str, total: usize) -> Result<Self> {
         let start_ms = unix_ms();
+        let start_monotonic_ms = monotonic_ms();
         let initial = json!({"status":"pending","boot":boot,"started_at_ms":start_ms,
+            "start_monotonic_ms":start_monotonic_ms,
             "progress":{"phase":"preparing","completed_units":0,"total_units":total}});
         let id = library::artifact(config, |stage| publish(stage, &initial, true))?;
         Ok(Self {
@@ -74,6 +85,7 @@ impl Progress {
             id,
             boot: boot.to_owned(),
             start_ms,
+            start_monotonic_ms,
             total,
             timing: RefCell::new(Timing {
                 phase: "preparing",
@@ -82,6 +94,8 @@ impl Progress {
                 completed: 0,
                 first_completed: None,
                 remaining_seconds: None,
+                render_units_per_second: None,
+                estimate_at_ms: None,
             }),
         })
     }
@@ -99,6 +113,7 @@ impl Progress {
         t.phase = phase;
         t.phase_start = Instant::now();
         t.remaining_seconds = None;
+        t.estimate_at_ms = None;
         drop(t);
         self.snapshot();
     }
@@ -110,21 +125,27 @@ impl Progress {
             t.first_completed = Some(Instant::now());
         }
         // Wait for two warm units; omit the cold-start unit from the average.
-        t.remaining_seconds = t
+        t.render_units_per_second = t
             .first_completed
-            .filter(|_| n >= 3 && n < self.total)
-            .map(|first| {
-                (first.elapsed().as_secs_f64() * (self.total - n) as f64 / (n - 1) as f64).ceil()
-                    as u64
-            });
+            .filter(|_| n >= 3)
+            .map(|first| first.elapsed().as_secs_f64())
+            .filter(|elapsed| *elapsed > 0.0)
+            .map(|elapsed| (n - 1) as f64 / elapsed);
+        t.remaining_seconds = t
+            .render_units_per_second
+            .filter(|_| n < self.total)
+            .map(|rate| ((self.total - n) as f64 / rate).ceil() as u64);
+        t.estimate_at_ms = t.remaining_seconds.map(|_| monotonic_ms());
         drop(t);
         self.snapshot();
     }
     fn state(&self) -> Value {
         let t = self.timing.borrow();
         json!({"status":"pending","boot":self.boot,"started_at_ms":self.start_ms,
+            "start_monotonic_ms":self.start_monotonic_ms,"estimate_at_ms":t.estimate_at_ms,
             "progress":{"phase":t.phase,"completed_units":t.completed,"total_units":self.total,
             "estimated_render_seconds_remaining":t.remaining_seconds,
+            "render_units_per_second":t.render_units_per_second,
             "completed_phase_ms":t.phase_ms}})
     }
     fn snapshot(&self) {
@@ -140,10 +161,20 @@ impl Progress {
         } else {
             "failed"
         };
-        self.phase(terminal);
+        // Publish the terminal phase and its result together, never as a pending job.
+        {
+            let mut t = self.timing.borrow_mut();
+            let previous = t.phase;
+            let elapsed = t.phase_start.elapsed().as_millis() as u64;
+            *t.phase_ms.entry(previous).or_default() += elapsed;
+            t.phase = terminal;
+            t.remaining_seconds = None;
+            t.estimate_at_ms = None;
+        }
         let mut value = self.state();
         value["status"] = json!(terminal);
         value["finished_at_ms"] = json!(unix_ms());
+        value["elapsed_ms"] = json!(monotonic_ms().saturating_sub(self.start_monotonic_ms));
         match result {
             Ok(result) => value["result"] = result,
             Err(error) => {
@@ -166,21 +197,108 @@ fn external(mut value: Value, id: &str, boot: &str) -> Value {
             value["poll_after_seconds"] = json!(POLL_SECONDS);
         }
     }
-    if let Some(start) = value["started_at_ms"].as_u64() {
-        if value["status"] != "interrupted" {
-            value["elapsed_ms"] = json!(
-                value["finished_at_ms"]
-                    .as_u64()
-                    .unwrap_or_else(unix_ms)
-                    .saturating_sub(start)
-            );
+    if value["status"] == "pending" {
+        if let Some(start) = value["start_monotonic_ms"].as_u64() {
+            value["elapsed_ms"] = json!(monotonic_ms().saturating_sub(start));
+        }
+        if let (Some(remaining), Some(at)) = (
+            value["progress"]["estimated_render_seconds_remaining"].as_u64(),
+            value["estimate_at_ms"].as_u64(),
+        ) {
+            let remaining = remaining.saturating_sub(monotonic_ms().saturating_sub(at) / 1000);
+            // If a slow item overruns the estimate, stop showing it rather than showing 0s.
+            value["progress"]["estimated_render_seconds_remaining"] =
+                json!((remaining > 0).then_some(remaining));
         }
     }
-    if let Some(obj) = value.as_object_mut() {
-        obj.remove("boot");
+    if value["status"] != "interrupted"
+        && value["elapsed_ms"].is_null()
+        && let Some(start) = value["started_at_ms"].as_u64()
+    {
+        // Legacy job records have wall-clock stamps only.
+        value["elapsed_ms"] = json!(
+            value["finished_at_ms"]
+                .as_u64()
+                .unwrap_or_else(unix_ms)
+                .saturating_sub(start)
+        );
     }
+    if let Some(obj) = value.as_object_mut() {
+        for private in ["boot", "start_monotonic_ms", "estimate_at_ms"] {
+            obj.remove(private);
+        }
+    }
+    summarize(&mut value);
     value["job_id"] = json!(id);
     value
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn summarize(value: &mut Value) {
+    let status = value["status"].as_str().unwrap_or_default();
+    let phase = value["progress"]["phase"].as_str().unwrap_or_default();
+    let completed = value["progress"]["completed_units"].as_u64().unwrap_or(0);
+    let total = value["progress"]["total_units"].as_u64().unwrap_or(0);
+    let terminal = matches!(status, "completed" | "failed" | "interrupted");
+    let finishing = !terminal
+        && (matches!(phase, "writing_note" | "exporting_pdf") || (total > 0 && completed >= total));
+    // Percent measures the rendered handwriting units, not end-to-end job time.
+    // When finalizing, show the actual stage instead of implying a near-zero ETA.
+    let percent = if status == "completed" {
+        Some(100)
+    } else if !terminal && !finishing && phase == "handwriting" && total > 0 {
+        Some(completed.saturating_mul(100) / total)
+    } else {
+        None
+    };
+    let label = match (status, phase) {
+        ("completed", _) => "Done",
+        ("failed", _) => "Failed",
+        ("interrupted", _) => "Interrupted",
+        (_, "writing_note") => "Writing the Notability file",
+        (_, "exporting_pdf") => "Exporting the PDF",
+        (_, "handwriting") if finishing => "Finishing handwriting",
+        (_, "handwriting") => "Rendering handwriting",
+        _ => "Preparing",
+    };
+    let bar = percent.map(|p| {
+        let filled = (p / 10) as usize;
+        format!("[{}{}]", "█".repeat(filled), "░".repeat(10 - filled))
+    });
+    let mut parts = vec![label.to_owned()];
+    if let (Some(p), Some(bar)) = (percent, &bar) {
+        let units = if !terminal && total > 0 {
+            format!(" ({completed}/{total} handwriting units)")
+        } else {
+            String::new()
+        };
+        parts.push(format!("{bar} {p}%{units}"));
+    }
+    if let Some(elapsed) = value["elapsed_ms"].as_u64() {
+        parts.push(format!("{} elapsed", duration(elapsed / 1000)));
+    }
+    if !terminal
+        && !finishing
+        && let Some(eta) = value["progress"]["estimated_render_seconds_remaining"].as_u64()
+    {
+        parts.push(format!("about {} of handwriting left", duration(eta)));
+    }
+    let display = json!({
+        "label": label,
+        "mode": if terminal { "terminal" } else if percent.is_some() { "determinate" } else { "indeterminate" },
+        "finishing": finishing,
+        "percent": percent,
+        "bar": bar,
+    });
+    value["progress"]["display"] = display;
+    value["status_summary"] = json!(parts.join(" · "));
 }
 
 pub fn get(config: &Config, id: &str, boot: &str) -> Result<Value> {
@@ -204,6 +322,65 @@ mod tests {
         assert_eq!(result["poll_after_seconds"], POLL_SECONDS);
         assert!(result.get("boot").is_none());
     }
+    #[test]
+    fn displays_actual_rendering_and_does_not_claim_done_while_exporting() {
+        let progress = json!({
+            "status": "pending",
+            "boot": "now",
+            "elapsed_ms": 67_000,
+            "progress": {
+                "phase": "handwriting",
+                "completed_units": 3,
+                "total_units": 7,
+                "estimated_render_seconds_remaining": 20,
+            }
+        });
+        let rendering = external(progress.clone(), "one", "now");
+        assert_eq!(rendering["progress"]["display"]["percent"], 42);
+        assert_eq!(rendering["progress"]["display"]["mode"], "determinate");
+        assert_eq!(rendering["progress"]["display"]["bar"], "[████░░░░░░]");
+        let summary = rendering["status_summary"].as_str().unwrap();
+        assert!(summary.contains("1m 07s elapsed"));
+        assert!(summary.contains("about 20s of handwriting left"));
+
+        let mut finishing = progress;
+        finishing["progress"]["phase"] = json!("exporting_pdf");
+        finishing["progress"]["completed_units"] = json!(7);
+        let finishing = external(finishing, "one", "now");
+        assert_eq!(finishing["status"], "pending");
+        assert_eq!(finishing["progress"]["display"]["mode"], "indeterminate");
+        assert_eq!(finishing["progress"]["display"]["finishing"], true);
+        assert!(finishing["progress"]["display"]["percent"].is_null());
+        assert_eq!(
+            finishing["status_summary"],
+            "Exporting the PDF · 1m 07s elapsed"
+        );
+    }
+
+    #[test]
+    fn shows_progress_only_when_supported_by_actual_units() {
+        let pending = external(
+            json!({
+                "status":"pending", "boot":"now", "start_monotonic_ms":monotonic_ms(),
+                "started_at_ms":1, "progress":{"phase":"preparing","total_units":0}
+            }),
+            "one",
+            "now",
+        );
+        assert!(pending["elapsed_ms"].as_u64().unwrap() < unix_ms().saturating_sub(1));
+        assert!(pending.get("start_monotonic_ms").is_none());
+        assert_eq!(pending["progress"]["display"]["mode"], "indeterminate");
+        assert!(pending["progress"]["display"]["percent"].is_null());
+        let closed = external(
+            json!({"status":"completed","elapsed_ms":5_000}),
+            "one",
+            "now",
+        );
+        assert_eq!(closed["progress"]["display"]["percent"], 100);
+        assert_eq!(closed["progress"]["display"]["mode"], "terminal");
+        assert_eq!(closed["elapsed_ms"], 5_000);
+    }
+
     #[test]
     fn finished_elapsed_is_fixed_and_stale_jobs_interrupt() {
         let result = external(

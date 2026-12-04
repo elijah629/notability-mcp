@@ -294,6 +294,7 @@ fn stroke(payload: Table<'_>) -> Result<(usize, Vec<Mark>)> {
         shape
             .into_iter()
             .map(|(start, segments)| Mark::Ink {
+                native_curve_index: None,
                 start,
                 segments,
                 width,
@@ -381,6 +382,7 @@ fn shape(payload: Table<'_>) -> Result<(usize, Mark)> {
     Ok((
         page,
         Mark::Ink {
+            native_curve_index: None,
             start: transform(start),
             segments,
             width,

@@ -80,7 +80,16 @@ fn count(objects: &[Value], spatial: &Dictionary, key: &str) -> Result<usize> {
         .try_into()?)
 }
 
-fn edit_session(bytes: &[u8], addition: &Ink, title: Option<&str>) -> Result<Vec<u8>> {
+enum InkChange<'a> {
+    Append(&'a Ink),
+    Move(&'a [(usize, f32, f32)]),
+}
+
+fn edit_session(
+    bytes: &[u8],
+    change: InkChange<'_>,
+    title: Option<&str>,
+) -> Result<(Vec<u8>, usize)> {
     let mut archive = Value::from_reader(Cursor::new(bytes))?;
     let root = archive
         .as_dictionary_mut()
@@ -102,58 +111,83 @@ fn edit_session(bytes: &[u8], addition: &Ink, title: Option<&str>) -> Result<Vec
     let mut spatial = dictionary(&objects[spatial_id])?.clone();
     let curves = count(objects, &spatial, "numcurves")?;
     let points = count(objects, &spatial, "numpoints")?;
-    let anchors = count(objects, &spatial, "numfractionalwidths")?;
-    let options = vec![0; addition.styles.len() * 8];
-    for (key, append, count, stride) in [
-        ("curvesnumpoints", &addition.lengths, curves, 4),
-        ("curvespoints", &addition.points, points, 8),
-        ("curveswidth", &addition.widths, curves, 4),
-        ("curvescolors", &addition.colors, curves, 4),
-        ("curvesstyles", &addition.styles, curves, 1),
-        ("curveUUIDs", &addition.uuids, curves, 16),
-        ("options", &options, curves, 8),
-        (
-            "curvesfractionalwidths",
-            &addition.widths_by_anchor,
-            anchors,
-            4,
-        ),
-        ("curvesforces", &addition.widths_by_anchor, anchors, 4),
-        ("curvesazimuthunitvector", &addition.azimuths, anchors, 8),
-        ("curvesaltitudeangles", &addition.altitude, anchors, 4),
-    ] {
-        let value = spatial.get(key).context("Missing curve data")?;
-        let indirect = value.as_uid().is_some();
-        let value = if indirect {
-            &objects[object(objects, Some(value))?]
-        } else {
-            value
-        };
-        let mut data = value.as_data().context("Unsupported curve data")?.to_vec();
-        ensure!(
-            count.checked_mul(stride) == Some(data.len()),
-            "Incompatible curve layout for {key}"
-        );
-        data.extend_from_slice(append);
-        let value = Value::Data(data);
-        replace(objects, &mut spatial, key, value, indirect);
-    }
-    for (key, updated) in [
-        ("numcurves", curves + addition.styles.len()),
-        ("numpoints", points + addition.points.len() / 8),
-        (
-            "numfractionalwidths",
-            anchors + addition.widths_by_anchor.len() / 4,
-        ),
-    ] {
-        let indirect = spatial.get(key).and_then(Value::as_uid).is_some();
-        replace(
-            objects,
-            &mut spatial,
-            key,
-            Value::Integer((updated as u64).into()),
-            indirect,
-        );
+    match change {
+        InkChange::Move(moves) => {
+            let counts = curve_bytes(objects, &spatial, "curvesnumpoints")?.0;
+            ensure!(
+                curves.checked_mul(4) == Some(counts.len()),
+                "Incompatible curve length column"
+            );
+            let (data, indirect) = curve_bytes(objects, &spatial, "curvespoints")?;
+            ensure!(
+                points.checked_mul(8) == Some(data.len()),
+                "Incompatible curve point column"
+            );
+            let mut moved = data.to_vec();
+            relocate_points(counts, &mut moved, moves)?;
+            replace(
+                objects,
+                &mut spatial,
+                "curvespoints",
+                Value::Data(moved),
+                indirect,
+            );
+        }
+        InkChange::Append(addition) => {
+            let anchors = count(objects, &spatial, "numfractionalwidths")?;
+            let options = vec![0; addition.styles.len() * 8];
+            for (key, append, count, stride) in [
+                ("curvesnumpoints", &addition.lengths, curves, 4),
+                ("curvespoints", &addition.points, points, 8),
+                ("curveswidth", &addition.widths, curves, 4),
+                ("curvescolors", &addition.colors, curves, 4),
+                ("curvesstyles", &addition.styles, curves, 1),
+                ("curveUUIDs", &addition.uuids, curves, 16),
+                ("options", &options, curves, 8),
+                (
+                    "curvesfractionalwidths",
+                    &addition.widths_by_anchor,
+                    anchors,
+                    4,
+                ),
+                ("curvesforces", &addition.widths_by_anchor, anchors, 4),
+                ("curvesazimuthunitvector", &addition.azimuths, anchors, 8),
+                ("curvesaltitudeangles", &addition.altitude, anchors, 4),
+            ] {
+                let value = spatial.get(key).context("Missing curve data")?;
+                let indirect = value.as_uid().is_some();
+                let value = if indirect {
+                    &objects[object(objects, Some(value))?]
+                } else {
+                    value
+                };
+                let mut data = value.as_data().context("Unsupported curve data")?.to_vec();
+                ensure!(
+                    count.checked_mul(stride) == Some(data.len()),
+                    "Incompatible curve layout for {key}"
+                );
+                data.extend_from_slice(append);
+                let value = Value::Data(data);
+                replace(objects, &mut spatial, key, value, indirect);
+            }
+            for (key, updated) in [
+                ("numcurves", curves + addition.styles.len()),
+                ("numpoints", points + addition.points.len() / 8),
+                (
+                    "numfractionalwidths",
+                    anchors + addition.widths_by_anchor.len() / 4,
+                ),
+            ] {
+                let indirect = spatial.get(key).and_then(Value::as_uid).is_some();
+                replace(
+                    objects,
+                    &mut spatial,
+                    key,
+                    Value::Integer((updated as u64).into()),
+                    indirect,
+                );
+            }
+        }
     }
     objects[spatial_id] = Value::Dictionary(spatial);
     if let Some(title) = title {
@@ -162,7 +196,76 @@ fn edit_session(bytes: &[u8], addition: &Ink, title: Option<&str>) -> Result<Vec
     }
     let mut encoded = Vec::new();
     archive.to_writer_binary(&mut encoded)?;
-    Ok(encoded)
+    Ok((encoded, curves))
+}
+
+fn curve_bytes<'a>(
+    objects: &'a [Value],
+    spatial: &'a Dictionary,
+    key: &str,
+) -> Result<(&'a [u8], bool)> {
+    let value = spatial.get(key).context("Missing curve data")?;
+    let indirect = value.as_uid().is_some();
+    let value = if indirect {
+        &objects[object(objects, Some(value))?]
+    } else {
+        value
+    };
+    Ok((value.as_data().context("Unsupported curve data")?, indirect))
+}
+
+fn relocate_points(counts: &[u8], points: &mut [u8], moves: &[(usize, f32, f32)]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    ensure!(
+        counts.len().is_multiple_of(4) && points.len().is_multiple_of(8),
+        "Invalid raw curve columns"
+    );
+    ensure!(
+        (1..=4096).contains(&moves.len()),
+        "Provide 1 to 4096 stroke moves"
+    );
+    let mut by_index = BTreeMap::new();
+    for &(index, dx, dy) in moves {
+        ensure!(
+            index < counts.len() / 4,
+            "Raw stroke index {index} is out of range"
+        );
+        check_points(&[[dx, dy]])?;
+        ensure!(
+            by_index.insert(index, (dx, dy)).is_none(),
+            "Duplicate raw stroke index {index}"
+        );
+    }
+
+    let mut offset = 0usize;
+    for (index, length) in counts.chunks_exact(4).enumerate() {
+        let len = usize::try_from(u32::from_le_bytes(length.try_into()?))?;
+        let end = len
+            .checked_mul(8)
+            .and_then(|bytes| offset.checked_add(bytes))
+            .context("Raw point column is too large")?;
+        ensure!(end <= points.len(), "Raw curve lengths exceed point column");
+        if let Some(&(dx, dy)) = by_index.get(&index) {
+            ensure!(
+                len > 0 && (len - 1).is_multiple_of(3),
+                "Unsupported raw curve {index}"
+            );
+            for point in points[offset..end].chunks_exact_mut(8) {
+                let x = f32::from_le_bytes(point[..4].try_into()?) + dx;
+                let y = f32::from_le_bytes(point[4..].try_into()?) + dy;
+                check_points(&[[x, y]])?;
+                point[..4].copy_from_slice(&x.to_le_bytes());
+                point[4..].copy_from_slice(&y.to_le_bytes());
+            }
+        }
+        offset = end;
+    }
+    ensure!(
+        offset == points.len(),
+        "Raw curve lengths do not match point column"
+    );
+    Ok(())
 }
 
 fn replace(
@@ -339,7 +442,7 @@ fn make_ink(strokes: &[Stroke], max_strokes: usize, max_points: usize) -> Result
 /// Append editable strokes in document coordinates, keeping note identity unchanged.
 pub fn append_ink(input: &Path, output: &Path, strokes: &[Stroke]) -> Result<()> {
     let ink = make_ink(strokes, 256, 20_000)?;
-    repack(input, output, None, Some(&ink))
+    repack(input, output, None, Some(InkChange::Append(&ink)))
 }
 
 /// Make a separate legacy copy with fresh identity; supported modern bundles are
@@ -351,7 +454,19 @@ pub fn copy_native(input: &Path, output: &Path, title: &str) -> Result<()> {
 /// Append editable strokes to a separately identified legacy copy.
 pub fn append_ink_copy(input: &Path, output: &Path, strokes: &[Stroke], title: &str) -> Result<()> {
     let ink = make_ink(strokes, 4096, 150_000)?;
-    repack(input, output, Some(title), Some(&ink))
+    repack(input, output, Some(title), Some(InkChange::Append(&ink)))
+}
+
+/// Move selected zero-based archive curve indices by native document-coordinate
+/// deltas on a new legacy note. Unlike a render/rewrite, this preserves the
+/// selected curves’ IDs, pressure, style, and all untouched point columns.
+pub fn move_ink_copy(
+    input: &Path,
+    output: &Path,
+    moves: &[(usize, f32, f32)],
+    title: &str,
+) -> Result<()> {
+    repack(input, output, Some(title), Some(InkChange::Move(moves)))
 }
 
 fn read_metadata(archive: &mut ZipArchive<File>, index: usize) -> Result<Vec<u8>> {
@@ -428,7 +543,7 @@ fn open_native(input: &Path, separate: bool) -> Result<(ZipArchive<File>, Invent
 }
 
 /// Reject unsupported native layouts before doing expensive handwriting work.
-pub fn validate_native_ink(input: &Path) -> Result<()> {
+pub fn validate_native_ink(input: &Path) -> Result<usize> {
     let (mut original, found) = open_native(input, true)?;
     ensure!(
         found.modern.is_none(),
@@ -440,16 +555,21 @@ pub fn validate_native_ink(input: &Path) -> Result<()> {
     let metadata = found
         .metadata
         .context("No supported note identity record; cannot safely duplicate this note")?;
-    edit_session(
+    let (_, curves) = edit_session(
         &read_metadata(&mut original, session)?,
-        &Ink::default(),
+        InkChange::Append(&Ink::default()),
         Some("Validation"),
     )?;
     reidentify_metadata(&read_metadata(&mut original, metadata)?, "Validation")?;
-    Ok(())
+    Ok(curves)
 }
 
-fn repack(input: &Path, output: &Path, title: Option<&str>, ink: Option<&Ink>) -> Result<()> {
+fn repack(
+    input: &Path,
+    output: &Path,
+    title: Option<&str>,
+    ink: Option<InkChange<'_>>,
+) -> Result<()> {
     if let Some(title) = title {
         ensure!(
             !title.trim().is_empty() && title.chars().count() <= 160 && !title.contains('\0'),
@@ -500,7 +620,7 @@ fn repack(input: &Path, output: &Path, title: Option<&str>, ink: Option<&Ink>) -
     let session = session.context("No compatible legacy session in this note")?;
     let session_bytes = read_metadata(&mut original, session)?;
     let session_bytes = match (ink, title) {
-        (Some(ink), title) => edit_session(&session_bytes, ink, title)?,
+        (Some(ink), title) => edit_session(&session_bytes, ink, title)?.0,
         (None, Some(title)) => rename_session(&session_bytes, title)?,
         (None, None) => bail!("No native copy changes requested"),
     };
@@ -545,4 +665,44 @@ fn stroke_uuid() -> Result<[u8; 16]> {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relocate_points;
+
+    #[test]
+    fn relocate_only_selected_curve_controls_and_endpoints() {
+        let counts: Vec<_> = [1u32, 4, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let points: Vec<_> = [0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut moved = points.clone();
+        relocate_points(&counts, &mut moved, &[(1, 10., -1.)]).unwrap();
+        assert_eq!(&moved[..8], &points[..8]);
+        assert_eq!(&moved[40..], &points[40..]);
+        let selected: Vec<_> = moved[8..40]
+            .chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        assert_eq!(selected, [12., 2., 14., 4., 16., 6., 18., 8.]);
+    }
+
+    #[test]
+    fn invalid_relocation_is_rejected() {
+        let lengths = 1u32.to_le_bytes();
+        let mut points = [0; 8];
+        for moves in [
+            vec![(0, 1., 0.), (0, 1., 0.)],
+            vec![(1, 1., 0.)],
+            vec![(0, f32::INFINITY, 0.)],
+        ] {
+            assert!(relocate_points(&lengths, &mut points, &moves).is_err());
+        }
+        assert!(relocate_points(&2u32.to_le_bytes(), &mut points, &[(0, 1., 0.)]).is_err());
+    }
 }

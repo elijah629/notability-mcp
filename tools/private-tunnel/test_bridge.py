@@ -1,5 +1,10 @@
 import base64
 import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
 import unittest
 
 import bridge
@@ -61,6 +66,67 @@ class RawFiles(unittest.TestCase):
         self.assertEqual([t["name"] for t in result["tools"]], ["get_file", "create_worksheet"])
         self.assertIn("max_bytes", result["tools"][0]["inputSchema"]["properties"])
         self.assertTrue(all("_meta" not in tool for tool in result["tools"]))
+
+
+class StatusWidget(unittest.TestCase):
+    def test_only_explicit_watch_mounts_a_widget(self):
+        authors = ["get_job", "get_file", "create_worksheet", "move_strokes"]
+        result = {"tools": [{"name": name, "inputSchema": {"properties": {}}}
+                            for name in authors]}
+        bridge.describe(result)
+        tools = {tool["name"]: tool for tool in result["tools"]}
+        self.assertEqual(set(tools) - set(authors), {"watch_job", "get_job_status"})
+        self.assertTrue(all("_meta" not in tools[name] for name in authors))
+        self.assertEqual(tools["watch_job"]["_meta"]["ui"]["resourceUri"], bridge.STATUS_URI)
+        self.assertNotIn("resourceUri", tools["get_job_status"]["_meta"]["ui"])
+        self.assertTrue(tools["get_job_status"]["_meta"]["openai/widgetAccessible"])
+        self.assertIn("downloadable chat attachments", tools["move_strokes"]["description"])
+
+    def test_widget_resource_has_no_download_code_or_external_origins(self):
+        resource = bridge.status_resource("resources/read", {"uri": bridge.STATUS_URI})
+        contents = resource["contents"][0]
+        self.assertEqual(contents["_meta"]["ui"]["csp"], {"connectDomains": [], "resourceDomains": []})
+        for forbidden in ["get_file", "ui/download-file", "uploadFile", "<script src=", "https://"]:
+            self.assertNotIn(forbidden, contents["text"])
+        self.assertIsNone(bridge.status_resource("resources/read", {"uri": "ui://widget/notability-download.html"}))
+
+    def test_status_bridge_never_fetches_or_forwards_file_bytes(self):
+        worker = textwrap.dedent("""
+            import json,sys
+            for line in sys.stdin:
+                req = json.loads(line)
+                if "id" not in req:
+                    continue
+                if req["method"] == "initialize":
+                    result = {"capabilities":{"tools":{}}}
+                else:
+                    assert req["params"]["name"] == "get_job", req["params"]
+                    assert set(req["params"]["arguments"]) == {"id"}
+                    result = {"structuredContent":{"job_id":req["params"]["arguments"]["id"],
+                        "status":"completed","status_summary":"Done",
+                        "result":{"id":"export","files":[{"base64":"forbidden","url":"forbidden"}]},
+                        "other":"forbidden"},"content":[{"type":"text","text":"forbidden"}],
+                        "_meta":{"private":"forbidden"}}
+                print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
+        """)
+        incoming = [
+            {"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "watch_job", "arguments": {"id": "a"*32}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "get_job_status", "arguments": {"id": "b"*32}}},
+        ]
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("bridge.py")), sys.executable, "-u", "-c", worker],
+            input="".join(json.dumps(message)+"\n" for message in incoming),
+            text=True, capture_output=True, timeout=5, check=True,
+        )
+        self.assertNotIn("forbidden", result.stdout)
+        discovery, watch, poll = [json.loads(line)["result"] for line in result.stdout.splitlines()]
+        self.assertIn("resources", discovery["capabilities"])
+        self.assertEqual(watch["_meta"]["notabilityJobStatus"]["result"], {"id": "export"})
+        self.assertEqual(poll["structuredContent"]["result"], {"id": "export"})
+        self.assertNotIn("_meta", poll)
 
 
 if __name__ == "__main__":

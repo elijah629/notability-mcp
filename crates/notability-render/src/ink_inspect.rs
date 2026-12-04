@@ -90,6 +90,7 @@ pub(crate) fn inspect(
     let mut oversized_omitted = Vec::new();
     for (index, mark) in selected.marks.iter().enumerate() {
         let Mark::Ink {
+            native_curve_index,
             start,
             segments,
             width,
@@ -118,7 +119,7 @@ pub(crate) fn inspect(
         if cost > POINT_BUDGET {
             // Report the omission explicitly, but allow later paths to be inspected.
             oversized_omitted.push(json!({
-                "index": index, "matching_offset": match_index, "points": cost,
+                "index": index, "native_curve_index": native_curve_index, "matching_offset": match_index, "points": cost,
                 "bounds": bounds.0,
             }));
             continue;
@@ -130,6 +131,7 @@ pub(crate) fn inspect(
         points += cost;
         strokes.push(json!({
             "index": index,
+            "native_curve_index": native_curve_index,
             "start": start,
             "segments": segments,
             "width": width,
@@ -146,7 +148,7 @@ pub(crate) fn inspect(
         "page": page,
         "size": selected.size,
         "document_y_offset": scene.pages[..page_idx].iter().map(|p| p.size[1]).sum::<f64>(),
-        "coordinate_system": "Native page-local points from top left. Bounds are [min_x,min_y,max_x,max_y]. A segment's weight is a relative pen-width multiplier, not calibrated pressure.",
+        "coordinate_system": "Native page-local points from top left. Bounds are [min_x,min_y,max_x,max_y]. A segment's weight is a relative pen-width multiplier, not calibrated pressure. native_curve_index is a zero-based top-level legacy curve index, not a page mark index; it stays the same for a path visible on multiple pages.",
         "matching_paths": matching,
         "offset": offset,
         "next_offset": next_offset,

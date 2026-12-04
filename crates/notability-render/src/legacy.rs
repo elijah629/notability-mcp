@@ -329,6 +329,7 @@ fn ink(a: &Keyed, spatial: &Value, depth: usize) -> Result<Vec<Mark>> {
             marks.push((
                 index,
                 Mark::Ink {
+                    native_curve_index: (depth == 0).then_some(index),
                     start: point(0),
                     segments,
                     width,
@@ -598,6 +599,7 @@ fn shape_mark(a: &Keyed, shape: &Value, name: &str) -> Result<Mark> {
         "Invalid legacy shape width"
     );
     Ok(Mark::Ink {
+        native_curve_index: None,
         start,
         segments,
         width,
