@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub root_dir: PathBuf,
+    pub credential_root: Option<PathBuf>,
+    #[serde(skip)]
+    legacy_note_root: Option<PathBuf>,
     #[serde(default = "listen")]
     pub listen: SocketAddr,
     #[serde(default = "backup_user")]
@@ -83,7 +86,10 @@ impl Config {
                     !ingest.contains_key("root_dir") && !ingest.contains_key("state_dir"),
                     "Set the managed directory with library.root"
                 );
-                let library = notability_library::Library::open(&base.join(settings.root))?;
+                let library = notability_library::Library::with_legacy_notes(
+                    &base.join(settings.root),
+                    settings.legacy_note_root.as_deref(),
+                )?;
                 if !ingest.contains_key("parakeet_cli") {
                     ingest.insert(
                         "parakeet_cli".into(),
@@ -92,7 +98,9 @@ impl Config {
                 }
                 ingest.insert("root_dir".into(), toml::Value::try_from(library.root)?);
                 ingest.insert("state_dir".into(), toml::Value::try_from(library.state)?);
-                toml::Value::Table(ingest).try_into()?
+                let mut config: Self = toml::Value::Table(ingest).try_into()?;
+                config.legacy_note_root = settings.legacy_note_root;
+                config
             }
             None => match table.get("ingest") {
                 Some(ingest) => ingest.clone().try_into()?,
@@ -127,6 +135,10 @@ impl Config {
             (1..=8192).contains(&result.max_note_mib),
             "max_note_mib must be 1 through 8192"
         );
+        if let Some(path) = &result.credential_root {
+            ensure!(path.is_absolute() && path.canonicalize()? == *path,
+                "WebDAV credential root must be an existing canonical path");
+        }
         result.validate_user()?;
         ensure!(
             result.listen.ip().is_loopback(),
@@ -155,6 +167,8 @@ impl Config {
     ) -> Self {
         Self {
             root_dir,
+            credential_root: None,
+            legacy_note_root: None,
             state_dir,
             listen,
             backup_user,
@@ -174,10 +188,26 @@ impl Config {
     }
 
     pub fn source_dir(&self) -> PathBuf {
-        self.root_dir.join("notability")
+        match &self.legacy_note_root {
+            Some(root) => root.join("Raw"),
+            None => self.root_dir.join("notability"),
+        }
     }
     pub fn processed_dir(&self) -> PathBuf {
-        self.root_dir.join("processed")
+        match &self.legacy_note_root {
+            Some(root) => root.join("Processed"),
+            None => self.root_dir.join("processed"),
+        }
+    }
+
+    pub fn uses_legacy_note_layout(&self) -> bool {
+        self.legacy_note_root.is_some()
+    }
+
+    pub fn keychain_root(&self) -> &Path {
+        self.credential_root.as_deref()
+            .or(self.legacy_note_root.as_deref())
+            .unwrap_or(&self.root_dir)
     }
 
     pub fn reconcile(&self) -> Duration {

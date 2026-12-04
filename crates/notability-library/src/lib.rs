@@ -10,11 +10,12 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub root: PathBuf,
+    pub legacy_note_root: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { root: ".".into() }
+        Self { root: ".".into(), legacy_note_root: None }
     }
 }
 
@@ -31,6 +32,10 @@ pub struct Library {
 
 impl Library {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::with_legacy_notes(root, None)
+    }
+
+    pub fn with_legacy_notes(root: &Path, legacy: Option<&Path>) -> Result<Self> {
         private_dir(root, true)?;
         let root = root.canonicalize()?;
         let folder = |name| -> Result<PathBuf> {
@@ -49,9 +54,28 @@ impl Library {
         folder("ml/diffmath")?;
         folder("ml/parakeet")?;
         ensure!(!root.join("ml/models").exists() && !root.join("ml/downloads").exists(), "Run tools/migrate-library.sh to consolidate the ML directories");
+        let (raw, processed) = match legacy {
+            Some(legacy) => {
+                ensure!(
+                    legacy.is_absolute() && legacy.canonicalize()? == legacy
+                        && !legacy.starts_with(&root) && !root.starts_with(legacy),
+                    "Legacy note folder must be canonical and separate from the managed library"
+                );
+                let legacy_dir = |name: &str| -> Result<PathBuf> {
+                    let path = legacy.join(name);
+                    ensure!(
+                        fs::symlink_metadata(&path)?.is_dir() && path.canonicalize()? == path,
+                        "Legacy note folder is unavailable: {}", path.display()
+                    );
+                    Ok(path)
+                };
+                (legacy_dir("Raw")?, legacy_dir("Processed")?)
+            }
+            None => (folder("notability")?, folder("processed")?),
+        };
         Ok(Self {
-            raw: folder("notability")?,
-            processed: folder("processed")?,
+            raw,
+            processed,
             models: folder("ml")?,
             styles: folder("ml/scrawler/styles")?,
             assets: folder("assets")?,

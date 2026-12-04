@@ -187,7 +187,12 @@ impl<'a> Worker<'a> {
         let mut markdown = if extension == "md" {
             format!("# {}\n\n[Original Markdown]({native})\n\n{}", markdown_text(&title), read_text(&input)?)
         } else {
-            format!("# {}\n\n[Rendered PDF]({pdf_name}) · [Original file]({native})\n\n",
+            let native_label = if crate::folders::is_note(&entry.relative) {
+                "Native backup"
+            } else {
+                "Original file"
+            };
+            format!("# {}\n\n[Rendered PDF]({pdf_name}) · [{native_label}]({native})\n\n",
                 markdown_text(&title))
         };
         if extension != "md" {
@@ -263,6 +268,12 @@ impl<'a> Worker<'a> {
             "# Notability library\n\nEach note links to its rendered PDF, native backup, and any timestamped recordings.\n\n",
         );
         for row in self.state.index_rows()? {
+            // The existing Drive publisher only understands native backup entries.
+            if self.config.uses_legacy_note_layout()
+                && !crate::folders::is_note(Path::new(&row.source))
+            {
+                continue;
+            }
             use std::fmt::Write as _;
             let subject = Path::new(&row.source)
                 .parent()

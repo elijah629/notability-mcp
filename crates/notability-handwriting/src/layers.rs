@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail};
 use burn::{
     prelude::{Device, Int, Tensor, TensorData},
+    tensor::DType,
     tensor::{
         activation::{gelu, relu, sigmoid, softmax},
         module::{conv_transpose2d, conv1d, conv2d, embedding, layer_norm, linear},
@@ -32,20 +33,25 @@ impl Weights {
             .with_context(|| format!("parse {}", path.display()))?;
         let mut tensors = HashMap::new();
         for (key, tensor) in file.tensors() {
-            let values = match tensor.dtype() {
-                Dtype::F32 => tensor
-                    .data()
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect::<Vec<_>>(),
-                Dtype::F16 => tensor
-                    .data()
-                    .chunks_exact(2)
-                    .map(|b| f16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
-                    .collect(),
+            let data = match tensor.dtype() {
+                #[cfg(target_endian = "little")]
+                Dtype::F32 => TensorData::from_bytes_vec(
+                    tensor.data().to_vec(), tensor.shape(), DType::F32,
+                ),
+                #[cfg(target_endian = "big")]
+                Dtype::F32 => TensorData::new(
+                    tensor.data().chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>(),
+                    tensor.shape(),
+                ),
+                Dtype::F16 => TensorData::new(
+                    tensor.data().chunks_exact(2)
+                        .map(|b| f16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
+                        .collect::<Vec<_>>(),
+                    tensor.shape(),
+                ),
                 dtype => bail!("{name}/{key} has unsupported type {dtype:?}"),
             };
-            let data = TensorData::new(values, tensor.shape());
             let weight = match tensor.shape().len() {
                 1 => Weight::Vector(Tensor::from_data(data, device)),
                 2 => Weight::Matrix(Tensor::from_data(data, device)),

@@ -73,7 +73,10 @@ impl Config {
             .context("Configuration needs a parent directory")?;
         let file: FileConfig = toml::from_str(&fs::read_to_string(&path)?)
             .map_err(|error| anyhow::anyhow!("Invalid config: {}", error.message()))?;
-        let library = Library::open(&base.join(file.library.root))?;
+        let library = Library::with_legacy_notes(
+            &base.join(file.library.root),
+            file.library.legacy_note_root.as_deref(),
+        )?;
         anyhow::ensure!((3600..=604800).contains(&file.mcp.export_retention_seconds), "Export retention must be 1 hour to 7 days");
         let handwriting = Models::new(library.models, library.styles, file.handwriting)?;
         Ok(Self {

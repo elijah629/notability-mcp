@@ -37,10 +37,17 @@ pub fn router(
     password: Vec<u8>,
     wake: SyncSender<()>,
 ) -> Result<Router> {
-    let root = config.root_dir.canonicalize()?;
+    // Canonicalize the parent (for example, macOS /var) without accepting
+    // a symlink at either of the two configured directory names.
+    let expected = |path: PathBuf| -> Result<PathBuf> {
+        let parent = path.parent().context("Missing configured folder parent")?;
+        let name = path.file_name().context("Missing configured folder name")?;
+        Ok(parent.canonicalize()?.join(name))
+    };
     anyhow::ensure!(
-        folders.source == root.join("Raw") && folders.processed == root.join("Processed"),
-        "Raw and Processed must be real folders under the configured root"
+        folders.source == expected(config.source_dir())?
+            && folders.processed == expected(config.processed_dir())?,
+        "Source and processed must be real folders at their configured paths"
     );
     let raw = folders.source.clone();
     let backup = DavHandler::builder()
@@ -208,7 +215,7 @@ mod tests {
     async fn public_webdav_exposes_only_the_authenticated_backup_folder() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("notes");
-        let raw = root.join("Raw");
+        let raw = root.join("notability");
         fs::create_dir_all(&raw).unwrap();
         let state = temp.path().join("state");
         let config = Config::new(
@@ -217,7 +224,7 @@ mod tests {
             crate::config::listen(),
             "writer".into(),
         );
-        let folders = Folders::open(&raw, &root.join("Processed"), &state).unwrap();
+        let folders = Folders::open(&raw, &root.join("processed"), &state).unwrap();
         let (wake, pending) = std::sync::mpsc::sync_channel(1);
         let app = router(&config, &folders, b"write-key".to_vec(), wake).unwrap();
         let writer = format!("Basic {}", STANDARD.encode("writer:write-key"));

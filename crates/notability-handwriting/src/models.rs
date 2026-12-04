@@ -89,10 +89,10 @@ impl Engine {
                         resolve(
                             &weights,
                             Path::new(&format!("{filename}.safetensors")),
-                        )?;
+                        ).with_context(|| format!("missing Scrawler component {filename}.safetensors"))?;
                     }
                 }
-                resolve(&weights, Path::new("vocab.json"))?;
+                resolve(&weights, Path::new("vocab.json")).context("missing Scrawler vocab.json")?;
                 let samples = references
                     .iter()
                     .map(|reference| {
@@ -123,7 +123,8 @@ impl Engine {
                 steps,
                 ..
             } => {
-                let checkpoint = resolve(root, checkpoint)?;
+                let checkpoint = resolve(root, checkpoint)
+                    .with_context(|| format!("missing DiffMath checkpoint {}", checkpoint.display()))?;
                 let runner = Math::load(&checkpoint, &select_device(device)?)?;
                 Ok(Self::Math(Box::new(runner), steps.unwrap_or(MATH_STEPS)))
             }
@@ -188,7 +189,7 @@ impl Models {
             .map_err(|_| anyhow::anyhow!("Handwriting runner failed"))?;
         if !engines.contains_key(name) {
             let engine = Engine::load(&self.root, &self.references_root, style)
-                .with_context(|| format!("Load handwriting style {name:?}"))?;
+                .map_err(|error| anyhow::anyhow!("Load handwriting style {name:?}: {error:#}"))?;
             engines.insert(name.to_owned(), engine);
         }
         match &engines[name] {

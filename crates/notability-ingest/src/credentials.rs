@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crate::{audio::hash_bytes, config::Config, state::private_directory};
 
 fn service(config: &Config) -> String {
-    let digest = hash_bytes(config.root_dir.as_os_str().as_encoded_bytes());
+    let digest = hash_bytes(config.keychain_root().as_os_str().as_encoded_bytes());
     format!(
         "local.homelab.notability-agentic-sync.keychain.{}",
         &digest[..16]
@@ -72,6 +72,10 @@ fn password() -> Result<String> {
 }
 
 pub fn initialize(config: &Config) -> Result<()> {
+    ensure!(
+        config.keychain_root() == config.root_dir,
+        "Shared WebDAV credentials must be managed by their original configuration"
+    );
     let service = service(config);
     let user = &config.backup_user;
     if fetch_password(&service, user).is_err() {

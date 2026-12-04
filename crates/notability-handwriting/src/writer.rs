@@ -24,7 +24,7 @@ pub struct Writer {
 }
 
 pub struct Reference {
-    embedding: Tensor<2>,
+    planner_style: Tensor<3>,
     bias: Tensor<3>,
     time: Tensor<2>,
     cross: [(Tensor<4>, Tensor<4>); 2],
@@ -119,7 +119,8 @@ impl Writer {
                     .collect()
             };
             if !ids.is_empty() && ids.len() <= 200 {
-                let expected: usize = self.durations(&ids, embedding.clone()).iter().sum();
+                let planner_style = self.planner.linear("sty", embedding.clone()).unsqueeze_dim(1);
+                let expected: usize = self.durations(&ids, planner_style).iter().sum();
                 spreads.push((line.len() as f32 / expected.max(1) as f32).clamp(0.6, 1.4));
             }
             embeddings.push(embedding);
@@ -146,8 +147,9 @@ impl Writer {
                 .linear("tm.2", silu(self.model.linear("tm.0", time)))
                 + self.model.linear("sp", style),
         );
+        let planner_style = self.planner.linear("sty", embedding).unsqueeze_dim(1);
         Ok(Reference {
-            embedding,
+            planner_style,
             bias,
             time,
             cross,
@@ -155,14 +157,14 @@ impl Writer {
         })
     }
 
-    fn durations(&self, ids: &[i64], embedding: Tensor<2>) -> Vec<usize> {
+    fn durations(&self, ids: &[i64], planner_style: Tensor<3>) -> Vec<usize> {
         let device = &self.model.device;
         let len = ids.len() + 2;
         let tokens = ints([&[1], ids, &[2]].concat(), device);
         let pos = ints((0..len as i64).collect(), device);
         let mut h = self.planner.lookup("emb", tokens)
             + self.planner.lookup("pos", pos)
-            + self.planner.linear("sty", embedding).unsqueeze_dim::<3>(1);
+            + planner_style;
         for i in 0..4 {
             h = self.planner.transformer(&format!("enc.layers.{i}"), h, 4);
         }
@@ -220,7 +222,7 @@ impl Writer {
         );
         let tokens = self.tokenize(text)?;
         let durations: Vec<usize> = self
-            .durations(&tokens, reference.embedding.clone())
+            .durations(&tokens, reference.planner_style.clone())
             .into_iter()
             .map(|d| (d as f32 * reference.spread).round_ties_even().max(1.0) as usize)
             .collect();
