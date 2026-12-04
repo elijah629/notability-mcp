@@ -320,7 +320,7 @@ impl Server {
         }).await.map_err(|_| ErrorData::internal_error("Worker failed",None))?.map_err(user_error)?;
         use base64::Engine;
         let mut result = CallToolResult::structured(result);
-        result.content.push(rmcp::model::Content::image(base64::engine::general_purpose::STANDARD.encode(image),"image/png"));
+        result.content.push(rmcp::model::ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(image),"image/png"));
         Ok(result)
     }
 

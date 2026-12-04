@@ -581,7 +581,7 @@ mod tests {
         fs::create_dir_all(&cr)?;
         fs::create_dir_all(&hw)?;
         let mut zip = zip::ZipWriter::new(File::create(cr.join("CROHME23.zip"))?);
-        let options = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let xml = b"<ink><annotation type=\"truth\">x</annotation><trace>0 0,1 1,2 0</trace></ink>";
         for path in ["INKML/train/CROHME2019/a.inkml", "INKML/train/Artificial_data/b.inkml"] {
             zip.start_file(path, options)?;
