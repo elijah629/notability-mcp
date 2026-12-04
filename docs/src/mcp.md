@@ -14,6 +14,8 @@ For uploaded PDFs, configure exact trusted download hostnames under `mcp.upload_
 
 Scrawler caches the style-only FiLM projections across text lines, without changing the sampler or model. Set `NOTABILITY_DISABLE_ENGLISH_FILM_CACHE=1` to compare against the uncached path.
 
+Set `mcp.warm_models = true` on an always-on generation server to exercise the default English and math models once in the background at startup. Search, note reads and status checks remain available. `model_status` reports startup readiness and per-model time; handwriting requests during warmup should wait and retry. Neither the warmup samples nor their strokes are saved. The engines remain resident until the MCP process stops; new tensor shapes can still incur some first-use compilation. Model-free deployments can leave this off.
+
 ## Profiling handwriting latency
 
 Run the MCP server with `NOTABILITY_PROFILE=1` to emit local, content-free `phase=... wall_ms=...` lines to stderr. It records model initialization, handwriting, layout, native/PDF export and their subphases. GPU submission timing and readback timing are not separate GPU kernel counters: the readback may wait for queued diffusion and decoder work. Use the combined GPU span for comparisons. Compare a fresh process and a second request on the same process with the same text, seed, precision and sampler settings. Do not log raw MCP payloads when profiling private notes. For a separate diagnostic run, `NOTABILITY_PROFILE_GPU_DETAIL=1` reports synchronized DiT operation totals. The synchronization itself adds overhead, so leave it off for latency benchmarks and normal service.

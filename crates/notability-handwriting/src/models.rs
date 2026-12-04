@@ -203,6 +203,19 @@ impl Models {
         }
     }
 
+    /// Exercise the normal generation path with synthetic ink, then keep the
+    /// engine and its compiled kernels in the same process for real requests.
+    pub fn warm_default(&self, math: bool) -> Result<bool> {
+        let (name, sample) = if math {
+            ("math", "x=2x+4")
+        } else {
+            ("english", "The graph crosses the axis.")
+        };
+        if !self.styles.contains_key(name) { return Ok(false); }
+        self.segment(sample, math, name, 42)?;
+        Ok(true)
+    }
+
     fn mixed_segment(
         &self,
         text: &str,

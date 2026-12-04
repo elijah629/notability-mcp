@@ -4,6 +4,7 @@ mod library;
 mod index;
 mod upload;
 mod jobs;
+mod warmup;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -48,6 +49,7 @@ struct Server {
     authoring: Arc<Semaphore>,
     downloads: Arc<http::Downloads>,
     boot: String,
+    warmup: warmup::Warmup,
     tool_router: ToolRouter<Self>,
 }
 
@@ -184,14 +186,30 @@ impl Server {
             }
         }
         let boot = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        let authoring = Arc::new(Semaphore::new(1));
+        let warmup = warmup::Warmup::start(config.clone(), authoring.clone());
         Self { config, http, boot, work: Arc::new(Semaphore::new(8)),
-            authoring: Arc::new(Semaphore::new(1)), downloads, tool_router }
+            authoring, downloads, warmup, tool_router }
+    }
+
+    fn authoring_busy(&self) -> ErrorData {
+        let message = if self.warmup.is_warming() {
+            "Handwriting models are warming up after startup. Check model_status before retrying."
+        } else {
+            "Authoring is busy; retry shortly."
+        };
+        ErrorData::internal_error(message, None)
+    }
+
+    #[tool(description = "Check whether the default Scrawler and DiffMath handwriting models have finished prewarming, with measured startup times. A warm model stays loaded until the MCP process stops.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn model_status(&self) -> Result<CallToolResult, ErrorData> {
+        reply(self.warmup.snapshot())
     }
 
     async fn run(&self, author: bool, action: impl FnOnce(&Config) -> Result<Value> + Send + 'static) -> Result<CallToolResult, ErrorData> {
         let pool = if author { &self.authoring } else { &self.work };
         let permit = pool.clone().try_acquire_owned()
-            .map_err(|_| ErrorData::internal_error("Server is busy. Retry shortly.", None))?;
+            .map_err(|_| if author { self.authoring_busy() } else { ErrorData::internal_error("Server is busy. Retry shortly.", None) })?;
         let config = Arc::clone(&self.config);
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -244,7 +262,7 @@ impl Server {
         self.can_write(&context).map_err(user_error)?;
         if input.file.is_some() && input.source_pdf.is_some() { return Err(ErrorData::invalid_params("Choose one source",None)); }
         // Reserve capacity before fetching any input so large concurrent uploads cannot flood the service.
-        let permit = self.authoring.clone().try_acquire_owned().map_err(|_| ErrorData::internal_error("Authoring is busy; retry shortly",None))?;
+        let permit = self.authoring.clone().try_acquire_owned().map_err(|_| self.authoring_busy())?;
         let uploaded = match input.file { Some(file) => Some(upload::pdf(&self.config,file).await.map_err(user_error)?), None => None };
         let config = self.config.clone();
         let downloads = self.downloads.clone();
@@ -326,7 +344,7 @@ impl Server {
         };
         if background {
             let permit = self.authoring.clone().try_acquire_owned()
-                .map_err(|_| ErrorData::internal_error("Authoring is busy; retry shortly", None))?;
+                .map_err(|_| self.authoring_busy())?;
             let config = self.config.clone();
             let progress = jobs::Progress::start(&config, &self.boot, total).map_err(user_error)?;
             let accepted = progress.accepted();
@@ -359,7 +377,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. If startup warmup blocks authoring, check model_status instead of submitting a duplicate. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 

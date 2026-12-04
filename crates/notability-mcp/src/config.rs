@@ -28,6 +28,8 @@ struct ServerConfig {
     oauth: Option<OAuth>,
     #[serde(default)]
     browser_downloads: bool,
+    #[serde(default)]
+    warm_models: bool,
     #[serde(default = "default_retention")]
     export_retention_seconds: u64,
     #[serde(default)]
@@ -36,7 +38,7 @@ struct ServerConfig {
 
 fn default_retention() -> u64 { 86_400 }
 impl Default for ServerConfig {
-    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
+    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, warm_models: false, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
 }
 
 #[derive(Deserialize)]
@@ -62,6 +64,7 @@ pub struct Config {
     pub public_url: Option<String>,
     pub oauth: Option<OAuth>,
     pub browser_downloads: bool,
+    pub warm_models: bool,
     pub handwriting: Models,
 }
 
@@ -92,6 +95,7 @@ impl Config {
             listen: file.mcp.listen,
             oauth: file.mcp.oauth,
             browser_downloads: file.mcp.browser_downloads,
+            warm_models: file.mcp.warm_models,
             handwriting,
         })
     }
