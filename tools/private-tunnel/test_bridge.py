@@ -43,6 +43,16 @@ class RawFiles(unittest.TestCase):
         self.assertNotIn("base64", document["files"][0])
         self.assertEqual(pending["status"], "pending")
 
+    def test_pending_progress_is_visible_to_text_only_clients(self):
+        value = {"status": "pending", "elapsed_ms": 10300, "progress": {
+            "phase": "handwriting", "completed_units": 4, "total_units": 13,
+            "estimated_render_seconds_remaining": 33}}
+        message = bridge.result_text(value)
+        self.assertIn("4/13 handwriting units", message)
+        self.assertIn("10.3s elapsed", message)
+        self.assertIn("excludes export", message)
+        self.assertIn("same job ID", message)
+
     def test_tools_advertise_bytes_not_download_ui(self):
         tools = [{"name": name, "inputSchema": {"properties": {}}}
                  for name in ["get_file", "create_worksheet", "download_link"]]

@@ -210,14 +210,25 @@ pub fn flow(
     Ok(combined)
 }
 
+pub enum Update {
+    Phase(&'static str),
+    Rendered,
+}
+
+pub fn unit_count(parts: &[Part<'_>]) -> usize {
+    parts.iter().filter(|part| matches!(part, Part::Text(_) | Part::Math(_))).count()
+}
+
 pub fn write(
     output: &Path,
     title: &str,
     parts: &[Part<'_>],
     generate: impl FnMut(&str, bool, usize) -> Result<Vec<Stroke>>,
+    update: impl Fn(Update),
 ) -> Result<()> {
     let mut pages = vec![Vec::new()];
     let mut y = MARGIN;
+    update(Update::Phase("handwriting"));
     let layout = crate::profile::measure("worksheet.ink_layout", || lines(parts, WIDTH - 2.0 * MARGIN, generate))?;
     let paginate = crate::profile::Span::new("worksheet.paginate");
     for LineLayout { strokes, height } in layout {
@@ -240,6 +251,7 @@ pub fn write(
         };
     }
     drop(paginate);
+    update(Update::Phase("writing_note"));
     let native = crate::profile::Span::new("worksheet.native_export");
     let note_pages: Vec<_> = pages
         .iter()
@@ -261,6 +273,7 @@ pub fn write(
         |_, _, _, _| bail!("Expected rendered worksheet strokes"),
     )?;
     drop(native);
+    update(Update::Phase("exporting_pdf"));
     crate::profile::measure("worksheet.pdf_export", || pdf(&output.join("worksheet.pdf"), &pages))?;
     Ok(())
 }

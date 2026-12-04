@@ -60,6 +60,14 @@ pub struct Page {
     pub objects: Vec<Object>,
 }
 
+impl Page {
+    pub fn set_pdf_background(&mut self, pdf: std::path::PathBuf, page: u32) -> Result<()> {
+        ensure!(self.background.is_none(), "Source PDF conflicts with an explicit background");
+        self.background = Some(PdfBackground { pdf, page });
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PdfBackground {

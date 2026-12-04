@@ -9,10 +9,17 @@ use burn::{
     tensor::activation::{gelu, relu, silu},
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::{collections::HashMap, f32::consts::TAU, fs, path::Path};
+use std::{collections::HashMap, f32::consts::TAU, fs, path::Path, sync::OnceLock};
 
 const MAX_POINTS: usize = 1200;
 const NOISE_STEPS: usize = 100;
+type Film = (Tensor<3>, Tensor<3>);
+
+struct TimeFilm {
+    pre: [Film; 6],
+    global: Film,
+    post: [Film; 4],
+}
 
 pub struct Writer {
     model: Weights,
@@ -27,6 +34,7 @@ pub struct Reference {
     planner_style: Tensor<3>,
     bias: Tensor<3>,
     time: Tensor<2>,
+    film: Vec<OnceLock<TimeFilm>>,
     cross: [(Tensor<4>, Tensor<4>); 2],
     spread: f32,
 }
@@ -152,6 +160,7 @@ impl Writer {
             planner_style,
             bias,
             time,
+            film: (0..NOISE_STEPS).map(|_| OnceLock::new()).collect(),
             cross,
             spread,
         })
@@ -238,6 +247,7 @@ impl Writer {
                 ((NOISE_STEPS - 1) as f32 * (1.0 - i as f32 / (steps - 1) as f32)).round() as usize
             })
             .collect();
+        let cache = std::env::var("NOTABILITY_DISABLE_ENGLISH_FILM_CACHE").as_deref() != Ok("1");
         let mut best = None;
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..attempts {
@@ -248,11 +258,18 @@ impl Writer {
             for (i, &step) in schedule.iter().enumerate() {
                 let feat = Tensor::cat(vec![z.clone(), x0, static_features.clone()], 2)
                     .expand([2, length, 11]);
-                let g = reference
-                    .time
-                    .clone()
-                    .slice([step..step + 1, 0..reference.time.dims()[1]]);
-                let pred = self.denoise(feat, bias.clone(), g.unsqueeze_dim(1), &reference.cross);
+                let build = || {
+                    let g = reference.time.clone().slice([step..step + 1, 0..reference.time.dims()[1]]);
+                    self.project_film(g.unsqueeze_dim(1))
+                };
+                let uncached;
+                let film = if cache {
+                    reference.film[step].get_or_init(build)
+                } else {
+                    uncached = build();
+                    &uncached
+                };
+                let pred = self.denoise(feat, bias.clone(), film, &reference.cross);
                 let cond = pred.clone().slice([0..1, 0..length, 0..3]);
                 let uncond = pred.slice([1..2, 0..length, 0..3]);
                 let out = uncond.clone() + (cond - uncond) * 1.5;
@@ -370,29 +387,42 @@ impl Writer {
         &self,
         feat: Tensor<3>,
         bias: Tensor<3>,
-        g: Tensor<3>,
+        film: &TimeFilm,
         cross: &[(Tensor<4>, Tensor<4>); 2],
     ) -> Tensor<3> {
         let w = &self.model;
         let mut x = w.linear("inp", feat) + bias;
         for (i, d) in [1, 2, 4, 8, 16, 1].into_iter().enumerate() {
-            x = self.block(&format!("pre.{i}"), x, g.clone(), d);
+            x = self.block(&format!("pre.{i}"), x, &film.pre[i], d);
         }
-        let h = self.film("gfilm.l", w.norm("gln", x.clone()), g.clone());
+        let h = Self::film(w.norm("gln", x.clone()), &film.global);
         x = x + w.linear("gout", w.recurrent("gru", h, 2, false));
         x = self.cross(0, x, &cross[0]);
         for (i, d) in [2, 4, 8, 16].into_iter().enumerate() {
-            x = self.block(&format!("post.{i}"), x, g.clone(), d);
+            x = self.block(&format!("post.{i}"), x, &film.post[i], d);
         }
         w.linear("head", w.norm("oln", self.cross(1, x, &cross[1])))
     }
 
-    fn film(&self, layer: &str, x: Tensor<3>, g: Tensor<3>) -> Tensor<3> {
-        let [a, b]: [_; 2] = self.model.linear(layer, g).chunk(2, 2).try_into().unwrap();
-        x * (a + 1.0) + b
+    // These projections depend only on the loaded style and diffusion step,
+    // never on the requested text, random seed, or candidate strokes.
+    fn project_film(&self, g: Tensor<3>) -> TimeFilm {
+        let project = |layer: &str| {
+            let [a, b]: [_; 2] = self.model.linear(layer, g.clone()).chunk(2, 2).try_into().unwrap();
+            (a + 1.0, b)
+        };
+        TimeFilm {
+            pre: std::array::from_fn(|i| project(&format!("pre.{i}.film.l"))),
+            global: project("gfilm.l"),
+            post: std::array::from_fn(|i| project(&format!("post.{i}.film.l"))),
+        }
     }
 
-    fn block(&self, layer: &str, x: Tensor<3>, g: Tensor<3>, d: usize) -> Tensor<3> {
+    fn film(x: Tensor<3>, (scale, shift): &Film) -> Tensor<3> {
+        x * scale.clone() + shift.clone()
+    }
+
+    fn block(&self, layer: &str, x: Tensor<3>, film: &Film, d: usize) -> Tensor<3> {
         let w = &self.model;
         let h = w
             .conv1(
@@ -404,11 +434,7 @@ impl Writer {
                 384,
             )
             .swap_dims(1, 2);
-        let h = self.film(
-            &format!("{layer}.film.l"),
-            w.norm(&format!("{layer}.ln"), h),
-            g,
-        );
+        let h = Self::film(w.norm(&format!("{layer}.ln"), h), film);
         let h = w.linear(
             &format!("{layer}.f2"),
             gelu(w.linear(&format!("{layer}.f1"), h)),

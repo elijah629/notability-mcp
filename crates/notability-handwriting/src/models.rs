@@ -8,7 +8,7 @@ use crate::{
     ENGLISH_STEPS, MATH_STEPS, Math, Sample,
     ink::Stroke,
     reference_lines, select_device,
-    worksheet::{self, Part},
+    worksheet::{self, Update},
     writer::{Reference as EncodedReference, Writer},
 };
 
@@ -283,6 +283,19 @@ impl Models {
         math_style: Option<&str>,
         seed: u64,
     ) -> Result<()> {
+        self.worksheet_with_progress(output, title, text, style, math_style, seed, |_| {})
+    }
+
+    pub fn worksheet_with_progress(
+        &self,
+        output: &Path,
+        title: &str,
+        text: &str,
+        style: Option<&str>,
+        math_style: Option<&str>,
+        seed: u64,
+        update: impl Fn(Update),
+    ) -> Result<()> {
         ensure!(
             text.chars().count() <= 4096,
             "Worksheet text exceeds 4096 characters"
@@ -293,22 +306,13 @@ impl Models {
         );
         let parts = worksheet::parse(text)?;
         let seeds = notability_note::handwriting_seed::Seeds::new(seed);
-        if parts
-            .iter()
-            .filter(|part| matches!(part, Part::Text(_) | Part::Math(_)))
-            .count()
-            > 128
-        {
+        if worksheet::unit_count(&parts) > 128 {
             bail!("Worksheet exceeds 128 handwriting segments");
         }
         worksheet::write(output, title, &parts, |text, math, i| {
-            self.mixed_segment(
-                text,
-                math,
-                style,
-                math_style,
-                seeds.item(i - 1),
-            )
-        })
+            let strokes = self.mixed_segment(text, math, style, math_style, seeds.item(i - 1))?;
+            update(Update::Rendered);
+            Ok(strokes)
+        }, &update)
     }
 }

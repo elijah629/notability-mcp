@@ -60,7 +60,7 @@ def describe(result):
             }
         elif name == "get_job":
             tool["description"] = (
-                "Poll a pending Notability job at its indicated interval. On completion returns file "
+                "Poll the same Notability job at its indicated interval. Report its measured stage, elapsed time, and completed/total handwriting units. If provided, remaining render time is a rough estimate. Never start a replacement just because it is pending. On completion returns file "
                 "descriptors and inline bytes for small files. Save the original note and PDF as native "
                 "chat attachments via the file-creation tool; call get_file for any remaining bytes."
             )
@@ -114,6 +114,29 @@ def authoring_reply(result, read):
             continue
         entry.update(base64=blob["base64"], sha256=blob["sha256"])
         budget -= size
+
+
+def result_text(payload):
+    if payload.get("status") == "pending":
+        prog = payload.get("progress")
+        if isinstance(prog, dict):
+            phase = {
+                "preparing": "Preparing source pages",
+                "handwriting": "Generating handwriting",
+                "writing_note": "Writing the native Notability file",
+                "exporting_pdf": "Exporting the PDF",
+            }.get(prog.get("phase"), "Working")
+            total, done = prog.get("total_units"), prog.get("completed_units")
+            count = f"; {done}/{total} handwriting units" if isinstance(total, int) and total else ""
+            elapsed = payload.get("elapsed_ms")
+            timing = f"; {elapsed / 1000:.1f}s elapsed" if isinstance(elapsed, int) else ""
+            estimate = prog.get("estimated_render_seconds_remaining")
+            remaining = f"; roughly {estimate}s of handwriting left (excludes export)" if isinstance(estimate, int) else ""
+            return f"{phase}{count}{timing}{remaining}. Poll the same job ID after the indicated delay; files are not ready yet."
+        return "Notability is still working. Poll the same job ID after the indicated delay."
+    if payload.get("status") in {"failed", "interrupted"}:
+        return f"Notability job {payload['status']}. See the structured result for details."
+    return "Original file transfer data is in the structured result."
 
 
 def main():
@@ -227,9 +250,7 @@ def main():
                             metadata_only(payload)
                         if is_file or name in AUTHORS | {"get_job", "get_files"}:
                             result["structuredContent"] = payload
-                            result["content"] = [{"type": "text", "text": (
-                                "Original file transfer data is in the structured result."
-                            )}]
+                            result["content"] = [{"type": "text", "text": result_text(payload)}]
                 if modern:
                     result.setdefault("resultType", "complete")
             emit(sys.stdout, reply)

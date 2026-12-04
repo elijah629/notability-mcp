@@ -1,4 +1,4 @@
-use std::{fs::{self, File}, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{fs::{self, File}, io::Read, path::{Path, PathBuf}};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -193,27 +193,49 @@ pub(crate) fn artifact(config: &Config, write: impl FnOnce(&Path) -> Result<()>)
     Ok(id)
 }
 
-pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result<Value> {
-    let doc: notability_note::Document = serde_json::from_value(spec.clone())
-        .context("Invalid document specification")?;
+type Progress<'a> = Option<&'a crate::jobs::Progress>;
+
+pub fn handwriting_objects(doc: &notability_note::Document) -> usize {
+    doc.pages.iter().flat_map(|page| &page.objects).filter(|object| {
+        matches!(object, notability_note::Object::Handwriting { .. } | notability_note::Object::HandwrittenLatex { .. })
+    }).count()
+}
+
+fn with_handwriting(
+    config: &Config, progress: Progress<'_>, count: usize,
+    run: impl FnOnce(&dyn Fn(&str, bool, Option<&str>, notability_note::handwriting_seed::Seeds) -> Result<Vec<Vec<[f32; 2]>>>) -> Result<()>,
+) -> Result<()> {
+    let completed = std::cell::Cell::new(0);
+    if let Some(p) = progress { p.phase(if count == 0 { "writing_note" } else { "handwriting" }); }
+    run(&|text, math, style, seed| {
+        let strokes = config.handwriting.generate(text, math, style, seed)?;
+        completed.set(completed.get()+1);
+        if let Some(p) = progress {
+            p.tick();
+            if completed.get() == count { p.phase("writing_note"); }
+        }
+        Ok(strokes)
+    })
+}
+
+fn author(config: &Config, doc: notability_note::Document, revision_of: Option<&str>, progress: Progress<'_>) -> Result<Value> {
     ensure!(doc.pages.len() <= 200 && doc.pages.iter().map(|page| page.objects.len()).sum::<usize>() <= 500,
         "Provide at most 200 pages and 500 objects");
-    let model_objects = doc.pages.iter().flat_map(|page| &page.objects).filter(|object| {
-        matches!(object, notability_note::Object::Handwriting { .. } | notability_note::Object::HandwrittenLatex { .. })
-    }).count();
+    let model_objects = handwriting_objects(&doc);
     ensure!(model_objects <= 128, "Provide at most 128 generated handwriting objects per note");
     if let Some(previous) = revision_of {
         file(config, previous, "generated")?;
     }
     let asset_bytes = std::cell::Cell::new(0);
     let id = artifact(config, |stage| {
-        notability_note::make(&doc, &stage.join("document.note"), |file| {
+        with_handwriting(config, progress, model_objects, |generate| notability_note::make(&doc, &stage.join("document.note"), |file| {
             let path = resolve(&config.assets, file)?;
             ensure!(path.metadata()?.len() <= 32 * 1024 * 1024, "Asset exceeds 32 MiB");
             asset_bytes.set(asset_bytes.get() + path.metadata()?.len());
             ensure!(asset_bytes.get() <= 64 * 1024 * 1024, "Document assets exceed 64 MiB");
             Ok(path)
-        }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
+        }, generate))?;
+        if let Some(p) = progress { p.phase("exporting_pdf"); }
         preview(stage)?;
         fs::write(stage.join("title.txt"), &doc.title)?;
         Ok(())
@@ -222,11 +244,18 @@ pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result
 }
 
 pub fn worksheet(
-    config: &Config, title: &str, text: &str, style: Option<&str>, math_style: Option<&str>, seed: u64,
+    config: &Config, title: &str, text: &str, style: Option<&str>, math_style: Option<&str>, seed: u64, progress: Progress<'_>,
 ) -> Result<Value> {
     let _profile = notability_handwriting::profile::Span::new("worksheet.total");
     let id = artifact(config, |stage| {
-        config.handwriting.worksheet(stage, title, text, style, math_style, seed)?;
+        config.handwriting.worksheet_with_progress(stage, title, text, style, math_style, seed, |phase| {
+            if let Some(p) = progress {
+                match phase {
+                    notability_handwriting::worksheet::Update::Phase(name) => p.phase(name),
+                    notability_handwriting::worksheet::Update::Rendered => p.tick(),
+                }
+            }
+        })?;
         fs::rename(stage.join("worksheet.note"), stage.join("document.note"))?;
         fs::write(stage.join("title.txt"),title)?;
         Ok(())
@@ -272,11 +301,11 @@ pub fn cleanup(config: &Config) -> Result<()> {
 
 /// Copy the rendered PDF as a background, never editing the library source.
 /// Explicitly a PDF-based copy, not lossless native editing.
-pub fn compose(config: &Config, spec: Value, source_pdf: Option<&str>) -> Result<Value> {
+pub fn compose(config: &Config, doc: notability_note::Document, source_pdf: Option<&str>, progress: Progress<'_>) -> Result<Value> {
     let _profile = notability_handwriting::profile::Span::new("compose.total");
-    let Some(source) = source_pdf else { return author(config, spec, None); };
+    let Some(source) = source_pdf else { return author(config, doc, None, progress); };
     let pdf = source_pdf_path(config, source)?;
-    compose_pdf(config, spec, &pdf, Some(source))
+    compose_pdf(config, doc, &pdf, Some(source), progress)
 }
 
 fn source_pdf_path(config: &Config, source: &str) -> Result<PathBuf> {
@@ -287,30 +316,24 @@ fn source_pdf_path(config: &Config, source: &str) -> Result<PathBuf> {
     resolve(&config.output, &Path::new(source).join("import.pdf"))
 }
 
-pub fn compose_pdf(config: &Config, mut spec: Value, pdf: &Path, source: Option<&str>) -> Result<Value> {
-    let pages = spec.get_mut("pages").and_then(Value::as_array_mut).context("Expected pages")?;
-    ensure!(pages.len() == pdf_pages(pdf)?, "Provide one page entry per source page to preserve every page");
-    for (i, page) in pages.iter_mut().enumerate() {
-        let page = page.as_object_mut().context("Expected page object")?;
-        ensure!(!page.contains_key("background") || page["background"].is_null(), "Source PDF conflicts with an explicit background");
-        page.insert("background".into(), json!({"pdf":"source.pdf","page":i+1}));
+pub fn compose_pdf(config: &Config, mut doc: notability_note::Document, pdf: &Path, source: Option<&str>, progress: Progress<'_>) -> Result<Value> {
+    ensure!(doc.pages.len() == pdf_pages(pdf)?, "Provide one page entry per source page to preserve every page");
+    for (i, page) in doc.pages.iter_mut().enumerate() {
+        page.set_pdf_background("source.pdf".into(), (i + 1).try_into()?)?;
     }
-    let doc: notability_note::Document = serde_json::from_value(spec)?;
     ensure!((1..=200).contains(&doc.pages.len()), "Provide 1 to 200 pages");
     ensure!(doc.pages.iter().map(|p| p.objects.len()).sum::<usize>() <= 500, "Provide at most 500 objects");
-    let mut count = 0;
-    for obj in doc.pages.iter().flat_map(|p| &p.objects) {
-        if matches!(obj, notability_note::Object::Handwriting { .. } | notability_note::Object::HandwrittenLatex { .. }) { count += 1; }
-    }
+    let count = handwriting_objects(&doc);
     ensure!(count <= 128, "Provide at most 128 handwriting objects");
     ensure!(pdf.metadata()?.len() <= 64 * 1024 * 1024, "Source PDF exceeds 64 MiB");
     let id = artifact(config, |stage| {
         let source = stage.join("source.pdf");
         fs::copy(&pdf, &source)?;
-        notability_note::make(&doc, &stage.join("document.note"), |path| {
+        with_handwriting(config, progress, count, |generate| notability_note::make(&doc, &stage.join("document.note"), |path| {
             if path == Path::new("source.pdf") { Ok(source.clone()) }
             else { anyhow::bail!("External image assets are not supported in PDF-copy mode") }
-        }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
+        }, generate))?;
+        if let Some(p) = progress { p.phase("exporting_pdf"); }
         preview(stage)?;
         fs::remove_file(source)?;
         fs::write(stage.join("title.txt"), &doc.title)?;
