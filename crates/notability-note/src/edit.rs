@@ -1,6 +1,11 @@
-use std::{collections::HashSet, fs::File, io::{Cursor, Read, Write}, path::Path};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{Cursor, Read, Seek, Write, copy},
+    path::Path,
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use plist::{Dictionary, Uid, Value};
 use serde::Deserialize;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -17,36 +22,79 @@ pub struct Stroke {
     color: Option<[u8; 4]>,
     #[serde(default)]
     highlighter: bool,
+    #[serde(default)]
+    cubic: bool,
+}
+
+impl Stroke {
+    pub fn new(
+        points: Vec<[f32; 2]>,
+        width: f32,
+        color: Option<[u8; 4]>,
+        highlighter: bool,
+        cubic: bool,
+    ) -> Self {
+        Self {
+            points,
+            width,
+            color,
+            highlighter,
+            cubic,
+        }
+    }
 }
 
 fn dictionary(value: &Value) -> Result<&Dictionary> {
-    value.as_dictionary().context("Unsupported session dictionary")
+    value
+        .as_dictionary()
+        .context("Unsupported session dictionary")
 }
 
 fn uid(value: Option<&Value>) -> Result<usize> {
-    Ok(value.and_then(Value::as_uid).context("Unsupported session reference")?.get().try_into()?)
+    Ok(value
+        .and_then(Value::as_uid)
+        .context("Unsupported session reference")?
+        .get()
+        .try_into()?)
 }
 
 fn object(objects: &[Value], key: Option<&Value>) -> Result<usize> {
     let index = uid(key)?;
-    ensure!(index > 0 && index < objects.len(), "Invalid session reference");
+    ensure!(
+        index > 0 && index < objects.len(),
+        "Invalid session reference"
+    );
     Ok(index)
 }
 
 fn count(objects: &[Value], spatial: &Dictionary, key: &str) -> Result<usize> {
     let value = spatial.get(key).context("Missing curve count")?;
-    let value = if value.as_uid().is_some() { &objects[object(objects, Some(value))?] } else { value };
-    Ok(value.as_unsigned_integer().context("Invalid curve count")?.try_into()?)
+    let value = if value.as_uid().is_some() {
+        &objects[object(objects, Some(value))?]
+    } else {
+        value
+    };
+    Ok(value
+        .as_unsigned_integer()
+        .context("Invalid curve count")?
+        .try_into()?)
 }
 
-fn edit_session(bytes: &[u8], addition: &Ink) -> Result<Vec<u8>> {
+fn edit_session(bytes: &[u8], addition: &Ink, title: Option<&str>) -> Result<Vec<u8>> {
     let mut archive = Value::from_reader(Cursor::new(bytes))?;
-    let root = archive.as_dictionary_mut().context("Invalid session archive")?;
-    ensure!(root.get("$archiver").and_then(Value::as_string) == Some("GLKeyedArchiver"),
-        "Imported ink editing requires a GLKeyedArchiver session");
+    let root = archive
+        .as_dictionary_mut()
+        .context("Invalid session archive")?;
+    ensure!(
+        root.get("$archiver").and_then(Value::as_string) == Some("GLKeyedArchiver"),
+        "Imported ink editing requires a GLKeyedArchiver session"
+    );
     let top = dictionary(root.get("$top").context("Missing session root")?)?;
     let session_id = uid(top.get("$0").or_else(|| top.get("root")))?;
-    let objects = root.get_mut("$objects").and_then(Value::as_array_mut).context("Missing session objects")?;
+    let objects = root
+        .get_mut("$objects")
+        .and_then(Value::as_array_mut)
+        .context("Missing session objects")?;
     let session = dictionary(objects.get(session_id).context("Missing session")?)?;
     let rich = dictionary(&objects[object(objects, session.get("richText"))?])?;
     let overlay = dictionary(&objects[object(objects, rich.get("Handwriting Overlay"))?])?;
@@ -64,16 +112,28 @@ fn edit_session(bytes: &[u8], addition: &Ink) -> Result<Vec<u8>> {
         ("curvesstyles", &addition.styles, curves, 1),
         ("curveUUIDs", &addition.uuids, curves, 16),
         ("options", &options, curves, 8),
-        ("curvesfractionalwidths", &addition.widths_by_anchor, anchors, 4),
+        (
+            "curvesfractionalwidths",
+            &addition.widths_by_anchor,
+            anchors,
+            4,
+        ),
         ("curvesforces", &addition.widths_by_anchor, anchors, 4),
         ("curvesazimuthunitvector", &addition.azimuths, anchors, 8),
         ("curvesaltitudeangles", &addition.altitude, anchors, 4),
     ] {
         let value = spatial.get(key).context("Missing curve data")?;
         let indirect = value.as_uid().is_some();
-        let value = if indirect { &objects[object(objects, Some(value))?] } else { value };
+        let value = if indirect {
+            &objects[object(objects, Some(value))?]
+        } else {
+            value
+        };
         let mut data = value.as_data().context("Unsupported curve data")?.to_vec();
-        ensure!(count.checked_mul(stride) == Some(data.len()), "Incompatible curve layout for {key}");
+        ensure!(
+            count.checked_mul(stride) == Some(data.len()),
+            "Incompatible curve layout for {key}"
+        );
         data.extend_from_slice(append);
         let value = Value::Data(data);
         replace(objects, &mut spatial, key, value, indirect);
@@ -81,18 +141,37 @@ fn edit_session(bytes: &[u8], addition: &Ink) -> Result<Vec<u8>> {
     for (key, updated) in [
         ("numcurves", curves + addition.styles.len()),
         ("numpoints", points + addition.points.len() / 8),
-        ("numfractionalwidths", anchors + addition.widths_by_anchor.len() / 4),
+        (
+            "numfractionalwidths",
+            anchors + addition.widths_by_anchor.len() / 4,
+        ),
     ] {
         let indirect = spatial.get(key).and_then(Value::as_uid).is_some();
-        replace(objects, &mut spatial, key, Value::Integer((updated as u64).into()), indirect);
+        replace(
+            objects,
+            &mut spatial,
+            key,
+            Value::Integer((updated as u64).into()),
+            indirect,
+        );
     }
     objects[spatial_id] = Value::Dictionary(spatial);
+    if let Some(title) = title {
+        validate_session_class(objects, session_id)?;
+        rename(objects, session_id, "name", title)?;
+    }
     let mut encoded = Vec::new();
     archive.to_writer_binary(&mut encoded)?;
     Ok(encoded)
 }
 
-fn replace(objects: &mut Vec<Value>, dictionary: &mut Dictionary, key: &str, value: Value, indirect: bool) {
+fn replace(
+    objects: &mut Vec<Value>,
+    dictionary: &mut Dictionary,
+    key: &str,
+    value: Value,
+    indirect: bool,
+) {
     let value = if indirect {
         let index = objects.len();
         objects.push(value);
@@ -103,45 +182,353 @@ fn replace(objects: &mut Vec<Value>, dictionary: &mut Dictionary, key: &str, val
     dictionary.insert(key.into(), value);
 }
 
-/// Append editable strokes in document coordinates, keeping other ZIP entries intact.
-pub fn append_ink(input: &Path, output: &Path, strokes: &[Stroke]) -> Result<()> {
-    ensure!((1..=256).contains(&strokes.len()), "Provide 1 to 256 strokes");
-    ensure!(strokes.iter().map(|stroke| stroke.points.len()).sum::<usize>() <= 20_000,
-        "Append at most 20,000 points");
+fn rename(objects: &mut Vec<Value>, id: usize, field: &str, value: &str) -> Result<()> {
+    let mut entry = dictionary(objects.get(id).context("Missing identity object")?)?.clone();
+    let previous = entry.get(field).context("Missing identity field")?;
+    let indirect = previous.as_uid().is_some();
+    let previous = if indirect {
+        &objects[object(objects, Some(previous))?]
+    } else {
+        previous
+    };
+    ensure!(previous.as_string().is_some(), "Unsupported identity field");
+    // Add a new string/UID; another entry may share the old string, especially
+    // the package path, which must not be renamed without updating asset paths.
+    replace(
+        objects,
+        &mut entry,
+        field,
+        Value::String(value.to_owned()),
+        indirect,
+    );
+    objects[id] = Value::Dictionary(entry);
+    Ok(())
+}
+
+fn uuid_string(raw: [u8; 16]) -> String {
+    raw.iter()
+        .enumerate()
+        .map(|(i, byte)| {
+            if [4, 6, 8, 10].contains(&i) {
+                format!("-{byte:02X}")
+            } else {
+                format!("{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn reidentify_metadata(bytes: &[u8], title: &str) -> Result<Vec<u8>> {
+    let mut archive = Value::from_reader(Cursor::new(bytes))?;
+    let root = archive
+        .as_dictionary_mut()
+        .context("Invalid note metadata archive")?;
+    ensure!(
+        root.get("$archiver").and_then(Value::as_string) == Some("NSKeyedArchiver"),
+        "Unknown native note identity format"
+    );
+    let top = dictionary(root.get("$top").context("Missing metadata root")?)?;
+    let info_id = uid(top.get("root"))?;
+    let objects = root
+        .get_mut("$objects")
+        .and_then(Value::as_array_mut)
+        .context("Missing metadata objects")?;
+    let info = dictionary(
+        objects
+            .get(info_id)
+            .context("Missing metadata identity object")?,
+    )?;
+    let class = dictionary(&objects[object(objects, info.get("$class"))?])?;
+    ensure!(
+        class.get("$classname").and_then(Value::as_string) == Some("SessionInfo"),
+        "Unknown native note identity object"
+    );
+    let old = info.get("uuidKey").context("Missing note UUID")?;
+    let old = if old.as_uid().is_some() {
+        &objects[object(objects, Some(old))?]
+    } else {
+        old
+    };
+    let old = old.as_string().context("Unsupported note UUID")?;
+    ensure!(
+        old.len() == 36
+            && old.bytes().enumerate().all(|(i, byte)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            }),
+        "Invalid note UUID"
+    );
+    rename(objects, info_id, "uuidKey", &uuid_string(stroke_uuid()?))?;
+    rename(objects, info_id, "noteName", title)?;
+    let mut encoded = Vec::new();
+    archive.to_writer_binary(&mut encoded)?;
+    Ok(encoded)
+}
+
+fn validate_session_class(objects: &[Value], session_id: usize) -> Result<()> {
+    let session = dictionary(objects.get(session_id).context("Missing session")?)?;
+    let class = dictionary(&objects[object(objects, session.get("$class"))?])?;
+    ensure!(
+        class.get("$classname").and_then(Value::as_string) == Some("NoteTakingSession"),
+        "Unknown native session object"
+    );
+    Ok(())
+}
+
+fn rename_session(bytes: &[u8], title: &str) -> Result<Vec<u8>> {
+    let mut archive = Value::from_reader(Cursor::new(bytes))?;
+    let root = archive
+        .as_dictionary_mut()
+        .context("Invalid session archive")?;
+    ensure!(
+        root.get("$archiver").and_then(Value::as_string) == Some("GLKeyedArchiver"),
+        "Unknown native session format"
+    );
+    let top = dictionary(root.get("$top").context("Missing session root")?)?;
+    let session_id = uid(top.get("$0").or_else(|| top.get("root")))?;
+    let objects = root
+        .get_mut("$objects")
+        .and_then(Value::as_array_mut)
+        .context("Missing session objects")?;
+    validate_session_class(objects, session_id)?;
+    rename(objects, session_id, "name", title)?;
+    let mut encoded = Vec::new();
+    archive.to_writer_binary(&mut encoded)?;
+    Ok(encoded)
+}
+
+fn make_ink(strokes: &[Stroke], max_strokes: usize, max_points: usize) -> Result<Ink> {
+    ensure!(
+        (1..=max_strokes).contains(&strokes.len()),
+        "Provide 1 to {max_strokes} strokes"
+    );
+    let mut points = 0usize;
     let mut ink = Ink::default();
     for stroke in strokes {
         check_points(&stroke.points)?;
-        let (style, color) = if stroke.highlighter { (4, [255, 255, 0, 107]) } else { (3, [0, 0, 0, 255]) };
-        ink.stroke(&polyline(&stroke.points), stroke.width, stroke.color.unwrap_or(color), style, stroke_uuid()?)?;
+        points = points
+            .checked_add(stroke.points.len())
+            .context("Point count overflow")?;
+        ensure!(points <= max_points, "Append at most {max_points} points");
+        let (style, color) = if stroke.highlighter {
+            (4, [255, 255, 0, 107])
+        } else {
+            (3, [0, 0, 0, 255])
+        };
+        let linear;
+        let curve = if stroke.cubic {
+            stroke.points.as_slice()
+        } else {
+            linear = polyline(&stroke.points);
+            linear.as_slice()
+        };
+        ink.stroke(
+            curve,
+            stroke.width,
+            stroke.color.unwrap_or(color),
+            style,
+            stroke_uuid()?,
+        )?;
     }
-    let mut original = ZipArchive::new(File::open(input)?)?;
+    Ok(ink)
+}
+
+/// Append editable strokes in document coordinates, keeping note identity unchanged.
+pub fn append_ink(input: &Path, output: &Path, strokes: &[Stroke]) -> Result<()> {
+    let ink = make_ink(strokes, 256, 20_000)?;
+    repack(input, output, None, Some(&ink))
+}
+
+/// Make a separate legacy copy with fresh identity; supported modern bundles are
+/// copied byte-for-byte because their native identity format isn't editable here.
+pub fn copy_native(input: &Path, output: &Path, title: &str) -> Result<()> {
+    repack(input, output, Some(title), None)
+}
+
+/// Append editable strokes to a separately identified legacy copy.
+pub fn append_ink_copy(input: &Path, output: &Path, strokes: &[Stroke], title: &str) -> Result<()> {
+    let ink = make_ink(strokes, 4096, 150_000)?;
+    repack(input, output, Some(title), Some(&ink))
+}
+
+fn read_metadata(archive: &mut ZipArchive<File>, index: usize) -> Result<Vec<u8>> {
+    const MAX: u64 = 64 * 1024 * 1024;
+    let mut item = archive.by_index(index)?;
+    let size = item.size();
+    ensure!(size <= MAX, "Note metadata exceeds 64 MiB");
+    let mut bytes = Vec::new();
+    (&mut item).take(size + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 == size, "Unexpected note metadata size");
+    Ok(bytes)
+}
+
+struct Inventory {
+    session: Option<usize>,
+    metadata: Option<usize>,
+    modern: Option<usize>,
+    version: Option<usize>,
+}
+
+fn open_native(input: &Path, separate: bool) -> Result<(ZipArchive<File>, Inventory)> {
+    let source = File::open(input)?;
+    if separate {
+        ensure!(
+            source.metadata()?.len() <= 256 * 1024 * 1024,
+            "Native copy exceeds 256 MiB"
+        );
+    }
+    let mut original = ZipArchive::new(source)?;
     ensure!(original.len() <= 20_000, "Too many note entries");
     let mut entries = HashSet::new();
     let mut session = None;
+    let mut metadata = None;
+    let mut modern = None;
+    let mut version = None;
     for index in 0..original.len() {
-        let mut file = original.by_index(index)?;
+        let file = original.by_index(index)?;
         let name = file.name()?;
-        ensure!(!file.is_symlink() && file.enclosed_name().is_some() && !name.contains(['\\', '\0'])
-            && entries.insert(name.to_string()), "Invalid or duplicate note entry");
-        ensure!(name != "noteBundle", "This note format does not support imported ink editing");
-        if name.rsplit('/').next() == Some("Session.plist") {
-            ensure!(session.is_none(), "Multiple sessions in the same archive");
-            ensure!(file.size() <= 64 * 1024 * 1024, "Session metadata exceeds 64 MiB");
-            let mut bytes = Vec::new();
-            (&mut file).take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() as u64 == file.size(), "Unexpected session size");
-            session = Some((index, edit_session(&bytes, &ink)?));
+        ensure!(
+            !file.is_symlink()
+                && file.enclosed_name().is_some()
+                && !name.contains(['\\', '\0'])
+                && entries.insert(name.to_string()),
+            "Invalid or duplicate note entry"
+        );
+        match name.as_ref() {
+            "noteBundle" => modern = Some(index),
+            "version" => version = Some(index),
+            _ => {}
+        }
+        match name.rsplit('/').next() {
+            Some("Session.plist") => ensure!(
+                session.replace(index).is_none(),
+                "Multiple sessions in the same archive"
+            ),
+            Some("metadata.plist") if separate => {
+                ensure!(
+                    metadata.replace(index).is_none(),
+                    "Multiple identity records in the same archive"
+                );
+            }
+            _ => {}
         }
     }
-    let (session, bytes) = session.context("No editable legacy session in this note")?;
-    let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok((
+        original,
+        Inventory {
+            session,
+            metadata,
+            modern,
+            version,
+        },
+    ))
+}
+
+/// Reject unsupported native layouts before doing expensive handwriting work.
+pub fn validate_native_ink(input: &Path) -> Result<()> {
+    let (mut original, found) = open_native(input, true)?;
+    ensure!(
+        found.modern.is_none(),
+        "Native writing is currently limited to compatible legacy .note files; modern NoteBundle files can be copied but not edited"
+    );
+    let session = found
+        .session
+        .context("No compatible legacy session in this note")?;
+    let metadata = found
+        .metadata
+        .context("No supported note identity record; cannot safely duplicate this note")?;
+    edit_session(
+        &read_metadata(&mut original, session)?,
+        &Ink::default(),
+        Some("Validation"),
+    )?;
+    reidentify_metadata(&read_metadata(&mut original, metadata)?, "Validation")?;
+    Ok(())
+}
+
+fn repack(input: &Path, output: &Path, title: Option<&str>, ink: Option<&Ink>) -> Result<()> {
+    if let Some(title) = title {
+        ensure!(
+            !title.trim().is_empty() && title.chars().count() <= 160 && !title.contains('\0'),
+            "Provide a note title of 1 to 160 characters"
+        );
+    }
+    let (
+        mut original,
+        Inventory {
+            session,
+            metadata,
+            modern,
+            version,
+        },
+    ) = open_native(input, title.is_some())?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Some(bundle) = modern {
+        ensure!(
+            ink.is_none(),
+            "Native writing is currently limited to compatible legacy .note files; modern NoteBundle files can be copied but not edited"
+        );
+        ensure!(session.is_none(), "Ambiguous native note format");
+        let version = version.context("Missing modern note version")?;
+        let mut version_file = original.by_index(version)?;
+        ensure!(version_file.size() == 1, "Unsupported modern note version");
+        let mut marker = [0];
+        version_file.read_exact(&mut marker)?;
+        ensure!(
+            matches!(marker, [1] | [b'1']),
+            "Unsupported modern note version"
+        );
+        drop(version_file);
+        ensure!(
+            original.by_index(bundle)?.size() >= 8,
+            "Empty modern note bundle"
+        );
+        let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+        let mut source = original.into_inner();
+        source.rewind()?;
+        copy(&mut source, staging.as_file_mut())?;
+        staging.as_file().sync_all()?;
+        staging.persist_noclobber(output)?;
+        return Ok(());
+    }
+    let session = session.context("No compatible legacy session in this note")?;
+    let session_bytes = read_metadata(&mut original, session)?;
+    let session_bytes = match (ink, title) {
+        (Some(ink), title) => edit_session(&session_bytes, ink, title)?,
+        (None, Some(title)) => rename_session(&session_bytes, title)?,
+        (None, None) => bail!("No native copy changes requested"),
+    };
+    let metadata = if let Some(title) = title {
+        let index = metadata
+            .context("No supported note identity record; cannot safely duplicate this note")?;
+        Some((
+            index,
+            reidentify_metadata(&read_metadata(&mut original, index)?, title)?,
+        ))
+    } else {
+        None
+    };
     let mut staging = tempfile::NamedTempFile::new_in(parent)?;
     let mut writer = ZipWriter::new(staging.as_file_mut());
     for index in 0..original.len() {
         let file = original.by_index(index)?;
-        if index == session {
+        let changed = if index == session {
+            Some(session_bytes.as_slice())
+        } else {
+            metadata
+                .as_ref()
+                .filter(|(at, _)| *at == index)
+                .map(|(_, bytes)| bytes.as_slice())
+        };
+        if let Some(bytes) = changed {
             writer.start_file(file.name()?.into_owned(), SimpleFileOptions::default())?;
-            writer.write_all(&bytes)?;
+            writer.write_all(bytes)?;
         } else {
             writer.raw_copy_file(file)?;
         }
@@ -153,7 +540,8 @@ pub fn append_ink(input: &Path, output: &Path, strokes: &[Stroke]) -> Result<()>
 
 fn stroke_uuid() -> Result<[u8; 16]> {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("Generate stroke identifier: {error}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("Generate stroke identifier: {error}"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(bytes)

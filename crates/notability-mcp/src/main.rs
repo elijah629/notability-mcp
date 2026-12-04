@@ -5,6 +5,7 @@ mod index;
 mod upload;
 mod jobs;
 mod warmup;
+mod native;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -361,6 +362,41 @@ impl Server {
         self.run(true, move |config| downloads.with_links(config, generate(config, None)?)).await
     }
 
+    #[tool(description = "Copy a native Notability worksheet without flattening. Keeps the original unchanged and returns a native editable copy and a PDF preview when supported.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn copy_native_note(&self, Parameters(input): Parameters<native::CopyNote>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let downloads = self.downloads.clone();
+        self.run(true, move |config| downloads.with_links(config, native::copy(config, input)?)).await
+    }
+
+    #[tool(description = "Inspect original native strokes on one worksheet page, optionally in a bounded rectangle. Returns page-local starts, curve controls, endpoints, width, color, and pressure multipliers. Follow next_offset for more paths and use indices to copy the exact paths you want.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn inspect_ink(&self, Parameters(input): Parameters<native::InspectInk>) -> Result<CallToolResult, ErrorData> {
+        self.run(false, move |config| native::inspect(config, input)).await
+    }
+
+    #[tool(description = "Write directly on a new copy of a compatible legacy .note, preserving source PDF, old strokes and other assets. Use one-based native page coordinates from inspect_ink. Supports exact curve geometry from copied strokes and neural handwriting; for math-only use handwritten_latex. Never modifies the source. Long jobs report progress through get_job.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn write_on_note(&self, Parameters(input): Parameters<native::NativeEdit>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let count = input.handwriting_units();
+        let background = input.background.unwrap_or(count >= 4);
+        if background {
+            let permit = self.authoring.clone().try_acquire_owned().map_err(|_| self.authoring_busy())?;
+            let config = self.config.clone();
+            let progress = jobs::Progress::start(&config, &self.boot, count).map_err(user_error)?;
+            let accepted = progress.accepted();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = native::write(&config, input, Some(&progress));
+                if let Err(error) = progress.finish(result) {
+                    eprintln!("Could not record native edit job result: {error:#}");
+                }
+            });
+            return reply(accepted);
+        }
+        let downloads = self.downloads.clone();
+        self.run(true, move |config| downloads.with_links(config, native::write(config, input, None)?)).await
+    }
+
     #[tool(description = "Append editable ink to a compatible legacy Notability file. Save a new native copy and keep the original.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn append_ink(&self, Parameters(input): Parameters<AppendInk>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
@@ -377,7 +413,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. If startup warmup blocks authoring, check model_status instead of submitting a duplicate. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. For native worksheets use inspect_ink for page coordinates and selected stroke IDs, copy_native_note for a native duplicate, or write_on_note to apply ink to a separate native copy without flattening the original. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. If startup warmup blocks authoring, check model_status instead of submitting a duplicate. Report measured progress and elapsed time; any remaining-time estimate is approximate. Keep the original job ID, and never claim that pending jobs have produced their files. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 

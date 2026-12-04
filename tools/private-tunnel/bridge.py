@@ -14,7 +14,7 @@ PRIVATE_CACHE = {"ttlMs": 0, "cacheScope": "private"}
 CHUNK_BYTES = 8 * 1024
 MAX_CHUNK_BYTES = 64 * 1024
 INLINE_BYTES = 12 * 1024
-AUTHORS = {"append_ink", "compose_document", "create_worksheet"}
+AUTHORS = {"append_ink", "compose_document", "create_worksheet", "copy_native_note", "write_on_note"}
 FILE_INSTRUCTIONS = (
     "To deliver files in ChatGPT, use the client's file-creation or code tool to "
     "base64-decode the original bytes into separate files with the supplied names "
@@ -123,6 +123,7 @@ def result_text(payload):
         if isinstance(prog, dict):
             phase = {
                 "preparing": "Preparing source pages",
+                "preparing_ink": "Preparing selected ink paths",
                 "handwriting": "Generating handwriting",
                 "writing_note": "Writing the native Notability file",
                 "exporting_pdf": "Exporting the PDF",

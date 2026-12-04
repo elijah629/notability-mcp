@@ -269,7 +269,7 @@ pub fn append_ink(config: &Config, source: &str, generated: bool, strokes: &[not
     Ok(json!({"id": id, "revision_of": source, "files": available(config, &id)}))
 }
 
-fn preview(stage: &Path) -> Result<()> {
+pub(crate) fn preview(stage: &Path) -> Result<()> {
     let _profile = notability_handwriting::profile::Span::new("compose.pdf_render");
     let scratch = tempfile::tempdir_in(stage)?;
     notability_render::convert(&stage.join("document.note"), scratch.path(), &stage.join("worksheet.pdf"))?;
@@ -361,6 +361,7 @@ fn pdf_pages(pdf: &Path) -> Result<usize> {
 
 /// Inspect a library PDF or an imported PDF and return a bounded raster preview.
 pub fn inspect(config: &Config, id: Option<&str>, uploaded: Option<&Path>, page: usize) -> Result<(Value, Vec<u8>)> {
+    let scratch = tempfile::tempdir_in(&config.output)?;
     let (id,pdf) = if let Some(uploaded) = uploaded {
         let id = artifact(config, |stage| {
             ensure!((1..=200).contains(&pdf_pages(uploaded)?), "PDF must have 1 to 200 pages");
@@ -371,13 +372,23 @@ pub fn inspect(config: &Config, id: Option<&str>, uploaded: Option<&Path>, page:
         (id,pdf)
     } else {
         let id = id.context("Provide a document ID or PDF attachment")?;
-        (id.to_owned(),source_pdf_path(config,id)?)
+        let pdf = match source_pdf_path(config, id) {
+            Ok(pdf) => pdf,
+            Err(primary_error) => {
+                let source = file(config, id, "note").or_else(|_| file(config,id,"generated"));
+                let Ok((native,_)) = source else { return Err(primary_error); };
+                let assets = tempfile::tempdir_in(scratch.path())?;
+                let pdf = scratch.path().join("native-preview.pdf");
+                notability_render::convert(&native,assets.path(),&pdf)?;
+                pdf
+            }
+        };
+        (id.to_owned(),pdf)
     };
     let pages = pdf_pages(&pdf)?;
     ensure!((1..=pages).contains(&page), "Page out of bounds; pages are 1-indexed");
     let p = page.to_string();
     let info = pdf_info(&pdf,&["-f",&p,"-l",&p])?;
-    let scratch = tempfile::tempdir_in(&config.output)?;
     let prefix = scratch.path().join("page");
     let status = std::process::Command::new("pdftoppm")
         .args(["-f",&p,"-l",&p,"-singlefile","-scale-to","1200","-png"])
