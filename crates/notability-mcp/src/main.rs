@@ -118,8 +118,8 @@ struct HandwrittenContent {
     style: Option<String>,
     /// Math style name from the server configuration. Defaults to math.
     math_style: Option<String>,
-    #[serde(default)]
-    seed: u64,
+    /// Optional base seed. Omit for a random request; each equation and text segment uses a distinct derived seed.
+    seed: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -308,8 +308,10 @@ impl Server {
     async fn generate_ink(&self, Parameters(input): Parameters<HandwrittenContent>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
         self.run(true, move |config| {
-            let strokes = config.handwriting.generate_ink(&input.text, false, input.style.as_deref(), input.math_style.as_deref(), input.seed)?;
-            Ok(serde_json::json!({ "strokes": strokes, "units": "English line height" }))
+            use notability_note::handwriting_seed::Seeds;
+            let seed = input.seed.map_or_else(Seeds::random_base, Ok)?;
+            let strokes = config.handwriting.generate_ink(&input.text, false, input.style.as_deref(), input.math_style.as_deref(), Seeds::new(seed))?;
+            Ok(serde_json::json!({ "strokes": strokes, "units": "English line height", "seed": seed }))
         }).await
     }
 
@@ -319,7 +321,8 @@ impl Server {
         let background = input.background.unwrap_or_else(|| input.content.text.matches("$$").count() >= 8);
         let generate = move |config: &Config| {
             let content = input.content;
-            library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), content.seed)
+            let seed = content.seed.map_or_else(notability_note::handwriting_seed::Seeds::random_base, Ok)?;
+            library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), seed)
         };
         if background {
             let permit = self.authoring.clone().try_acquire_owned()

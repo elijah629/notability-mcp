@@ -231,7 +231,7 @@ pub fn worksheet(
         fs::write(stage.join("title.txt"),title)?;
         Ok(())
     })?;
-    Ok(json!({ "id": id, "title": title, "files": available(config, &id) }))
+    Ok(json!({ "id": id, "title": title, "files": available(config, &id), "seed": seed }))
 }
 
 pub fn append_ink(config: &Config, source: &str, generated: bool, strokes: &[notability_note::Stroke]) -> Result<Value> {

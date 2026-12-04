@@ -105,7 +105,6 @@ fn lines(
     let mut x = 0.0;
     let mut height = 0.0_f32;
     let mut index = 0;
-    let mut formulas = std::collections::HashMap::new();
     let flush = |lines: &mut Vec<LineLayout>, row: &mut Vec<(Vec<Stroke>, f32)>, height: f32| {
         let strokes = row
             .drain(..)
@@ -140,13 +139,7 @@ fn lines(
         };
         index += 1;
         let strokes = if math {
-            if let Some(strokes) = formulas.get(text) {
-                Vec::<Stroke>::clone(strokes)
-            } else {
-                let strokes = generate(text, true, index)?;
-                formulas.insert(text, strokes.clone());
-                strokes
-            }
+            generate(text, true, index)?
         } else {
             // Convert runs of spaces and tabs to the writer's single space token.
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");

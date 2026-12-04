@@ -224,10 +224,10 @@ impl Models {
         text: &str,
         math: bool,
         style: Option<&str>,
-        seed: u64,
+        seeds: notability_note::handwriting_seed::Seeds,
     ) -> Result<Vec<Stroke>> {
         if math {
-            return self.generate_ink( text, true, None, style, seed);
+            return self.generate_ink( text, true, None, style, seeds);
         }
         // A handwriting object has one style field. Its model type determines which
         // part of mixed input it applies to.
@@ -238,7 +238,7 @@ impl Models {
         } else {
             (style, None)
         };
-        self.generate_ink( text, false, english, math, seed)
+        self.generate_ink( text, false, english, math, seeds)
     }
 
     pub fn generate_ink(
@@ -247,14 +247,14 @@ impl Models {
         raw_math: bool,
         style: Option<&str>,
         math_style: Option<&str>,
-        seed: u64,
+        seeds: notability_note::handwriting_seed::Seeds,
     ) -> Result<Vec<Stroke>> {
         ensure!(
             !text.trim().is_empty() && text.chars().count() <= 512,
             "Provide 1 to 512 characters"
         );
         if raw_math {
-            let mut strokes = self.mixed_segment( text, true, style, math_style, seed)?;
+            let mut strokes = self.mixed_segment( text, true, style, math_style, seeds.item(0))?;
             let scale = crate::math_scale::MATH_EM_POINTS / crate::math_scale::ENGLISH_LINE_POINTS;
             for [x, y] in strokes.iter_mut().flatten() {
                 *x *= scale;
@@ -269,7 +269,7 @@ impl Models {
                 math,
                 style,
                 math_style,
-                seed.wrapping_add((i - 1) as u64),
+                seeds.item(i - 1),
             )
         })
     }
@@ -292,6 +292,7 @@ impl Models {
             "Provide a title of 1 to 160 characters"
         );
         let parts = worksheet::parse(text)?;
+        let seeds = notability_note::handwriting_seed::Seeds::new(seed);
         if parts
             .iter()
             .filter(|part| matches!(part, Part::Text(_) | Part::Math(_)))
@@ -306,7 +307,7 @@ impl Models {
                 math,
                 style,
                 math_style,
-                seed.wrapping_add((i - 1) as u64),
+                seeds.item(i - 1),
             )
         })
     }

@@ -1,4 +1,4 @@
-use crate::archive::Tree;
+use crate::{archive::Tree, handwriting_seed::Seeds};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
@@ -153,6 +153,7 @@ pub enum Object {
         width: f32,
         #[serde(default = "black")]
         color: Color,
+        /// Optional base seed; the handwriting object and segment positions select distinct variations.
         seed: Option<u64>,
         style: Option<String>,
     },
@@ -165,6 +166,7 @@ pub enum Object {
         width: f32,
         #[serde(default = "black")]
         color: Color,
+        /// Optional base seed; the handwriting object and segment positions select distinct variations.
         seed: Option<u64>,
         style: Option<String>,
     },
@@ -682,7 +684,7 @@ pub fn make(
     doc: &Document,
     output: &Path,
     asset_path: impl Fn(&Path) -> Result<std::path::PathBuf>,
-    generate: impl Fn(&str, bool, Option<&str>, u64) -> Result<Vec<Vec<Point>>>,
+    generate: impl Fn(&str, bool, Option<&str>, Seeds) -> Result<Vec<Vec<Point>>>,
 ) -> Result<()> {
     ensure!(
         !doc.title.trim().is_empty() && !doc.title.contains('\0'),
@@ -716,6 +718,8 @@ pub fn make(
     let mut pdfs = BTreeMap::<std::path::PathBuf, (String, u64)>::new();
     let mut layouts = Vec::new();
     let mut y_offset = 0.0;
+    let mut handwriting_index = 0;
+    let mut random_base = None;
     let (page_width, page_height, _, _, device) = doc.paper.spec();
     for (page_index, page) in doc.pages.iter().enumerate() {
         let page_number = enc.add(Tree::int((page_index + 1).try_into()?));
@@ -1058,9 +1062,17 @@ pub fn make(
                     } => {
                         check_size(*size)?;
                         let math = matches!(object, Object::HandwrittenLatex { .. });
-                        let seed = draw_seed
-                            .unwrap_or_else(|| u64::from_le_bytes(uid[..8].try_into().unwrap()));
-                        let strokes = generate(text, math, style.as_deref(), seed)?;
+                        let base = match (*draw_seed, random_base) {
+                            (Some(seed), _) | (None, Some(seed)) => seed,
+                            (None, None) => {
+                                let seed = Seeds::random_base()?;
+                                random_base = Some(seed);
+                                seed
+                            }
+                        };
+                        let seeds = Seeds::new(base).for_object(handwriting_index);
+                        handwriting_index += 1;
+                        let strokes = generate(text, math, style.as_deref(), seeds)?;
                         let [x, y] = at(*origin);
                         for stroke in strokes {
                             let points: Vec<_> = stroke.into_iter()
