@@ -1,5 +1,5 @@
 {
-  description = "DiffMath handwriting training with Burn and CubeCL on ROCm";
+  description = "DiffMath training and Scrawler inference with Burn and CubeCL";
   inputs.nixpkgs.url = "tarball+https://releases.nixos.org/nixos/unstable/nixos-27.05pre1132319.e713fda5ec9f/nixexprs.tar.zst";
 
   outputs = { nixpkgs, ... }:
@@ -45,36 +45,64 @@
           export LD_LIBRARY_PATH="${runtimeLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';
       });
-      binary = pkgs.rustPlatform.buildRustPackage (buildEnvironment // {
-        pname = "diffmath";
-        version = "0.1.0";
-        src = lib.fileset.toSource {
-          root = ./.;
-          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
-        };
-        cargoLock.lockFile = ./Cargo.lock;
-        nativeBuildInputs = buildTools;
-        buildInputs = buildLibraries;
-        doCheck = false;
-      });
-      diffmath = pkgs.runCommand "diffmath-${binary.version}" {
+      sources = name: lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions ([
+          ./Cargo.toml ./Cargo.lock
+          ./diffmath/Cargo.toml ./diffmath/src
+          ./scrawler/Cargo.toml ./scrawler/src
+        ] ++ lib.optionals (name == "diffmath") [ ./diffmath/vocab.json ./diffmath/diffmath.toml ]);
+      };
+      build = name: { extraFlags ? [ ], gpu ? false }: pkgs.rustPlatform.buildRustPackage (
+        (if gpu then buildEnvironment else { }) // {
+          pname = name;
+          version = "0.1.0";
+          src = sources name;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" name ] ++ extraFlags;
+          nativeBuildInputs = buildTools;
+          buildInputs = lib.optionals gpu buildLibraries;
+          doCheck = false;
+          meta.mainProgram = name;
+        }
+      );
+      wrapRocm = binary: pkgs.runCommand "${binary.pname}-rocm-${binary.version}" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
-        meta.mainProgram = "diffmath";
+        meta.mainProgram = binary.pname;
       } ''
-        makeWrapper "${binary}/bin/diffmath" "$out/bin/diffmath" \
+        makeWrapper "${binary}/bin/${binary.pname}" "$out/bin/${binary.pname}" \
           --prefix LD_LIBRARY_PATH : "${runtimeLibraries}" \
           --set-default CUBECL_ROCM_DEVICE_LIB_PATH "${runtimeEnvironment.CUBECL_ROCM_DEVICE_LIB_PATH}" \
           --suffix AMDGPU_ASIC_ID_TABLE_PATHS : "${runtimeEnvironment.AMDGPU_ASIC_ID_TABLE_PATHS}"
-        env -u LD_LIBRARY_PATH "$out/bin/diffmath" --help >/dev/null
+        env -u LD_LIBRARY_PATH "$out/bin/${binary.pname}" --help >/dev/null
       '';
-      app = {
+      diffmath = wrapRocm (build "diffmath" { gpu = true; });
+      scrawler = build "scrawler" { };
+      scrawlerRocm = wrapRocm (build "scrawler" {
+        gpu = true;
+        extraFlags = [ "--no-default-features" "--features" "rocm" ];
+      });
+      app = name: package: description: {
         type = "app";
-        program = "${diffmath}/bin/diffmath";
-        meta.description = "Run a DiffMath pipeline action with settings from diffmath.toml";
+        program = "${package}/bin/${name}";
+        meta.description = description;
       };
+      pipelineApp = app "diffmath" diffmath "Run a DiffMath pipeline action with settings from diffmath.toml";
     in {
-      packages.${system} = { default = diffmath; pipeline = diffmath; rocm = diffmath; };
-      apps.${system} = { default = app; pipeline = app; rocm = app; };
+      packages.${system} = {
+        default = diffmath;
+        pipeline = diffmath;
+        rocm = diffmath;
+        inherit scrawler;
+        scrawler-rocm = scrawlerRocm;
+      };
+      apps.${system} = {
+        default = pipelineApp;
+        pipeline = pipelineApp;
+        rocm = pipelineApp;
+        scrawler = app "scrawler" scrawler "Generate English pen strokes with Scrawler on CPU";
+        scrawler-rocm = app "scrawler" scrawlerRocm "Generate English pen strokes with Scrawler on ROCm";
+      };
       devShells.${system} = { default = toolchain; inherit toolchain; };
     };
 }

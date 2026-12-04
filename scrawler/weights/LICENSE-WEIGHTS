@@ -1,0 +1,7 @@
+The model weights in ckpt_dl/, ckpt_glyph_dn_u2s/, ckpt_semb3_all/ and trace/weights/ are licensed under the
+Creative Commons Attribution-NonCommercial 4.0 International license (CC BY-NC 4.0):
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+Conditions from the tracer's training data, and an open question about ShareAlike, are in trace/TRAINING_DATA.md.
+
+The code in scripts/, tools/ and trace/ is licensed under Apache-2.0, see LICENSE.

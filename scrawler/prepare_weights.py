@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Convert the published Scrawler English and photo tracer checkpoints for Rust inference."""
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+
+REPO = "levossadtchi/Scrawler-open"
+REVISION = "877ff5905a1d6fe4e2097d78c97046040ee15eae"
+
+FILES = {
+    "writer": ("ckpt_dl/u4s2/fp16/step020000_fp16.pt", "e"),
+    "planner": ("ckpt_dl/planner7/best.pt", "m"),
+    "style": ("ckpt_semb4/best.pt", "m"),
+    "recognizer": ("ckpt_ctc6/ctc_fp16.pt", "m"),
+    "tracer": ("trace/weights/trace8_fp16.pt", "e"),
+    "restorer": ("trace/weights/inkfix1.pt", "e"),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download-cache", type=Path, help="use local NAME.pt files")
+    parser.add_argument("--out", type=Path, default=Path(__file__).parent / "weights")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    vocab = None
+    for name, (source, key) in FILES.items():
+        if args.download_cache:
+            path = args.download_cache / f"{name}.pt"
+        else:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(repo_id=REPO, revision=REVISION, filename=source)
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if "itos" in checkpoint:
+            if vocab is not None and checkpoint["itos"] != vocab:
+                raise ValueError(f"{name} has a different vocabulary")
+            vocab = checkpoint["itos"]
+        tensors = {
+            k: v.detach().contiguous().clone()
+            for k, v in checkpoint[key].items()
+            if not k.startswith(("enc.proj.", "enc.cls."))
+        }
+        save_file(tensors, args.out / f"{name}.safetensors")
+    (args.out / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()

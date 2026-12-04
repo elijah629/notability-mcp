@@ -1,6 +1,7 @@
-.private/
-/data/
-/runs/
 /target/
 /result
 *.log
+/.local/
+/scrawler/weights/*.safetensors
+/scrawler/weights/vocab.json
+/scrawler-output/
