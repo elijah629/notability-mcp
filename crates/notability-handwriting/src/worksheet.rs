@@ -3,7 +3,7 @@ use std::{fmt::Write as _, fs, path::Path};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 
-use crate::ink::{self, Stroke};
+use crate::{ink::{self, Stroke}, math_scale::{ENGLISH_LINE_POINTS, MATH_EM_POINTS}};
 
 pub enum Part<'a> {
     Text(&'a str),
@@ -153,9 +153,14 @@ fn lines(
             generate(&text, false, index)?
         };
         let [l, t, r, b] = ink::bounds(&strokes)?;
-        let target_height = if math { 19.0 } else { 15.0 };
-        let scale = (target_height / (b - t).max(0.0001)).min(available / (r - l).max(0.0001));
+        let scale = if math {
+            // Math already arrives in calibrated ems. Never re-fit each formula.
+            MATH_EM_POINTS
+        } else {
+            (ENGLISH_LINE_POINTS / (b - t).max(0.0001)).min(available / (r - l).max(0.0001))
+        };
         let width = (r - l) * scale;
+        ensure!(!math || width <= available, "Equation is too wide at the shared scale; split it into an aligned display or use a smaller explicit object size");
         if x + width > available && !row.is_empty() {
             flush(&mut lines, &mut row, height);
             x = 0.0;
@@ -193,8 +198,8 @@ pub fn flow(
     for LineLayout { strokes, height } in lines(parts, 480.0, generate)? {
         for mut stroke in strokes {
             for [x, py] in &mut stroke {
-                *x /= 15.0;
-                *py = (*py + y) / 15.0;
+                *x /= ENGLISH_LINE_POINTS;
+                *py = (*py + y) / ENGLISH_LINE_POINTS;
             }
             combined.push(stroke);
         }

@@ -19,6 +19,8 @@ burn = { workspace = true, features = ["std"] }
 half = "2.7"
 image.workspace = true
 rand.workspace = true
+ratex-layout = "0.1"
+ratex-parser = "0.1"
 safetensors = "0.8"
 serde.workspace = true
 serde_json.workspace = true

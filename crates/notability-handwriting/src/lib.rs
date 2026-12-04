@@ -1,6 +1,7 @@
 pub mod ink;
 mod layers;
 mod models;
+mod math_scale;
 mod tracer;
 pub mod worksheet;
 pub mod writer;

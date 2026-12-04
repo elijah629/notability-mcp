@@ -17,3 +17,7 @@ Run the MCP server with `NOTABILITY_PROFILE=1` to emit local, content-free `phas
 Long worksheets can set `background: true` and poll `get_job`, just like composition. Four or more display equations use a background job by default; `background: false` requests the original synchronous result. A background job changes response timing, not render quality.
 
 DiffMath reuses the prompt's alignment, attention masks and cross-attention key/value projections across diffusion steps. It does not change the weights, seed, precision, guidance or step count. Set `NOTABILITY_DISABLE_MATH_CACHE=1` for the uncached comparison path.
+
+### Consistent math size
+
+Handwritten math uses one math-em scale in worksheets, mixed English/math ink and explicitly positioned handwritten equations. Math layout estimates the nominal expression extent, then scales all of its original pen strokes uniformly. A line containing a fraction or a superscript is allowed to be taller; it is not squeezed into the same bounding-box height as a lone variable. Small glyph differences are inherent in the model. For long math that cannot fit at the shared worksheet size, split it into shorter display equations rather than relying on automatic shrinking. Use an explicit object size when different sizing is intentional.

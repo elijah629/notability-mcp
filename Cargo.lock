@@ -4770,6 +4770,8 @@ dependencies = [
  "notability-library",
  "notability-note",
  "rand 0.8.8",
+ "ratex-layout",
+ "ratex-parser",
  "safetensors 0.8.0",
  "serde",
  "serde_json",

@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     ENGLISH_STEPS, MATH_STEPS, Math, Sample,
-    ink::{self, Stroke},
+    ink::Stroke,
     reference_lines, select_device,
     worksheet::{self, Part},
     writer::{Reference as EncodedReference, Writer},
@@ -199,7 +199,7 @@ impl Models {
             Engine::English(writer, reference, steps, attempts) => crate::profile::measure("english.segment.total", || {
                 Ok(writer.generate(text, reference, seed, *steps, *attempts)?.strokes)
             }),
-            Engine::Math(runner, steps) => runner.strokes(text, *steps, seed),
+            Engine::Math(runner, steps) => crate::math_scale::in_em(text, runner.strokes(text, *steps, seed)?),
         }
     }
 
@@ -255,12 +255,10 @@ impl Models {
         );
         if raw_math {
             let mut strokes = self.mixed_segment( text, true, style, math_style, seed)?;
-            let [left, top, right, bottom] = ink::bounds(&strokes)?;
-            let scale = (bottom - top).max((right - left) / 32.0).max(0.0001);
-            strokes.retain(|stroke| !stroke.is_empty());
+            let scale = crate::math_scale::MATH_EM_POINTS / crate::math_scale::ENGLISH_LINE_POINTS;
             for [x, y] in strokes.iter_mut().flatten() {
-                *x = (*x - left) / scale;
-                *y = (*y - top) / scale;
+                *x *= scale;
+                *y *= scale;
             }
             return Ok(strokes);
         }
