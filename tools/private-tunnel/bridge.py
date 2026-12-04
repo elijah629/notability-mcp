@@ -1,0 +1,250 @@
+"""Private Secure MCP Tunnel version adapter and raw file delivery."""
+import base64
+import binascii
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+LEGACY = "2025-03-26"
+MODERN = "2026-07-28"
+PRIVATE_CACHE = {"ttlMs": 0, "cacheScope": "private"}
+CHUNK_BYTES = 8 * 1024
+MAX_CHUNK_BYTES = 64 * 1024
+INLINE_BYTES = 12 * 1024
+AUTHORS = {"append_ink", "compose_document", "create_worksheet"}
+FILE_INSTRUCTIONS = (
+    "To deliver files in ChatGPT, use the client's file-creation or code tool to "
+    "base64-decode the original bytes into separate files with the supplied names "
+    "and extensions. Use files[].base64 when present. Otherwise call get_file, "
+    "starting at offset 0 and following next_offset until null. Decode each "
+    "chunk separately, validate its sha256, concatenate in byte-offset order "
+    "and verify the final byte count. In ChatGPT, save to /mnt/data when a Python "
+    "file tool is available and return normal sandbox download links for the "
+    ".note and PDF, not base64, export IDs, a widget or a browser URL. Do not "
+    "recreate the note or claim an attachment is ready before the files exist. "
+    "If the client cannot create a file, state that limitation."
+)
+
+
+def emit(stream, msg):
+    stream.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def response(id_, result):
+    return {"jsonrpc": "2.0", "id": id_, "result": result}
+
+
+def error(id_, code, message):
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+
+
+def describe(result):
+    tools = result.get("tools", [])
+    result["tools"] = [tool for tool in tools if tool.get("name") != "download_link"]
+    for tool in result["tools"]:
+        name = tool.get("name")
+        if name not in AUTHORS | {"get_job", "get_file", "get_files"}:
+            continue
+        if name == "get_file":
+            tool["description"] = (
+                "Read original file bytes as base64 with byte offsets, total size and a chunk SHA-256. "
+                "Use the client's file tool to produce a real downloadable attachment. "
+                "Request another chunk at next_offset until it is null. Do not paste base64 in chat."
+            )
+            tool["inputSchema"]["properties"]["max_bytes"] = {
+                "type": "integer", "minimum": 1, "maximum": MAX_CHUNK_BYTES, "default": CHUNK_BYTES,
+                "description": "Maximum decoded bytes in this chunk. Lower it if the chat tool output is truncated.",
+            }
+        elif name == "get_job":
+            tool["description"] = (
+                "Poll a pending Notability job at its indicated interval. On completion returns file "
+                "descriptors and inline bytes for small files. Save the original note and PDF as native "
+                "chat attachments via the file-creation tool; call get_file for any remaining bytes."
+            )
+        elif name == "get_files":
+            tool["description"] = "List original file names, formats and byte sizes. Use get_file for their bytes."
+        else:
+            tool["description"] = tool.get("description", "") + (
+                " Return the actual files as downloadable chat attachments, not a custom card. "
+                "Use the inline bytes or get_file, then decode into client files. "
+                "For a pending job, wait for get_job and attach both outputs when complete."
+            )
+
+
+def original_chunk(payload, limit):
+    raw = base64.b64decode(payload["base64"], validate=True)
+    offset, total = payload["offset"], payload["total_bytes"]
+    if offset + len(raw) > total or (not raw and offset < total):
+        raise ValueError("Invalid original file payload")
+    raw = raw[:limit]
+    end = offset + len(raw)
+    return {**payload, "base64": base64.b64encode(raw).decode("ascii"),
+            "chunk_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+            "next_offset": end if end < total else None}
+
+
+def metadata_only(result):
+    for file in result.get("files", []):
+        for key in ("url", "download_url", "expires_in"):
+            file.pop(key, None)
+
+
+def authoring_reply(result, read):
+    if result.get("status") == "pending":
+        return
+    if result.get("status") == "completed":
+        result = result.get("result", {})
+    id_ = result.get("id")
+    if not isinstance(id_, str):
+        return
+    metadata_only(result)
+    budget = INLINE_BYTES
+    for entry in result.get("files", []):
+        size, format_ = entry.get("bytes"), entry.get("format")
+        if not isinstance(size, int) or not 0 <= size <= budget or not isinstance(format_, str):
+            continue
+        try:
+            blob = original_chunk(read(id_, format_), MAX_CHUNK_BYTES)
+        except (KeyError, TypeError, ValueError, binascii.Error):
+            continue  # Preserve the export even if inline delivery fails.
+        if blob["total_bytes"] != size or blob["next_offset"] is not None or blob["offset"] != 0:
+            continue
+        entry.update(base64=blob["base64"], sha256=blob["sha256"])
+        budget -= size
+
+
+def main():
+    env = os.environ.copy()
+    for secret in ("CONTROL_PLANE_API_KEY", "OPENAI_API_KEY"):
+        env.pop(secret, None)
+    command = sys.argv[1:] or ["notability-mcp", "stdio"]
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, encoding="utf-8", env=env)
+    initialized = None
+    modern = False
+    private_id = 0
+
+    def child_call(req):
+        emit(child.stdin, req)
+        for raw in child.stdout:
+            reply = json.loads(raw)
+            if reply.get("id") == req["id"]:
+                return reply
+            emit(sys.stdout, reply)
+        raise EOFError
+
+    def initialize_child():
+        nonlocal initialized
+        if initialized is None:
+            hello = {"jsonrpc": "2.0", "id": "bridge-initialize", "method": "initialize",
+                     "params": {"protocolVersion": LEGACY, "capabilities": {},
+                                "clientInfo": {"name": "notability-tunnel-adapter", "version": "2"}}}
+            initialized = child_call(hello)["result"]
+            instructions = initialized.get("instructions", "")
+            initialized["instructions"] = f"{instructions} {FILE_INSTRUCTIONS}".strip()
+            emit(child.stdin, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def read_bytes(file_id, format_):
+        nonlocal private_id
+        private_id += 1
+        req = {"jsonrpc": "2.0", "id": f"notability-file-{private_id}", "method": "tools/call",
+               "params": {"name": "get_file", "arguments": {"id": file_id, "format": format_, "offset": 0}}}
+        return child_call(req)["result"]["structuredContent"]
+
+    try:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+                if not isinstance(req, dict):
+                    raise ValueError
+            except ValueError:
+                emit(sys.stdout, error(None, -32600, "Invalid JSON-RPC request"))
+                continue
+            method, id_ = req.get("method"), req.get("id")
+            if method in ("server/discover", "initialize"):
+                if "id" not in req:
+                    continue
+                initialize_child()
+                modern = method == "server/discover"
+                if modern:
+                    meta = {}
+                    if "serverInfo" in initialized:
+                        meta["io.modelcontextprotocol/serverInfo"] = initialized["serverInfo"]
+                    payload = {"resultType": "complete", **PRIVATE_CACHE, "supportedVersions": [MODERN, LEGACY],
+                               "capabilities": initialized.get("capabilities", {}), "_meta": meta,
+                               "instructions": initialized["instructions"]}
+                else:
+                    payload = initialized
+                emit(sys.stdout, response(id_, payload))
+                continue
+            if method == "notifications/initialized":
+                continue
+            if method in ("resources/list", "resources/templates/list", "resources/read") and "id" in req:
+                if method == "resources/read":
+                    emit(sys.stdout, error(id_, -32602, "No UI resources; use get_file for original file bytes"))
+                else:
+                    key = "resources" if method == "resources/list" else "resourceTemplates"
+                    emit(sys.stdout, response(id_, {key: [], **({"resultType": "complete", **PRIVATE_CACHE} if modern else {})}))
+                continue
+            if initialized is None:
+                if method not in ("tools/list", "tools/call", "ping") or "id" not in req:
+                    if "id" in req:
+                        emit(sys.stdout, error(id_, -32002, "Server must be discovered or initialized first"))
+                    continue
+                initialize_child()  # The control plane may retain discovery between restarts.
+                modern = True
+            if "id" not in req:
+                emit(child.stdin, req)
+                continue
+            params = req.get("params") or {}
+            name = params.get("name")
+            is_file = method == "tools/call" and name in {"download_link", "get_file"}
+            if is_file:
+                args = dict(params.get("arguments") or {})
+                limit = args.pop("max_bytes", CHUNK_BYTES)
+                if type(limit) is not int or not 1 <= limit <= MAX_CHUNK_BYTES:
+                    emit(sys.stdout, error(id_, -32602, "max_bytes must be an integer from 1 to 65536"))
+                    continue
+                req = {**req, "params": {**params, "name": "get_file", "arguments": args}}
+            reply = child_call(req)
+            result = reply.get("result")
+            if isinstance(result, dict):
+                if method == "tools/list":
+                    describe(result)
+                    if modern:
+                        result.update(PRIVATE_CACHE)
+                elif method == "tools/call" and not result.get("isError"):
+                    payload = result.get("structuredContent")
+                    if isinstance(payload, dict):
+                        if is_file:
+                            payload = original_chunk(payload, limit)
+                        elif name in AUTHORS | {"get_job"}:
+                            authoring_reply(payload, read_bytes)
+                        elif name == "get_files":
+                            metadata_only(payload)
+                        if is_file or name in AUTHORS | {"get_job", "get_files"}:
+                            result["structuredContent"] = payload
+                            result["content"] = [{"type": "text", "text": (
+                                "Original file transfer data is in the structured result."
+                            )}]
+                if modern:
+                    result.setdefault("resultType", "complete")
+            emit(sys.stdout, reply)
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, KeyError, ValueError, BrokenPipeError):
+        print("Notability tunnel adapter lost the local MCP connection", file=sys.stderr)
+        sys.exit(1)
