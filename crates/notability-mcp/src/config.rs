@@ -30,11 +30,13 @@ struct ServerConfig {
     browser_downloads: bool,
     #[serde(default = "default_retention")]
     export_retention_seconds: u64,
+    #[serde(default)]
+    upload_hosts: Vec<String>,
 }
 
 fn default_retention() -> u64 { 86_400 }
 impl Default for ServerConfig {
-    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, export_retention_seconds: default_retention() } }
+    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
 }
 
 #[derive(Deserialize)]
@@ -54,6 +56,7 @@ pub struct Config {
     pub output: PathBuf,
     pub index: PathBuf,
     pub export_retention_seconds: u64,
+    pub upload_hosts: Vec<String>,
     pub assets: PathBuf,
     pub listen: Option<SocketAddr>,
     pub public_url: Option<String>,
@@ -80,6 +83,7 @@ impl Config {
             output: library.generated,
             index: library.state.join("search.sqlite3"),
             export_retention_seconds: file.mcp.export_retention_seconds,
+            upload_hosts: file.mcp.upload_hosts,
             assets: library.assets,
             public_url: file.mcp.public_url,
             listen: file.mcp.listen,

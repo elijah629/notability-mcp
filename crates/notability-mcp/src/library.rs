@@ -271,8 +271,21 @@ pub fn cleanup(config: &Config) -> Result<()> {
 /// Explicitly a PDF-based copy, not lossless native editing.
 pub fn compose(config: &Config, mut spec: Value, source_pdf: Option<&str>) -> Result<Value> {
     let Some(source) = source_pdf else { return author(config, spec, None); };
-    let (pdf, _) = file(config, source, "pdf")?;
+    let pdf = source_pdf_path(config, source)?;
+    compose_pdf(config, spec, &pdf, Some(source))
+}
+
+fn source_pdf_path(config: &Config, source: &str) -> Result<PathBuf> {
+    if let Ok((path,_)) = file(config, source, "pdf") { return Ok(path); }
+    if let Ok((path,_)) = file(config, source, "generated_pdf") { return Ok(path); }
+    ensure!(source.len() == 32 && source.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid import ID");
+    ensure!(!expired(&config.output.join(source), config.export_retention_seconds)?, "Import expired");
+    resolve(&config.output, &Path::new(source).join("import.pdf"))
+}
+
+pub fn compose_pdf(config: &Config, mut spec: Value, pdf: &Path, source: Option<&str>) -> Result<Value> {
     let pages = spec.get_mut("pages").and_then(Value::as_array_mut).context("Expected pages")?;
+    ensure!(pages.len() == pdf_pages(pdf)?, "Provide one page entry per source page to preserve every page");
     for (i, page) in pages.iter_mut().enumerate() {
         let page = page.as_object_mut().context("Expected page object")?;
         ensure!(!page.contains_key("background") || page["background"].is_null(), "Source PDF conflicts with an explicit background");
@@ -298,5 +311,51 @@ pub fn compose(config: &Config, mut spec: Value, source_pdf: Option<&str>) -> Re
         fs::remove_file(source)?;
         Ok(())
     })?;
+    if let Some(source) = source {
+        if source.len() == 32 && source.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let dir = config.output.join(source);
+            if resolve(&dir, Path::new("import.pdf")).is_ok() { let _ = fs::remove_dir_all(dir); }
+        }
+    }
     Ok(json!({"id":id,"title":doc.title,"source":source,"source_mode":"pdf_background","files":available(config,&id)}))
+}
+
+fn pdf_info(pdf: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("pdfinfo").env("LC_ALL","C").args(args).arg(pdf).output()?;
+    ensure!(out.status.success(), "Unable to inspect PDF");
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn pdf_pages(pdf: &Path) -> Result<usize> {
+    pdf_info(pdf, &[])?.lines().find_map(|line| line.strip_prefix("Pages:"))
+        .context("PDF has no page count")?.trim().parse().context("Invalid page count")
+}
+
+/// Inspect a library PDF or an imported PDF and return a bounded raster preview.
+pub fn inspect(config: &Config, id: Option<&str>, uploaded: Option<&Path>, page: usize) -> Result<(Value, Vec<u8>)> {
+    let (id,pdf) = if let Some(uploaded) = uploaded {
+        let id = artifact(config, |stage| {
+            ensure!((1..=200).contains(&pdf_pages(uploaded)?), "PDF must have 1 to 200 pages");
+            fs::copy(uploaded, stage.join("import.pdf"))?;
+            Ok(())
+        })?;
+        let pdf = source_pdf_path(config,&id)?;
+        (id,pdf)
+    } else {
+        let id = id.context("Provide a document ID or PDF attachment")?;
+        (id.to_owned(),source_pdf_path(config,id)?)
+    };
+    let pages = pdf_pages(&pdf)?;
+    ensure!((1..=pages).contains(&page), "Page out of bounds; pages are 1-indexed");
+    let p = page.to_string();
+    let info = pdf_info(&pdf,&["-f",&p,"-l",&p])?;
+    let scratch = tempfile::tempdir_in(&config.output)?;
+    let prefix = scratch.path().join("page");
+    let status = std::process::Command::new("pdftoppm")
+        .args(["-f",&p,"-l",&p,"-singlefile","-scale-to","1200","-png"])
+        .arg(&pdf).arg(&prefix).status()?;
+    ensure!(status.success(), "Unable to render PDF page");
+    let image = fs::read(prefix.with_extension("png"))?;
+    ensure!(image.len() <= 8*1024*1024, "Preview exceeds 8 MiB");
+    Ok((json!({"id":id,"pages":pages,"page":page,"geometry":info.lines().filter(|l| l.starts_with("Page") && (l.contains("size:") || l.contains("rot:"))).collect::<Vec<_>>(),"coordinate_system":"page-local, origin top left; note width is 610 points on letter paper or 593.33 on A4; scale PDF height proportionally"}),image))
 }

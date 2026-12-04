@@ -2,6 +2,7 @@ mod config;
 mod http;
 mod library;
 mod index;
+mod upload;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -100,6 +101,8 @@ struct Create {
     document: notability_note::Document,
     /// Optional library note ID whose rendered PDF becomes the background. This creates a PDF-based copy, not an editable copy of original objects. Supply one page entry per desired original page.
     source_pdf: Option<String>,
+    /// Optional client-uploaded PDF. Mutually exclusive with source_pdf.
+    file: Option<upload::Attachment>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -133,6 +136,18 @@ struct AppendInk {
     strokes: Vec<Value>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct Inspect {
+    /// A synced note, generated export, or temporary import ID.
+    id: Option<String>,
+    /// Optional client-uploaded PDF.
+    file: Option<upload::Attachment>,
+    /// One-based page number.
+    #[serde(default = "first_page")]
+    page: usize,
+}
+fn first_page() -> usize { 1 }
+
 fn reply(result: Value) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::structured(result))
 }
@@ -154,8 +169,16 @@ impl Server {
                 if let Ok(Err(error)) = result { eprintln!("Library maintenance failed: {error:#}"); }
             }
         });
+        let mut tool_router = Self::tool_router();
+        for name in ["compose_document", "inspect_document"] {
+            if let Some(route) = tool_router.map.get_mut(name) {
+                let mut meta = rmcp::model::Meta::new();
+                meta.insert("openai/fileParams".into(), serde_json::json!(["file"]));
+                route.attr.meta = Some(meta);
+            }
+        }
         Self { config, http, work: Arc::new(Semaphore::new(8)),
-            authoring: Arc::new(Semaphore::new(1)), downloads, tool_router: Self::tool_router() }
+            authoring: Arc::new(Semaphore::new(1)), downloads, tool_router }
     }
 
     async fn run(&self, author: bool, action: impl FnOnce(&Config) -> Result<Value> + Send + 'static) -> Result<CallToolResult, ErrorData> {
@@ -188,8 +211,9 @@ impl Server {
     }
 
     #[tool(description = "List the native note, PDF and Markdown files available for a note ID.", annotations(read_only_hint = true, open_world_hint = false))]
-    async fn get_note_files(&self, Parameters(input): Parameters<NoteId>) -> Result<CallToolResult, ErrorData> {
-        self.run(false, move |config| library::files(config, &input.id)).await
+    async fn get_files(&self, Parameters(input): Parameters<NoteId>) -> Result<CallToolResult, ErrorData> {
+        let downloads = self.downloads.clone();
+        self.run(false, move |config| downloads.with_links(config, library::files(config, &input.id)?)).await
     }
 
     #[tool(description = "Read searchable Markdown and timestamped recording transcripts for a note ID.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -211,11 +235,31 @@ impl Server {
     #[tool(description = "Compose and export a native .note and PDF in one call. Batch all handwriting, shapes and text in the document. Optionally use a library PDF as the background; original backups are never changed.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn compose_document(&self, Parameters(input): Parameters<Create>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
+        ensure!(!(input.file.is_some() && input.source_pdf.is_some()), "Choose one source").map_err(user_error)?;
+        let uploaded = match input.file { Some(file) => Some(upload::pdf(&self.config,file).await.map_err(user_error)?), None => None };
         let downloads = self.downloads.clone();
         self.run(true, move |config| {
-            let result = library::compose(config, serde_json::to_value(input.document)?, input.source_pdf.as_deref())?;
+            let spec = serde_json::to_value(input.document)?;
+            let result = if let Some(file) = uploaded { library::compose_pdf(config,spec,file.path(),None)? } else { library::compose(config, spec, input.source_pdf.as_deref())? };
             downloads.with_links(config, result)
         }).await
+    }
+
+    #[tool(description = "Inspect a synced note, temporary import, generated PDF or attached PDF. Returns page geometry and an image. Use the returned ID as source_pdf for composition.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    async fn inspect_document(&self, Parameters(input): Parameters<Inspect>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        ensure!(input.id.is_some() != input.file.is_some(), "Provide exactly one document source").map_err(user_error)?;
+        if input.file.is_some() { self.can_write(&context).map_err(user_error)?; }
+        let uploaded = match input.file { Some(file) => Some(upload::pdf(&self.config,file).await.map_err(user_error)?), None => None };
+        let config = self.config.clone();
+        let permit = self.work.clone().try_acquire_owned().map_err(|_| ErrorData::internal_error("Server is busy",None))?;
+        let (result,image) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            library::inspect(&config,input.id.as_deref(),uploaded.as_ref().map(|f| f.path()),input.page)
+        }).await.map_err(|_| ErrorData::internal_error("Worker failed",None))?.map_err(user_error)?;
+        use base64::Engine;
+        let mut result = CallToolResult::structured(result);
+        result.content.push(rmcp::model::Content::image(base64::engine::general_purpose::STANDARD.encode(image),"image/png"));
+        Ok(result)
     }
 
     #[tool(description = "Generate editable pen strokes from English mixed with LaTeX. Use $...$ inline or $$...$$ on its own line.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
@@ -254,7 +298,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 

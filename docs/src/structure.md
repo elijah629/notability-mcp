@@ -1,6 +1,6 @@
 # Workspace and library
 
-One Cargo workspace and one Nix flake live at the root of the `handwriting-models` checkout. The project, service, and package names use `notability-mcp` and the `notability-` prefix.
+One Cargo workspace and one Nix flake live at the root of the `notability-mcp` checkout. The project, service, and package names use `notability-mcp` and the `notability-` prefix.
 
 | Crate | Responsibility |
 | --- | --- |
@@ -22,7 +22,8 @@ library/
 ├── cubecl.toml
 ├── Raw/
 ├── Processed/
-├── Generated/
+├── Authoring/
+│   └── Exports/
 ├── Assets/
 ├── Models/
 │   ├── scrawler/
@@ -40,7 +41,7 @@ library/
 
 - `Raw/` stores original `.note`, `.pdf`, and Markdown files. Subfolders preserve your collection layout.
 - `Processed/` stores PDFs, searchable Markdown, recording transcripts, and processing output for each original.
-- `Generated/` stores authored notes, document JSON, and worksheet PDFs under IDs returned by MCP.
+- `Authoring/Exports/` stores temporary imports and final native notes and PDFs under random IDs. Exports expire automatically. Run `sh tools/migrate-library.sh library` while services are stopped to preserve older generated files in `Authoring/LegacyExports/`.
 - `Assets/` contains source images and PDF backgrounds for native note authoring.
 - `Models/` contains deployed weights, photo and stroke references, and the transcription models. Downloads may also live under its `.cache/` folder.
 - `State/` contains the ingestion database, optional ASR vocabulary, and local service output such as LaunchAgent manifests and logs.
