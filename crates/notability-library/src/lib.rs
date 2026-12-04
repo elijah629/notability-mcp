@@ -39,17 +39,21 @@ impl Library {
             ensure!(path.canonicalize()? == path, "Managed folder must not traverse a symlink: {}", path.display());
             Ok(path)
         };
-        for (old, new) in [("Raw","notability"),("Models","ml/models"),("Training","ml/diffmath")] {
+        for (old, new) in [("Raw","notability"),("Models","ml"),("Training","ml/diffmath")] {
             if root.join(old).exists() && !root.join(new).exists() {
                 anyhow::bail!("Legacy library detected; stop services and run tools/migrate-library.sh");
             }
         }
         let exports = folder("authoring/exports")?;
+        folder("ml/scrawler")?;
+        folder("ml/diffmath")?;
+        folder("ml/parakeet")?;
+        ensure!(!root.join("ml/models").exists() && !root.join("ml/downloads").exists(), "Run tools/migrate-library.sh to consolidate the ML directories");
         Ok(Self {
             raw: folder("notability")?,
             processed: folder("processed")?,
-            models: folder("ml/models")?,
-            styles: folder("ml/styles")?,
+            models: folder("ml")?,
+            styles: folder("ml/scrawler/styles")?,
             assets: folder("assets")?,
             generated: exports,
             state: folder("state")?,

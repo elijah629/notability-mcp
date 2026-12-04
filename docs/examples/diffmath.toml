@@ -176,4 +176,4 @@ seed = 2026
 
 [export]
 # Native inference-only deployment bundle; not a resumable training checkpoint.
-path = "../models/diffmath/math.safetensors"
+path = "math.safetensors"

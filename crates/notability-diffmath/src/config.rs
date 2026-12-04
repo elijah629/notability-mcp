@@ -85,7 +85,7 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Export { pub path: PathBuf }
 impl Default for Export {
-    fn default() -> Self { Self { path: "../models/diffmath/math.safetensors".into() } }
+    fn default() -> Self { Self { path: "math.safetensors".into() } }
 }
 
 impl Config {

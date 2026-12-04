@@ -98,7 +98,7 @@ private func tokenGroups(_ tokens: [TokenTiming]) -> [[TokenTiming]] {
         }
         guard args == ["--prepare"] || args.count == 2 else { throw Failure.arguments }
         let root = URL(fileURLWithPath:
-            ProcessInfo.processInfo.environment["NOTABILITY_MODELS_DIR"] ?? "library/ml/models",
+            ProcessInfo.processInfo.environment["NOTABILITY_MODELS_DIR"] ?? "library/ml",
             isDirectory: true).appendingPathComponent("parakeet", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let asrDirectory = root.appendingPathComponent(

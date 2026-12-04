@@ -5,6 +5,7 @@ import argparse
 import json
 import hashlib
 import tempfile
+import shutil
 from pathlib import Path
 
 import torch
@@ -30,20 +31,25 @@ def main():
                         help="managed library directory")
     args = parser.parse_args()
     ml = args.library / "ml"
-    downloads = ml / "downloads" / "scrawler" / "huggingface"
-    output = ml / "models" / "scrawler"
+    output = ml / "scrawler"
     output.mkdir(parents=True, exist_ok=True)
     # Stage the complete conversion before replacing any deployed file.
     staging = tempfile.TemporaryDirectory(prefix=".scrawler-", dir=output.parent)
     stage = Path(staging.name)
     vocab = None
     for name, (source, key) in FILES.items():
-        if args.download_cache:
-            path = args.download_cache / f"{name}.pt"
-        else:
+        path = (args.download_cache or output) / f"{name}.pt"
+        if not path.is_file():
+            if args.download_cache:
+                raise FileNotFoundError(path)
             from huggingface_hub import hf_hub_download
-            path = hf_hub_download(repo_id=REPO, revision=REVISION, filename=source,
-                                   cache_dir=downloads)
+            # Use a temporary HF cache; retain just the named source checkpoint.
+            with tempfile.TemporaryDirectory(prefix=".download-", dir=output) as cache:
+                downloaded = hf_hub_download(repo_id=REPO, revision=REVISION, filename=source,
+                                             cache_dir=cache)
+                temporary = Path(cache) / f"{name}.pt"
+                shutil.copyfile(downloaded, temporary)
+                temporary.replace(path)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if "itos" in checkpoint:
             if vocab is not None and checkpoint["itos"] != vocab:

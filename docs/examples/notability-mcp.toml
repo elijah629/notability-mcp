@@ -24,7 +24,7 @@ pdftotext = "pdftotext"
 # secret_env = "NOTABILITY_INTROSPECTION_SECRET"
 # subjects = ["your-oauth-subject"]
 
-## Weight paths are relative to library/ml/models; references to library/ml/styles.
+## Weight paths are relative to library/ml; references to library/ml/scrawler/styles.
 [handwriting.english]
 model = "scrawler"
 weights = "scrawler"
@@ -32,7 +32,7 @@ weights = "scrawler"
 # attempts = 1
 
 [[handwriting.english.references]]
-# Put a cropped image of your handwriting in library/ml/styles/.
+# Put a cropped image of your handwriting in library/ml/scrawler/styles/.
 path = "sample.jpg"
 # text = "Optional sample transcription"
 
