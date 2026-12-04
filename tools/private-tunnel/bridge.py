@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 LEGACY = "2025-03-26"
 MODERN = "2026-07-28"
@@ -232,7 +233,9 @@ def main():
                     emit(sys.stdout, error(id_, -32602, "max_bytes must be an integer from 1 to 65536"))
                     continue
                 req = {**req, "params": {**params, "name": "get_file", "arguments": args}}
+            started = time.monotonic_ns()
             reply = child_call(req)
+            elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
             result = reply.get("result")
             if isinstance(result, dict):
                 if method == "tools/list":
@@ -242,6 +245,8 @@ def main():
                 elif method == "tools/call" and not result.get("isError"):
                     payload = result.get("structuredContent")
                     if isinstance(payload, dict):
+                        if name in AUTHORS | {"generate_ink"}:
+                            payload.setdefault("elapsed_ms", elapsed_ms)
                         if is_file:
                             payload = original_chunk(payload, limit)
                         elif name in AUTHORS | {"get_job"}:
