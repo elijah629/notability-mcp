@@ -240,7 +240,7 @@ pub fn transcribe(
             .env("NOTABILITY_VOCABULARY_CONTEXT", note_context)
             .env("NOTABILITY_VOCABULARY_FILE", &vocabulary_file)
             .env("NOTABILITY_VOCABULARY_CONTEXTS", &vocabulary_contexts)
-            .env("NOTABILITY_MODELS_DIR", config.root_dir.join("Models"))
+            .env("NOTABILITY_MODELS_DIR", config.root_dir.join("ml/models"))
             .env("TMPDIR", files.path()),
         "Parakeet TDT v3",
         files.path(),

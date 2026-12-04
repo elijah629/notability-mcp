@@ -55,12 +55,13 @@ enum Engine {
 
 pub struct Models {
     root: PathBuf,
+    references_root: PathBuf,
     styles: BTreeMap<String, Style>,
     engines: Mutex<HashMap<String, Engine>>,
 }
 
 impl Engine {
-    fn load(root: &Path, style: &Style) -> Result<Self> {
+    fn load(root: &Path, references_root: &Path, style: &Style) -> Result<Self> {
         match style {
             Style::Scrawler {
                 weights,
@@ -73,7 +74,7 @@ impl Engine {
                 let weights = root.join(weights);
                 ensure!(
                     weights.is_dir() && weights.canonicalize()? == weights,
-                    "Scrawler weights folder is unavailable inside Models"
+                    "Scrawler weights folder is unavailable inside ml/models"
                 );
                 let photos = references.iter().any(|reference| !reference.strokes);
                 for filename in [
@@ -95,7 +96,8 @@ impl Engine {
                 let samples = references
                     .iter()
                     .map(|reference| {
-                        let path = resolve(root, &reference.path)?;
+                        let relative = reference.path.strip_prefix("styles").unwrap_or(&reference.path);
+                        let path = resolve(references_root, relative)?;
                         let sample = if reference.strokes {
                             Sample::Strokes(path)
                         } else {
@@ -130,7 +132,7 @@ impl Engine {
 }
 
 impl Models {
-    pub fn new(root: PathBuf, styles: BTreeMap<String, Style>) -> Result<Self> {
+    pub fn new(root: PathBuf, references_root: PathBuf, styles: BTreeMap<String, Style>) -> Result<Self> {
         for style in styles.values() {
             match style {
                 Style::Scrawler {
@@ -168,7 +170,7 @@ impl Models {
                 }
             }
         }
-        Ok(Self { root, styles, engines: Mutex::default() })
+        Ok(Self { root, references_root, styles, engines: Mutex::default() })
     }
 
     fn segment(&self, text: &str, math: bool, name: &str, seed: u64) -> Result<Vec<Stroke>> {
@@ -185,7 +187,7 @@ impl Models {
             .lock()
             .map_err(|_| anyhow::anyhow!("Handwriting runner failed"))?;
         if !engines.contains_key(name) {
-            let engine = Engine::load(&self.root, style)
+            let engine = Engine::load(&self.root, &self.references_root, style)
                 .with_context(|| format!("Load handwriting style {name:?}"))?;
             engines.insert(name.to_owned(), engine);
         }

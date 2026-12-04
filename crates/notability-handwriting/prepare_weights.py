@@ -27,8 +27,9 @@ def main():
     parser.add_argument("--library", type=Path, default=Path("library"),
                         help="managed library directory")
     args = parser.parse_args()
-    models = args.library / "Models"
-    output = models / "scrawler"
+    ml = args.library / "ml"
+    downloads = ml / "downloads" / "scrawler" / "huggingface"
+    output = ml / "models" / "scrawler"
     output.mkdir(parents=True, exist_ok=True)
     vocab = None
     for name, (source, key) in FILES.items():
@@ -37,7 +38,7 @@ def main():
         else:
             from huggingface_hub import hf_hub_download
             path = hf_hub_download(repo_id=REPO, revision=REVISION, filename=source,
-                                   cache_dir=models / ".cache" / "huggingface")
+                                   cache_dir=downloads)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if "itos" in checkpoint:
             if vocab is not None and checkpoint["itos"] != vocab:
@@ -49,7 +50,10 @@ def main():
             if not k.startswith(("enc.proj.", "enc.cls."))
         }
         save_file(tensors, output / f"{name}.safetensors")
+    if vocab is None:
+        raise ValueError("No vocabulary found in source checkpoints")
     (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False) + "\n")
+    (output / "manifest.json").write_text(json.dumps({"source": REPO, "revision": REVISION, "format": "safetensors", "components": {name: source for name, (source, _) in FILES.items()}}, indent=2) + "\n")
 
 
 if __name__ == "__main__":

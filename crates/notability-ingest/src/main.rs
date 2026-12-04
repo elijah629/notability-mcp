@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Create Raw and Processed, generate the backup account and store its password in Keychain.
+    /// Create notability and processed, generate the backup account and store its password in Keychain.
     Setup {
         root: PathBuf,
         #[arg(long, default_value_t = config::listen())]
@@ -58,7 +58,7 @@ enum Action {
     Run {
         #[arg(long)]
         once: bool,
-        /// Watch the managed Raw folder without running the backup endpoint.
+        /// Watch the managed notability folder without running the backup endpoint.
         #[arg(long, conflicts_with = "once")]
         local: bool,
     },

@@ -174,10 +174,10 @@ impl Config {
     }
 
     pub fn source_dir(&self) -> PathBuf {
-        self.root_dir.join("Raw")
+        self.root_dir.join("notability")
     }
     pub fn processed_dir(&self) -> PathBuf {
-        self.root_dir.join("Processed")
+        self.root_dir.join("processed")
     }
 
     pub fn reconcile(&self) -> Duration {

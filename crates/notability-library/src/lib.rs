@@ -23,6 +23,7 @@ pub struct Library {
     pub raw: PathBuf,
     pub processed: PathBuf,
     pub models: PathBuf,
+    pub styles: PathBuf,
     pub assets: PathBuf,
     pub generated: PathBuf,
     pub state: PathBuf,
@@ -34,19 +35,23 @@ impl Library {
         let root = root.canonicalize()?;
         let folder = |name| -> Result<PathBuf> {
             let path = root.join(name);
-            private_dir(&path, false)?;
+            private_dir(&path, true)?;
             Ok(path)
         };
-        let authoring = folder("Authoring")?;
-        let exports = authoring.join("Exports");
-        private_dir(&exports, false)?;
+        for (old, new) in [("Raw","notability"),("Models","ml/models"),("Training","ml/diffmath")] {
+            if root.join(old).exists() && !root.join(new).exists() {
+                anyhow::bail!("Legacy library detected; stop services and run tools/migrate-library.sh");
+            }
+        }
+        let exports = folder("authoring/exports")?;
         Ok(Self {
-            raw: folder("Raw")?,
-            processed: folder("Processed")?,
-            models: folder("Models")?,
-            assets: folder("Assets")?,
+            raw: folder("notability")?,
+            processed: folder("processed")?,
+            models: folder("ml/models")?,
+            styles: folder("ml/styles")?,
+            assets: folder("assets")?,
             generated: exports,
-            state: folder("State")?,
+            state: folder("state")?,
             root,
         })
     }

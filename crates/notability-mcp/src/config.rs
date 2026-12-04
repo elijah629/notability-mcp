@@ -75,7 +75,7 @@ impl Config {
             .map_err(|error| anyhow::anyhow!("Invalid config: {}", error.message()))?;
         let library = Library::open(&base.join(file.library.root))?;
         anyhow::ensure!((3600..=604800).contains(&file.mcp.export_retention_seconds), "Export retention must be 1 hour to 7 days");
-        let handwriting = Models::new(library.models, file.handwriting)?;
+        let handwriting = Models::new(library.models, library.styles, file.handwriting)?;
         Ok(Self {
             root: library.root,
             raw: library.raw,
