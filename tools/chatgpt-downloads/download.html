@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Notability download</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:12px;line-height:1.45}
+p{margin:4px 0 9px} button,a{font:inherit}
+</style>
+<strong id="filename">Notability file</strong>
+<p id="status" role="status">Waiting for file details…</p>
+<button id="prepare" type="button" disabled>Prepare download</button>
+<button id="host-download" type="button" hidden>Download file</button>
+<a id="download" hidden>Download file</a>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const post = val => parent.postMessage({jsonrpc:"2.0", ...val}, "*");
+const pending = new Map();
+const limit = 20 * 1024 * 1024;
+let serial = 1, info = null, hostCaps = {}, readyFile = null;
+function rpc(method, params) {
+  const id = serial++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {pending.delete(id); reject(new Error("ChatGPT did not return the file."));}, 65000);
+    pending.set(id, {resolve, reject, timer});
+    post({id,method,params});
+  });
+}
+function details(result) {
+  const item = result?._meta?.notabilityDownload || window.openai?.toolResponseMetadata?.notabilityDownload;
+  if (!item || typeof item.id !== "string" || typeof item.format !== "string" || typeof item.name !== "string") return;
+  info = item;
+  $("filename").textContent = item.name;
+  $("status").textContent = "Download directly from the private Notability connection.";
+  $("prepare").disabled = false;
+}
+window.addEventListener("message", event => {
+  if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+  const msg = event.data;
+  if (pending.has(msg.id) && !msg.method) {
+    const job = pending.get(msg.id); pending.delete(msg.id); clearTimeout(job.timer);
+    if (msg.error) job.reject(new Error("ChatGPT could not retrieve the file."));
+    else job.resolve(msg.result);
+  } else if (msg.method === "ui/notifications/tool-result") {
+    details(msg.params);
+  } else if (msg.method === "ui/resource-teardown" && msg.id != null) {
+    post({id:msg.id, result:{}});
+  }
+});
+const resize = () => post({method:"ui/notifications/size-changed",params:{height:document.body.scrollHeight+26,width:document.body.scrollWidth}});
+window.addEventListener("openai:set_globals", event => details({_meta:event.detail?.globals?.toolResponseMetadata}));
+details(null);
+rpc("ui/initialize",{appInfo:{name:"Notability Downloads",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  .then(result => {hostCaps = result?.hostCapabilities || {}; post({method:"ui/notifications/initialized"}); resize(); new ResizeObserver(resize).observe(document.body);})
+  .catch(() => {if (!info) $("status").textContent = "The ChatGPT host did not open the download card.";});
+function decoded(result) {
+  if (result?.isError) throw new Error("The file is unavailable or the export expired.");
+  return result?.structuredContent || result?.result?.structuredContent ||
+    JSON.parse(result?.content?.find(block => block.type === "text")?.text || "{}");
+}
+$("prepare").addEventListener("click", async () => {
+  const item = info; if (!item) return;
+  $("prepare").disabled = true; $("download").hidden = true; $("host-download").hidden = true;
+  $("status").textContent = "Preparing the file…";
+  try {
+    let offset = 0, total, type;
+    const chunks = [];
+    while (true) {
+      const args = {id:item.id,format:item.format,offset};
+      const result = await rpc("tools/call",{name:"get_file",arguments:args})
+        .catch(err => {
+          if (typeof window.openai?.callTool !== "function") throw err;
+          return window.openai.callTool("get_file",args);
+        });
+      const part = decoded(result);
+      if (part.id !== item.id || part.format !== item.format || part.offset !== offset ||
+          !Number.isSafeInteger(part.total_bytes) || part.total_bytes < 0 || part.total_bytes > limit ||
+          (total !== undefined && total !== part.total_bytes) || typeof part.base64 !== "string" ||
+          part.base64.length > 100000) throw new Error("The file is invalid or exceeds the 20 MiB download limit.");
+      total = part.total_bytes; type = part.mime_type;
+      const raw = atob(part.base64);
+      if (raw.length > 65536 || offset+raw.length > total) throw new Error("Unexpected file chunk.");
+      chunks.push(Uint8Array.from(raw, c => c.charCodeAt(0)));
+      const next = offset+raw.length;
+      if (part.next_offset == null) {
+        if (next !== total) throw new Error("The transfer was incomplete.");
+        break;
+      }
+      if (next <= offset || part.next_offset !== next || next >= total) throw new Error("Unexpected file offset.");
+      offset = next; $("status").textContent = "Preparing the file… " + Math.floor(100*offset/total) + "%";
+    }
+    const name = item.name.replace(/[\x00-\x1f\x7f/\\]/g,"_");
+    const file = new File(chunks, name, {type: typeof type === "string" ? type : "application/octet-stream"});
+    readyFile = file;
+    if (hostCaps.downloadFile) {
+      $("host-download").hidden = false; $("status").textContent = "File ready.";
+    } else if (window.openai?.uploadFile && window.openai?.getFileDownloadUrl) {
+      const {fileId} = await window.openai.uploadFile(file, {library:false});
+      const {downloadUrl} = await window.openai.getFileDownloadUrl({fileId});
+      if (typeof downloadUrl !== "string" || new URL(downloadUrl).protocol !== "https:") throw new Error("ChatGPT did not return a usable download.");
+      const a = $("download"); a.href=downloadUrl; a.download=name; a.hidden=false;
+      $("status").textContent = "File ready.";
+    } else {
+      $("status").textContent = "The file was retrieved, but this Chat host does not provide a download action for this card.";
+    }
+  } catch (err) {
+    $("status").textContent = err instanceof Error ? err.message : "The download failed.";
+    $("prepare").disabled = false;
+  }
+  resize();
+});
+$("host-download").addEventListener("click", async () => {
+  if (!readyFile || !hostCaps.downloadFile) return;
+  $("host-download").disabled=true;
+  try {
+    const bytes = new Uint8Array(await readyFile.arrayBuffer());
+    const pieces=[];
+    for(let i=0;i<bytes.length;i+=16384) pieces.push(String.fromCharCode(...bytes.subarray(i,i+16384)));
+    const result=await rpc("ui/download-file",{contents:[{type:"resource",resource:{
+      uri:"file:///"+encodeURIComponent(readyFile.name), mimeType:readyFile.type, blob:btoa(pieces.join(""))
+    }}]});
+    $("status").textContent=result?.isError ? "ChatGPT did not save the file." : "Download requested.";
+  } catch (_) { $("status").textContent="ChatGPT could not save the file."; }
+  $("host-download").disabled=false;
+  resize();
+});
+</script>
