@@ -1,13 +1,15 @@
 #!/bin/sh
 # Stop ingest, MCP and training before running. No originals are deleted.
 set -eu
-exec python3 - "${1:-library}" <<'PY'
+exec python3 - "${1:-library}" "${2:-}" <<'PY'
 import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
 import uuid
+import shutil
+import filecmp
 from contextlib import closing
 
 root = Path(sys.argv[1]).resolve()
@@ -59,7 +61,61 @@ move(root/'authoring/Exports',root/'authoring/exports')
 move(root/'authoring/LegacyExports',root/'authoring/legacy-exports')
 move(root/'Generated',root/'authoring/legacy-exports')
 move(root/'ml/models/styles',root/'ml/styles')
-move(root/'ml/models/.cache',root/'ml/downloads/scrawler')
+# Move the old ML layout by family, without overwriting any existing files.
+ml = root/'ml'
+def merge(src, dst):
+    if not src.exists() and not src.is_symlink():
+        return
+    if src.is_symlink():
+        raise SystemExit(f"Refusing symlink: {src}")
+    if not dst.exists():
+        move(src,dst)
+        return
+    if dst.is_symlink():
+        raise SystemExit(f"Refusing destination symlink: {dst}")
+    if src.is_dir() and dst.is_dir():
+        for item in list(src.iterdir()):
+            merge(item,dst/item.name)
+        src.rmdir()
+    elif src.is_file() and dst.is_file() and filecmp.cmp(src,dst,shallow=False):
+        src.unlink()  # identical bytes already preserved at destination
+    else:
+        raise SystemExit(f"Conflicting model files: {src} and {dst}")
+
+if sys.argv[2] not in ('','--remove-diffink'):
+    raise SystemExit("Expected optional --remove-diffink")
+# DiffInk is unused. Delete only these explicitly identified obsolete folders
+# when the operator requests removal.
+for obsolete in [ml/'downloads/scrawler/diffink',ml/'models/diffink',ml/'diffink',ml/'scrawler/diffink',ml/'models/.cache/diffink',ml/'models/.cache/scrawler/diffink']:
+    if obsolete.exists() or obsolete.is_symlink():
+        if sys.argv[2] != '--remove-diffink':
+            raise SystemExit(f"Unused DiffInk at {obsolete}; rerun with --remove-diffink to delete it")
+        if obsolete.is_symlink():
+            obsolete.unlink()
+        else:
+            shutil.rmtree(obsolete)
+        print(f"Removed unused {obsolete.relative_to(root)}")
+
+merge(ml/'models/scrawler',ml/'scrawler')
+merge(ml/'models/diffmath',ml/'diffmath')
+merge(ml/'models/parakeet',ml/'parakeet')
+merge(ml/'styles',ml/'scrawler/styles')
+for source in [ml/'downloads/scrawler/scrawler-downloads',ml/'models/.cache/scrawler-downloads',ml/'downloads/scrawler']:
+    if source.is_dir():
+        for name in ('writer','planner','style','recognizer','tracer','restorer'):
+            merge(source/f'{name}.pt',ml/'scrawler'/f'{name}.pt')
+        if source.name == 'scrawler-downloads' and not any(source.iterdir()):
+            source.rmdir()
+# Retain any other downloaded material, including the HF cache, within
+# Scrawler's family rather than losing unknown local assets.
+merge(ml/'models/.cache',ml/'scrawler/download-cache')
+merge(ml/'downloads/scrawler',ml/'scrawler/download-cache')
+# Refuse unknown model families rather than leaving a silently ignored folder.
+for old in [ml/'models',ml/'downloads']:
+    if old.is_dir():
+        if any(old.iterdir()):
+            raise SystemExit(f"Unrecognized files remain in {old}; move them manually")
+        old.rmdir()
 
 training = root/'ml/diffmath'
 data = training/'data'
@@ -92,6 +148,7 @@ def training_config(text):
         standard_data = not re.search(r'(?m)^\s*dataset_dir\s*=',body) or re.search(r'(?m)^\s*dataset_dir\s*=\s*["\']data["\']',body)
         if not re.search(r'(?m)^\s*prepared_dir\s*=',body) and standard_data:
             text = text[:section.start(1)]+'prepared_dir = "prepared"\n'+text[section.start(1):]
+    text = text.replace('../models/diffmath/math.safetensors','math.safetensors')
     return text
 
 if training.is_dir():
@@ -102,7 +159,8 @@ if training.is_dir():
 def service_config(text):
     for old,new in [
         ('"State/','"state/'),("'State/","'state/"),
-        ('"Models/','"ml/models/'),("'Models/","'ml/models/"),
+        ('"Models/','"ml/'),("'Models/","'ml/"),
+        ('"ml/models/','"ml/'),("'ml/models/","'ml/"),
     ]:
         text=text.replace(old,new)
     return text
@@ -114,7 +172,7 @@ if db_path.is_file():
         db.execute("UPDATE metadata SET value=? WHERE key='identity' AND value=?",(new_identity,old_identity))
         db.commit()
 
-for folder in ('notability','processed','authoring/exports','assets','state','ml/models','ml/styles','ml/downloads','ml/diffmath/data','ml/diffmath/prepared','ml/diffmath/runs'):
+for folder in ('notability','processed','authoring/exports','assets','state','ml/scrawler','ml/scrawler/styles','ml/parakeet','ml/diffmath/data','ml/diffmath/prepared','ml/diffmath/runs'):
     (root/folder).mkdir(parents=True,exist_ok=True)
 print("Migration complete. Existing checkpoints, backup notes and processing state preserved.")
 print("Review custom absolute paths in TOMLs and regenerate service manifests before restarting.")

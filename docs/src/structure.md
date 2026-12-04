@@ -28,33 +28,32 @@ library/
 ├── assets/                    # Authoring inputs
 ├── state/                     # Databases, service helpers and logs
 └── ml/
-    ├── downloads/
-    │   └── scrawler/huggingface/
-    ├── models/
-    │   ├── scrawler/          # Converted inference tensors, vocab, manifest
-    │   ├── diffmath/          # Inference-only math.safetensors
-    │   └── parakeet/          # Ready-to-run Core ML assets
-    ├── styles/                # Personal reference images and ink
+    ├── scrawler/
+    │   ├── *.pt               # Original source checkpoints
+    │   ├── *.safetensors      # Converted inference weights
+    │   ├── vocab.json
+    │   ├── manifest.json
+    │   └── styles/            # Personal handwriting references
+    ├── parakeet/              # ASR and CTC Core ML models
     └── diffmath/
+        ├── math.safetensors   # Deployable native inference bundle
         ├── diffmath.toml
         ├── cubecl.toml
         ├── vocab.json
-        ├── data/              # Original dataset archives / custom source JSONL
-        ├── prepared/          # Fingerprinted native databases by dataset
-        │   └── unions/        # Fingerprinted combined corpora
-        └── runs/              # Checkpoints, optimizer, caches and logs
+        ├── data/              # Original dataset archives
+        ├── prepared/          # Fingerprinted native databases
+        │   └── unions/
+        └── runs/              # Checkpoints, optimizers, logs
 ```
 
 Managed directory names are lowercase. Original note names and collection subfolders are unchanged. WebDAV stores backups directly in `notability/`. MCP authoring never writes into that tree or `processed/`.
 
-Only the service config, required `ml/models/` and `ml/styles/` need copying to an inference host. Training archives, corpora and optimizer state remain on the training host. Downloaded Scrawler source checkpoints are kept separately from converted weights. Parakeet's Core ML downloads are already inference-ready and go directly into its model directory.
-
-The trainer resolves paths relative to its TOML; the service resolves weights relative to `ml/models/`, and references relative to `ml/styles/`. The optional `[export].path` is relative to the training config. The library is Git-ignored.
+Only the service config and required inference files need copying to the Mac. Scrawler source checkpoints and DiffMath training archives, corpora and optimizer state are not needed for inference. The trainer resolves paths relative to its TOML; the service resolves weights relative to `ml/` and reference images relative to `ml/scrawler/styles/`. The optional `[export].path` is relative to the training config. The library is Git-ignored.
 
 Stop ingestion, MCP and training before migration:
 
 ```sh
-sh tools/migrate-library.sh library
+sh tools/migrate-library.sh library --remove-diffink
 ```
 
 The script does not delete original data; it refuses conflicting destinations and preserves old generated documents. Default training corpora and checkpoint paths are migrated without changing fingerprints. Review custom absolute paths in your TOMLs and regenerate service manifests containing old paths.

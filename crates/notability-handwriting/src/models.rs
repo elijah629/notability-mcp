@@ -74,7 +74,7 @@ impl Engine {
                 let weights = root.join(weights);
                 ensure!(
                     weights.is_dir() && weights.canonicalize()? == weights,
-                    "Scrawler weights folder is unavailable inside ml/models"
+                    "Scrawler weights folder is unavailable inside ml"
                 );
                 let photos = references.iter().any(|reference| !reference.strokes);
                 for filename in [

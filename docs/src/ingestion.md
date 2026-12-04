@@ -18,7 +18,7 @@ install -m 755 target/parakeet/release/notability-parakeet library/state/bin/
 library/state/bin/notability-parakeet --prepare
 ```
 
-Preparation downloads Parakeet and its vocabulary rescoring models into `library/ml/models/parakeet/`. Ingestion runs Core ML transcription with those models, then indexes the recording text alongside the note. Put global vocabulary terms in `library/state/vocabulary.txt`, one per line. Optional topic-specific terms go in `library/state/vocabulary-contexts.json`, where each key is a case-insensitive substring of the note context and each value is an array of terms.
+Preparation downloads Parakeet and its vocabulary rescoring models into `library/ml/parakeet/`. Ingestion runs Core ML transcription with those models, then indexes the recording text alongside the note. Put global vocabulary terms in `library/state/vocabulary.txt`, one per line. Optional topic-specific terms go in `library/state/vocabulary-contexts.json`, where each key is a case-insensitive substring of the note context and each value is an array of terms.
 
 For OCR on scanned PDFs, build the Vision helper with `swiftc -O tools/parakeet/notability-ocr.swift -o library/state/bin/notability-ocr`, then set `ocr_cli = "state/bin/notability-ocr"`. Configure `ffmpeg` and `pdftotext` in `[ingest]`.
 
