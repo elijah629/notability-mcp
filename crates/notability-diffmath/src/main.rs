@@ -40,7 +40,7 @@ Usage: nix run .#notability-train -- [--config PATH] <action>
   evaluate   Measure held-out losses
   export-inference RUN  Package trained DiT and VAE weights
 
-Config selection: --config PATH, then DIFFMATH_CONFIG, then library/Training/diffmath.toml.
+Config selection: --config PATH, then DIFFMATH_CONFIG, then library/ml/diffmath/diffmath.toml.
 Relative paths are based at the training configuration directory.";
 
 const FINETUNE_USAGE: &str = "\
@@ -353,14 +353,13 @@ fn run() -> Result<()> {
 
     match action {
         Action::ExportInference(source) => {
-            let output_dir = training_dir
-                .parent()
-                .context("Training needs a library root")?
-                .join("Models/diffmath");
-            std::fs::create_dir_all(&output_dir)?;
-            let output = output_dir.join("math.safetensors");
+            let output = settings.export.path.clone();
+            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            ensure!(output.extension().is_some_and(|e| e == "safetensors"), "Export path must end in .safetensors");
             training::export_inference(&source, &output)?;
-            crate::term_out!("Exported {}", output.display());
+            crate::term_out!("Exported {}", output.canonicalize()?.display());
         }
         Action::Status(run) => training::status(&run)?,
         Action::ModelStatus(stage, run) => training::status_stage(&run, Some(stage))?,

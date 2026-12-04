@@ -5,8 +5,8 @@ root = "."
 listen = "127.0.0.1:18765"
 ffmpeg = "ffmpeg"
 pdftotext = "pdftotext"
-# The macOS transcription helper defaults to State/bin/notability-parakeet.
-# ocr_cli = "State/bin/notability-ocr"
+# The macOS transcription helper defaults to state/bin/notability-parakeet.
+# ocr_cli = "state/bin/notability-ocr"
 
 [mcp]
 # Local MCP clients can use stdio directly.
@@ -24,6 +24,7 @@ pdftotext = "pdftotext"
 # secret_env = "NOTABILITY_INTROSPECTION_SECRET"
 # subjects = ["your-oauth-subject"]
 
+## Weight paths are relative to library/ml/models; references to library/ml/styles.
 [handwriting.english]
 model = "scrawler"
 weights = "scrawler"
@@ -31,8 +32,8 @@ weights = "scrawler"
 # attempts = 1
 
 [[handwriting.english.references]]
-# Put a cropped image of your handwriting in library/Models/styles/.
-path = "styles/sample.jpg"
+# Put a cropped image of your handwriting in library/ml/styles/.
+path = "sample.jpg"
 # text = "Optional sample transcription"
 
 [handwriting.math]

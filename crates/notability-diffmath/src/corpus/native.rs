@@ -379,14 +379,16 @@ fn import_one(data: &Data, name: &str) -> Result<PathBuf> {
     digest.update(serde_json::to_vec(&(FORMAT, name, data.max_points, data.max_tokens, data.point_spacing, data.prepare_limit_per_split))?);
     digest.update(hash_file(&archive)?);
     let fingerprint = format!("{:x}", digest.finalize());
-    let output = folder.join(format!("prepared-{fingerprint}.sqlite"));
+    let prepared = data.prepared_dataset(name);
+    fs::create_dir_all(&prepared)?;
+    let output = prepared.join(format!("prepared-{fingerprint}.sqlite"));
     if output.is_file() {
         ensure!(metadata(&output)?.fingerprint == fingerprint, "invalid prepared dataset");
         crate::term_err!("{name}: using {}", output.display());
         return Ok(output);
     }
     crate::term_err!("Importing {name} directly from {} ({} CPU workers)", archive.display(), rayon::current_num_threads());
-    let temp = tempfile::Builder::new().prefix(".import-").tempdir_in(&folder)?;
+    let temp = tempfile::Builder::new().prefix(".import-").tempdir_in(&prepared)?;
     let path = temp.path().join("prepared.sqlite");
     let mut db = Connection::open(&path)?;
     db.execute_batch(CREATE)?;
@@ -440,7 +442,7 @@ pub fn prepare_selected(data: &Data, names: &[String]) -> Result<PathBuf> {
     if let Some(allowed) = &allowed { digest.update(b"vocab-allowlist-v1"); digest.update(serde_json::to_vec(allowed)?); }
     for path in &paths { digest.update(metadata(path)?.fingerprint.as_bytes()); }
     let fingerprint = format!("{:x}", digest.finalize());
-    let cache = data.dataset_dir.join(".cache");
+    let cache = data.union_cache();
     fs::create_dir_all(&cache)?;
     let output = cache.join(format!("union-{fingerprint}.sqlite"));
     if output.exists() {

@@ -49,7 +49,7 @@ pub(super) fn prepare_selected(data: &crate::config::Data, names: &[String]) -> 
         inputs.push((name, path));
     }
     let fingerprint = format!("{:x}", key.finalize());
-    let cache = data.dataset_dir.join(".cache");
+    let cache = data.union_cache();
     fs::create_dir_all(&cache)?;
     let output = cache.join(format!("union-{fingerprint}.sqlite"));
     if output.exists() {

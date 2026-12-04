@@ -684,6 +684,7 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
     // Existing checkpoints can still reference the old MathWriting database
     // even after the raw archives and converted datasets have been reorganized.
     for candidate in [
+        cfg.data.prepared_dataset("mathwriting").join("mathwriting.sqlite"),
         cfg.data.dataset_dir.join("mathwriting.sqlite"),
         cfg.data.dataset_dir.join("mathwriting").join("mathwriting.sqlite"),
         PathBuf::from("data/mathwriting.sqlite"),
@@ -696,6 +697,8 @@ pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
     }
     let filename = format!("union-{}.sqlite", saved.corpus);
     let path = [
+        cfg.data.union_cache().join(&filename),
+        PathBuf::from("prepared/unions").join(&filename),
         cfg.data.dataset_dir.join(".cache").join(&filename),
         cfg.data.dataset_dir.join("datasets").join(".cache").join(&filename),
         PathBuf::from("data/datasets/.cache").join(&filename),

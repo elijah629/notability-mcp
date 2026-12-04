@@ -12,7 +12,7 @@ use crate::{
     optim::OptimizerConfig,
 };
 
-pub const CONFIG_PATH: &str = "library/Training/diffmath.toml";
+pub const CONFIG_PATH: &str = "library/ml/diffmath/diffmath.toml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +77,15 @@ pub struct Config {
     pub finetune: Option<Finetune>,
     #[serde(default)]
     pub evaluation: Evaluation,
+    #[serde(default)]
+    pub export: Export,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Export { pub path: PathBuf }
+impl Default for Export {
+    fn default() -> Self { Self { path: "../models/diffmath/math.safetensors".into() } }
 }
 
 impl Config {
@@ -177,6 +186,8 @@ pub struct Data {
     pub archive: PathBuf,
     pub database: PathBuf,
     pub dataset_dir: PathBuf,
+    /// Optional separate root for processed dataset databases and unions.
+    pub prepared_dir: Option<PathBuf>,
     pub vocab_file: Option<PathBuf>,
     #[serde(skip)]
     pub migrate_data: bool,
@@ -196,6 +207,7 @@ impl Default for Data {
             archive: "data/mathwriting/mathwriting-2024.tgz".into(),
             database: "data/mathwriting/mathwriting.sqlite".into(),
             dataset_dir: "data".into(),
+            prepared_dir: None,
             vocab_file: None,
             migrate_data: false,
             prepare_splits: ["train", "valid", "test"].map(str::to_owned).to_vec(),
@@ -211,6 +223,12 @@ impl Default for Data {
 }
 
 impl Data {
+    pub fn prepared_dataset(&self, name: &str) -> PathBuf {
+        self.prepared_dir.as_deref().unwrap_or(&self.dataset_dir).join(name)
+    }
+    pub fn union_cache(&self) -> PathBuf {
+        self.prepared_dir.as_ref().map(|p| p.join("unions")).unwrap_or_else(|| self.dataset_dir.join(".cache"))
+    }
     pub fn validate_prepare(&self) -> Result<()> {
         validate_splits(&self.prepare_splits, SPLITS)?;
         ensure!(

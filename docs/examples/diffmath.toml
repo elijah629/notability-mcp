@@ -9,8 +9,9 @@ memory_efficient_attention = false
 
 [data]
 archive = "data/mathwriting/mathwriting-2024.tgz"
-database = "data/mathwriting/mathwriting.sqlite"
+database = "prepared/mathwriting/mathwriting.sqlite"
 dataset_dir = "data"
+prepared_dir = "prepared"
 # Pass --vocab vocab.json for the filtered multi-dataset recipe.
 # Optional: vocab_file, prepare_limit_per_split, train_max_examples.
 prepare_splits = ["train", "valid", "test"]
@@ -172,3 +173,7 @@ split = "valid"
 batch_size = 16
 # max_batches = 32
 seed = 2026
+
+[export]
+# Native inference-only deployment bundle; not a resumable training checkpoint.
+path = "../models/diffmath/math.safetensors"
