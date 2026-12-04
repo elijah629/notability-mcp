@@ -2,7 +2,9 @@
 from pathlib import Path
 import os
 
-URI = "ui://widget/notability-download-v2.html"
+URI = "ui://widget/notability-export-v4.html"
+AUTHOR = {"compose_document", "create_worksheet"}
+GENERATED = {"generated", "generated_pdf"}
 OLD_URI = "ui://notability/download.html"
 MIME = "text/html;profile=mcp-app"
 LIMIT = 20 * 1024 * 1024
@@ -19,11 +21,11 @@ def resource(method, params):
         return {"resources": [RESOURCE]}
     if method == "resources/templates/list":
         return {"resourceTemplates": []}
-    if method == "resources/read" and params.get("uri") in (URI, OLD_URI, "ui://widget/notability-download.html"):
+    if method == "resources/read" and params.get("uri") in (URI, OLD_URI, "ui://widget/notability-download.html", "ui://widget/notability-download-v2.html", "ui://widget/notability-export-v3.html"):
         ui = {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}
         meta = {
             "ui": ui,
-            "openai/widgetDescription": "Private Notability downloads. Click Prepare download, then Download file.",
+            "openai/widgetDescription": "Native Notability and PDF exports, delivered privately in the same ChatGPT card.",
             "openai/widgetPrefersBorder": True,
             "openai/widgetCSP": {"connect_domains": [], "resource_domains": []},
             "openai/ui": {"availableDisplayModes": ["inline"]},
@@ -42,17 +44,53 @@ def resource(method, params):
 
 def describe(result):
     for tool in result.get("tools", []):
-        meta = tool.setdefault("_meta", {}) if tool.get("name") in ("download_link", "get_file") else None
-        if tool.get("name") == "download_link":
-            meta.update({"ui": UI, "openai/outputTemplate": URI})
+        name = tool.get("name")
+        if name in AUTHOR or name == "download_link":
+            tool.setdefault("_meta", {}).update({"ui": UI, "openai/outputTemplate": URI})
+        if name == "download_link":
             tool["description"] = (
-                "Show a private Download button in ChatGPT for the exact existing note or export. "
-                "Invoke this tool when the user requests a downloadable file. It returns an in-Chat "
-                "button instead of a public URL. Do not substitute base64 or write a new copy."
+                "Show a private Download button in ChatGPT for an existing note or earlier export. "
+                "New worksheets and documents already return a card with both files; do not call this tool again for those."
             )
-        elif tool.get("name") == "get_file":
-            meta["openai/widgetAccessible"] = True
+        elif name in AUTHOR:
+            tool["description"] += (
+                " In ChatGPT this tool directly returns one download card for the native .note and PDF. "
+                "The card follows background jobs automatically. Do not call download_link or print base64 for these files."
+            )
+        elif name in ("get_file", "get_job"):
+            tool.setdefault("_meta", {})["openai/widgetAccessible"] = True
     return result
+
+
+def card_files(result):
+    id_ = result.get("id")
+    if not isinstance(id_, str):
+        return []
+    return [
+        {"id": id_, "name": f["name"], "format": f["format"], "bytes": f.get("bytes")}
+        for f in result.get("files", [])
+        if f.get("format") in GENERATED and isinstance(f.get("name"), str)
+    ]
+
+
+def authoring_reply(reply):
+    """Preserve the Rust result and add only the private card payload."""
+    result = reply.get("structuredContent")
+    if reply.get("isError") or not isinstance(result, dict):
+        return reply
+    if result.get("status") == "pending" and isinstance(result.get("job_id"), str):
+        state = {"job": result["job_id"], "status": "pending"}
+        message = "The export card will follow the job and offer both files when ready."
+    else:
+        files = card_files(result)
+        if not files:
+            return reply
+        state = {"files": files, "status": "completed"}
+        message = "Open the attached Notability export card to save the original editable note and PDF."
+    reply.setdefault("_meta", {})["notabilityExport"] = state
+    result["delivery"] = "chatgpt_widget"
+    reply.setdefault("content", []).append({"type": "text", "text": message})
+    return reply
 
 
 def delivery(id_, format_, result):
@@ -70,7 +108,7 @@ def delivery(id_, format_, result):
         "markdown": "Notability.md", "source_markdown": "Notability.md",
     }.get(format_, "Notability")
     return {
-        "content": [{"type": "text", "text": "The file is ready in the private Notability download card. No public URL was issued."}],
+        "content": [{"type": "text", "text": "The original file is available to the private Notability download card. No public URL was issued."}],
         "structuredContent": {"delivery": "chatgpt_widget", "name": name, "bytes": size},
         "_meta": {"notabilityDownload": {"id": id_, "format": format_, "name": name}},
     }

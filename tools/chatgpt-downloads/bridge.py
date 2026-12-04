@@ -111,6 +111,8 @@ def main():
                             reply["result"].update(PRIVATE_CACHE)
                     elif download and not reply["result"].get("isError"):
                         reply["result"] = web.delivery(file_id, format_, reply["result"].get("structuredContent") or {})
+                    elif method == "tools/call" and params.get("name") in web.AUTHOR:
+                        web.authoring_reply(reply["result"])
                 if reply.get("id") == id_ and "result" in reply and modern:
                     if isinstance(reply["result"], dict):
                         reply["result"].setdefault("resultType", "complete")
