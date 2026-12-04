@@ -9,6 +9,6 @@ test -e library/cubecl.toml || install -m 600 docs/examples/cubecl.toml library/
 nix run .#notability-mcp -- init
 ```
 
-Put backups in `library/Raw/` and run `nix run .#notability-ingest -- run --local`. The Apple Silicon MCP build uses Metal. The separate Linux trainer uses ROCm and exports portable models to `library/Models/`.
+Put backups in `library/notability/` and run `nix run .#notability-ingest -- run --local`. The Apple Silicon MCP build uses Metal. The separate Linux trainer uses ROCm and exports portable models to `library/ml/models/`.
 
 The [mdBook source](docs/src/SUMMARY.md) covers the [workspace and library](docs/src/structure.md), [MCP and handwriting](docs/src/mcp.md), [macOS ingestion](docs/src/ingestion.md), and [training and model transfer](docs/src/training.md).

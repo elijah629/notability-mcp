@@ -1,14 +1,120 @@
 #!/bin/sh
+# Stop ingest, MCP and training before running. No originals are deleted.
 set -eu
-root="${1:-library}"
-umask 077
-mkdir -p "$root/Authoring"
-if [ -d "$root/Generated" ]; then
-    if [ -e "$root/Authoring/LegacyExports" ]; then
-        echo "Authoring/LegacyExports already exists; move Generated manually" >&2
-        exit 1
-    fi
-    mv "$root/Generated" "$root/Authoring/LegacyExports"
-fi
-mkdir -p "$root/Authoring/Exports"
-printf '%s\n' "Raw, Processed, Models and State unchanged; old generated notes preserved in Authoring/LegacyExports."
+exec python3 - "${1:-library}" <<'PY'
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import uuid
+from contextlib import closing
+
+root = Path(sys.argv[1]).resolve()
+os.umask(0o077)
+root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+def move(src, dst):
+    # Check actual spelling rather than exists() alone on case-insensitive APFS.
+    if not src.parent.is_dir() or src.name not in os.listdir(src.parent):
+        return
+    if src.is_symlink():
+        raise SystemExit(f"Refusing symlink: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        if not src.samefile(dst) or src.parent != dst.parent or src.name.lower() != dst.name.lower():
+            raise SystemExit(f"Both paths exist; resolve manually: {src} -> {dst}")
+        if src.name == dst.name:
+            return
+        temp = src.with_name(".migrate-" + uuid.uuid4().hex)
+        src.rename(temp)
+        try:
+            temp.rename(dst)
+        except BaseException:
+            temp.rename(src)
+            raise
+    else:
+        src.rename(dst)
+    print(f"{src.relative_to(root)} -> {dst.relative_to(root)}")
+
+# Verify the existing ingest database is associated with this library.
+old_identity = f"folders-v1\n{root/'Raw'}\n{root/'Processed'}"
+new_identity = f"folders-v1\n{root/'notability'}\n{root/'processed'}"
+for candidate in [root/'State/state.sqlite3', root/'state/state.sqlite3']:
+    if candidate.is_file():
+        with closing(sqlite3.connect(candidate)) as db:
+            row = db.execute("SELECT value FROM metadata WHERE key='identity'").fetchone()
+            if row and row[0] not in (old_identity, new_identity):
+                raise SystemExit("Ingestion database belongs to a different library. Review its identity before migration.")
+        break
+
+for old,new in [
+    ("Raw","notability"),("Processed","processed"),
+    ("State","state"),("Assets","assets"),
+    ("Authoring","authoring"),("Models","ml/models"),
+    ("Training","ml/diffmath"),
+]:
+    move(root/old,root/new)
+move(root/'authoring/Exports',root/'authoring/exports')
+move(root/'authoring/LegacyExports',root/'authoring/legacy-exports')
+move(root/'Generated',root/'authoring/legacy-exports')
+move(root/'ml/models/styles',root/'ml/styles')
+move(root/'ml/models/.cache',root/'ml/downloads/scrawler')
+
+training = root/'ml/diffmath'
+data = training/'data'
+prepared = training/'prepared'
+# Preserve the exact fingerprint-keyed union used by existing training runs.
+move(data/'.cache',prepared/'unions')
+if data.is_dir():
+    for folder in data.iterdir():
+        if folder.is_dir() and not folder.is_symlink():
+            for db in folder.glob('prepared-*.sqlite'):
+                move(db,prepared/folder.name/db.name)
+# Legacy single-dataset database stays in place because custom configs may use it.
+
+def update(path, transform):
+    if not path.is_file():
+        return
+    old = path.read_text()
+    new = transform(old)
+    if old != new:
+        temp = path.with_name('.migrate-'+uuid.uuid4().hex)
+        temp.write_text(new)
+        temp.chmod(path.stat().st_mode & 0o777)
+        os.replace(temp,path)
+
+def training_config(text):
+    # Configure the derived-data root only for the standard dataset layout.
+    section = re.search(r'(?ms)^\[data\][ \t]*\n(.*?)(?=^\[|\Z)',text)
+    if section:
+        body = section.group(1)
+        if not re.search(r'(?m)^\s*prepared_dir\s*=',body) and re.search(r'(?m)^\s*dataset_dir\s*=\s*["\']data["\']',body):
+            text = text[:section.start(1)]+'prepared_dir = "prepared"\n'+text[section.start(1):]
+    return text
+
+if training.is_dir():
+    for path in training.glob('*.toml'):
+        if path.name != 'cubecl.toml':
+            update(path,training_config)
+
+def service_config(text):
+    for old,new in [
+        ('"State/','"state/'),("'State/","'state/"),
+        ('"Models/','"ml/models/'),("'Models/","'ml/models/"),
+    ]:
+        text=text.replace(old,new)
+    return text
+
+update(root/'notability-mcp.toml',service_config)
+db_path=root/'state/state.sqlite3'
+if db_path.is_file():
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("UPDATE metadata SET value=? WHERE key='identity' AND value=?",(new_identity,old_identity))
+        db.commit()
+
+for folder in ('notability','processed','authoring/exports','assets','state','ml/models','ml/styles','ml/downloads','ml/diffmath/data','ml/diffmath/prepared','ml/diffmath/runs'):
+    (root/folder).mkdir(parents=True,exist_ok=True)
+print("Migration complete. Existing checkpoints, backup notes and processing state preserved.")
+print("Review custom absolute paths in TOMLs and regenerate service manifests before restarting.")
+PY

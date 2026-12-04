@@ -20,34 +20,44 @@ MCP loads the handwriting library in-process. The handwriting library loads the 
 library/
 ├── notability-mcp.toml
 ├── cubecl.toml
-├── Raw/
-├── Processed/
-├── Authoring/
-│   └── Exports/
-├── Assets/
-├── Models/
-│   ├── scrawler/
-│   ├── diffmath/
-│   ├── styles/
-│   └── parakeet/
-├── State/
-└── Training/
-    ├── diffmath.toml
-    ├── cubecl.toml
-    ├── vocab.json
-    ├── data/
-    └── runs/
+├── notability/                # Original WebDAV backups (read-only to MCP)
+├── processed/                 # Derived PDFs and searchable transcripts
+├── authoring/
+│   ├── exports/               # Temporary imports, jobs and exports
+│   └── legacy-exports/        # Optional preserved historical files
+├── assets/                    # Authoring inputs
+├── state/                     # Databases, service helpers and logs
+└── ml/
+    ├── downloads/
+    │   └── scrawler/huggingface/
+    ├── models/
+    │   ├── scrawler/          # Converted inference tensors, vocab, manifest
+    │   ├── diffmath/          # Inference-only math.safetensors
+    │   └── parakeet/          # Ready-to-run Core ML assets
+    ├── styles/                # Personal reference images and ink
+    └── diffmath/
+        ├── diffmath.toml
+        ├── cubecl.toml
+        ├── vocab.json
+        ├── data/              # Original dataset archives / custom source JSONL
+        ├── prepared/          # Fingerprinted native databases by dataset
+        │   └── unions/        # Fingerprinted combined corpora
+        └── runs/              # Checkpoints, optimizer, caches and logs
 ```
 
-- `Raw/` stores original `.note`, `.pdf`, and Markdown files. Subfolders preserve your collection layout.
-- `Processed/` stores PDFs, searchable Markdown, recording transcripts, and processing output for each original.
-- `Authoring/Exports/` stores temporary imports and final native notes and PDFs under random IDs. Exports expire automatically. Run `sh tools/migrate-library.sh library` while services are stopped to preserve older generated files in `Authoring/LegacyExports/`.
-- `Assets/` contains source images and PDF backgrounds for native note authoring.
-- `Models/` contains deployed weights, photo and stroke references, and the transcription models. Downloads may also live under its `.cache/` folder.
-- `State/` contains the ingestion database, optional ASR vocabulary, and local service output such as LaunchAgent manifests and logs.
-- `Training/` contains Linux-only configs, datasets, runs, optimizer checkpoints, logs, and optional progress previews. Existing historical training files, when present, are archived under `Training/.private/`.
+Managed directory names are lowercase. Original note names and collection subfolders are unchanged. WebDAV stores backups directly in `notability/`. MCP authoring never writes into that tree or `processed/`.
 
-Copy the example TOMLs from `docs/examples/` to their corresponding paths in the library. The shared service config uses `[library] root = "."` because it lives inside the managed directory. The library is Git-ignored. Cargo's build products go to `target/`.
+Only the service config, required `ml/models/` and `ml/styles/` need copying to an inference host. Training archives, corpora and optimizer state remain on the training host. Downloaded Scrawler source checkpoints are kept separately from converted weights. Parakeet's Core ML downloads are already inference-ready and go directly into its model directory.
+
+The trainer resolves paths relative to its TOML; the service resolves weights relative to `ml/models/`, and references relative to `ml/styles/`. The optional `[export].path` is relative to the training config. The library is Git-ignored.
+
+Stop ingestion, MCP and training before migration:
+
+```sh
+sh tools/migrate-library.sh library
+```
+
+The script does not delete original data; it refuses conflicting destinations and preserves old generated documents. Default training corpora and checkpoint paths are migrated without changing fingerprints. Review custom absolute paths in your TOMLs and regenerate service manifests containing old paths.
 
 ## Platform builds
 
