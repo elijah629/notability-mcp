@@ -3,7 +3,8 @@ use std::{fmt::Write as _, fs, path::Path};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 
-use crate::{ink::{self, Stroke}, math_scale::{ENGLISH_LINE_POINTS, MATH_EM_POINTS}};
+use crate::{ink::{self, Stroke}, math_scale::Segment};
+use notability_note::{HANDWRITING_PEN as PEN, HANDWRITING_SIZE as SIZE};
 
 pub enum Part<'a> {
     Text(&'a str),
@@ -88,7 +89,6 @@ fn prose<'a>(text: &'a str, parts: &mut Vec<Part<'a>>) {
 const WIDTH: f32 = 610.0;
 const HEIGHT: f32 = WIDTH * 792.0 / 612.0;
 const MARGIN: f32 = 42.0;
-const PEN: f32 = 0.92;
 
 struct LineLayout {
     strokes: Vec<Stroke>,
@@ -98,39 +98,40 @@ struct LineLayout {
 fn lines(
     parts: &[Part<'_>],
     available: f32,
-    mut generate: impl FnMut(&str, bool, usize) -> Result<Vec<Stroke>>,
+    mut generate: impl FnMut(&str, bool, usize) -> Result<Segment>,
 ) -> Result<Vec<LineLayout>> {
     let mut lines = Vec::new();
     let mut row: Vec<(Vec<Stroke>, f32)> = Vec::new();
     let mut x = 0.0;
-    let mut height = 0.0_f32;
+    let mut ascent = 0.0_f32;
+    let mut descent = 0.0_f32;
     let mut index = 0;
-    let flush = |lines: &mut Vec<LineLayout>, row: &mut Vec<(Vec<Stroke>, f32)>, height: f32| {
+    let flush = |lines: &mut Vec<LineLayout>, row: &mut Vec<(Vec<Stroke>, f32)>, ascent, descent| {
         let strokes = row
             .drain(..)
-            .flat_map(|(mut strokes, segment_height)| {
-                let offset = (height - segment_height) * 0.75;
+            .flat_map(|(mut strokes, baseline)| {
                 for [_, y] in strokes.iter_mut().flatten() {
-                    *y += offset;
+                    *y += ascent - baseline;
                 }
                 strokes
             })
             .collect();
-        lines.push(LineLayout { strokes, height });
+        lines.push(LineLayout { strokes, height: ascent + descent });
     };
     for part in parts {
         let (text, math) = match part {
             Part::Break | Part::DisplayBreak => {
                 if !row.is_empty() || matches!(part, Part::Break) {
-                    flush(&mut lines, &mut row, height);
+                    flush(&mut lines, &mut row, ascent, descent);
                 }
                 x = 0.0;
-                height = 0.0;
+                ascent = 0.0;
+                descent = 0.0;
                 continue;
             }
             Part::Space => {
                 if x > 0.0 {
-                    x += 4.5;
+                    x += SIZE * 0.28;
                 }
                 continue;
             }
@@ -138,68 +139,58 @@ fn lines(
             Part::Math(text) => (*text, true),
         };
         index += 1;
-        let strokes = if math {
+        let Segment { mut strokes, baseline } = if math {
             generate(text, true, index)?
         } else {
-            // Convert runs of spaces and tabs to the writer's single space token.
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             generate(&text, false, index)?
         };
         let [l, t, r, b] = ink::bounds(&strokes)?;
-        let scale = if math {
-            // Math already arrives in calibrated ems. Never re-fit each formula.
-            MATH_EM_POINTS
-        } else {
-            (ENGLISH_LINE_POINTS / (b - t).max(0.0001)).min(available / (r - l).max(0.0001))
-        };
-        let width = (r - l) * scale;
-        ensure!(!math || width <= available, "Equation is too wide at the shared scale; split it into an aligned display or use a smaller explicit object size");
+        let width = (r - l) * SIZE;
+        let height = (b - t) * SIZE;
+        let baseline = (baseline - t).clamp(0.0, b - t) * SIZE;
+        ensure!(width <= available, "Handwriting segment is too wide at the shared scale; split it into shorter lines");
         if x + width > available && !row.is_empty() {
-            flush(&mut lines, &mut row, height);
+            flush(&mut lines, &mut row, ascent, descent);
             x = 0.0;
-            height = 0.0;
+            ascent = 0.0;
+            descent = 0.0;
         }
-        let segment_height = (b - t) * scale;
-        height = height.max(segment_height);
-        let strokes = strokes
-            .into_iter()
-            .filter(|line| !line.is_empty())
-            .map(|stroke| {
-                stroke
-                    .into_iter()
-                    .map(|[px, py]| [x + (px - l) * scale, (py - t) * scale])
-                    .collect()
-            })
-            .collect();
-        row.push((strokes, segment_height));
+        ascent = ascent.max(baseline);
+        descent = descent.max(height - baseline);
+        for [px, py] in strokes.iter_mut().flatten() {
+            *px = x + (*px - l) * SIZE;
+            *py = (*py - t) * SIZE;
+        }
+        row.push((strokes, baseline));
         x += width;
     }
     if !row.is_empty() {
-        flush(&mut lines, &mut row, height);
+        flush(&mut lines, &mut row, ascent, descent);
     }
     ensure!(index > 0, "Provide English text or LaTeX");
     Ok(lines)
 }
 
-/// Compose a handwriting object in units of its nominal English line height.
-pub fn flow(
+/// Compose a handwriting object in shared nominal handwriting units.
+pub(crate) fn flow(
     parts: &[Part<'_>],
-    generate: impl FnMut(&str, bool, usize) -> Result<Vec<Stroke>>,
+    generate: impl FnMut(&str, bool, usize) -> Result<Segment>,
 ) -> Result<Vec<Stroke>> {
     let mut y = 0.0;
     let mut combined = Vec::new();
     for LineLayout { strokes, height } in lines(parts, 480.0, generate)? {
         for mut stroke in strokes {
             for [x, py] in &mut stroke {
-                *x /= ENGLISH_LINE_POINTS;
-                *py = (*py + y) / ENGLISH_LINE_POINTS;
+                *x /= SIZE;
+                *py = (*py + y) / SIZE;
             }
             combined.push(stroke);
         }
         y += if height == 0.0 {
             10.0
         } else {
-            height.max(15.0) + 10.0
+            height.max(SIZE) + 10.0
         };
     }
     let [left, top, _, _] = ink::bounds(&combined)?;
@@ -219,11 +210,11 @@ pub fn unit_count(parts: &[Part<'_>]) -> usize {
     parts.iter().filter(|part| matches!(part, Part::Text(_) | Part::Math(_))).count()
 }
 
-pub fn write(
+pub(crate) fn write(
     output: &Path,
     title: &str,
     parts: &[Part<'_>],
-    generate: impl FnMut(&str, bool, usize) -> Result<Vec<Stroke>>,
+    generate: impl FnMut(&str, bool, usize) -> Result<Segment>,
     update: impl Fn(Update),
 ) -> Result<()> {
     let mut pages = vec![Vec::new()];
@@ -247,7 +238,7 @@ pub fn write(
         y += if height == 0.0 {
             10.0
         } else {
-            height.max(15.0) + 10.0
+            height.max(SIZE) + 10.0
         };
     }
     drop(paginate);
@@ -333,4 +324,26 @@ fn pdf(path: &Path, pages: &[Vec<Stroke>]) -> Result<()> {
     )?;
     fs::write(path, data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_segments_share_one_baseline_without_resizing() -> Result<()> {
+        let parts = parse("try $x$")?;
+        let rows = lines(&parts, 480.0, |_, math, _| {
+            let (baseline, bottom) = if math { (0.8, 0.8) } else { (1.1, 1.3) };
+            Ok(Segment {
+                strokes: vec![vec![[0., 0.], [0.5, baseline], [1., bottom]]],
+                baseline,
+            })
+        })?;
+        assert_eq!(rows.len(), 1);
+        let strokes = &rows[0].strokes;
+        assert!((strokes[0][1][1] - strokes[1][1][1]).abs() < 1e-5);
+        assert!((strokes[1][2][1] - strokes[1][0][1] - 0.8 * SIZE).abs() < 1e-5);
+        Ok(())
+    }
 }

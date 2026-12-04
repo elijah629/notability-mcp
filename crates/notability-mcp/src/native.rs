@@ -86,8 +86,9 @@ pub enum Overlay {
         /// Remove isolated tiny dots from plain integer ink. Defaults to true.
         clean_specks: Option<bool>,
         latex: String,
-        /// Scales the ink in native page points. Defaults to 18.
+        /// Shared math and text handwriting size in native page points. Defaults to 18.
         size: Option<f32>,
+        /// Physical pen width in native page points. Defaults to 0.92 for math and text.
         width: Option<f32>,
         color: Option<Color>,
         seed: Option<u64>,
@@ -101,7 +102,9 @@ pub enum Overlay {
         /// Cell padding and alignment, used only with cell.
         fit: Option<layout::FitOptions>,
         text: String,
+        /// Shared math and text handwriting size in native page points. Defaults to 18.
         size: Option<f32>,
+        /// Physical pen width in native page points. Defaults to 0.92 for math and text.
         width: Option<f32>,
         color: Option<Color>,
         seed: Option<u64>,
@@ -501,7 +504,7 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
                             ),
                             _ => unreachable!(),
                         };
-                    let scale = scale.unwrap_or(18.0);
+                    let scale = scale.unwrap_or(notability_note::HANDWRITING_SIZE);
                     ensure!(
                         scale.is_finite() && (0.1..=300.0).contains(&scale),
                         "Handwriting size must be 0.1 to 300 points"
@@ -514,7 +517,7 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
                         cell.is_some() || fit.is_none(),
                         "Fit options require a cell"
                     );
-                    let width = width.unwrap_or(0.92);
+                    let width = width.unwrap_or(notability_note::HANDWRITING_PEN);
                     ensure!(
                         width.is_finite() && (0.05..=100.0).contains(&width),
                         "Stroke width must be 0.05 to 100 points"
@@ -594,6 +597,7 @@ pub fn write(config: &Config, input: NativeEdit, progress: Option<&Progress>) ->
                     }
                     object_layout.push(json!({
                         "page":p.page, "object_index":object_index, "bounds":bounds,
+                        "size_points":scale, "pen_width_points":width,
                         "fit_scale":fit_scale, "specks_removed":removed,
                         "first_curve":first_curve, "end_curve_exclusive":first_new_curve + strokes.len(),
                     }));

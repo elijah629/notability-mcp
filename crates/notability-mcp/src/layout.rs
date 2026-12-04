@@ -68,6 +68,8 @@ pub struct FitOptions {
     pub source_baseline_y: Option<f32>,
     /// Permit enlargement as well as shrinking. Off by default to retain ink scale.
     pub allow_upscale: bool,
+    /// Keep nominal glyph size exactly. Return an error if the padded cell is too small.
+    pub preserve_scale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -136,7 +138,11 @@ pub fn fit_to_cell(
         scale = scale.min(capacity(inner_bottom - inner_top, ink_h));
         None
     };
-    if !options.allow_upscale || scale == f64::INFINITY {
+    if options.preserve_scale {
+        ensure!(!options.allow_upscale, "preserve_scale and allow_upscale are mutually exclusive");
+        ensure!(scale >= 1.0, "Ink does not fit at the requested size; enlarge the cell or lower the shared size");
+        scale = 1.0;
+    } else if !options.allow_upscale || scale == f64::INFINITY {
         scale = scale.min(1.0);
     }
     ensure!(

@@ -174,7 +174,7 @@ impl Models {
         Ok(Self { root, references_root, styles, engines: Mutex::default() })
     }
 
-    fn segment(&self, text: &str, math: bool, name: &str, seed: u64) -> Result<Vec<Stroke>> {
+    fn segment(&self, text: &str, math: bool, name: &str, seed: u64) -> Result<crate::math_scale::Segment> {
         let style = self
             .styles
             .get(name)
@@ -197,9 +197,9 @@ impl Models {
         }
         match &engines[name] {
             Engine::English(writer, reference, steps, attempts) => crate::profile::measure("english.segment.total", || {
-                Ok(writer.generate(text, reference, seed, *steps, *attempts)?.strokes)
+                crate::math_scale::english(text, writer.generate(text, reference, seed, *steps, *attempts)?.strokes)
             }),
-            Engine::Math(runner, steps) => crate::math_scale::in_em(text, runner.strokes(text, *steps, seed)?),
+            Engine::Math(runner, steps) => crate::math_scale::math(text, runner.strokes(text, *steps, seed)?),
         }
     }
 
@@ -223,7 +223,7 @@ impl Models {
         style: Option<&str>,
         math_style: Option<&str>,
         seed: u64,
-    ) -> Result<Vec<Stroke>> {
+    ) -> Result<crate::math_scale::Segment> {
         let name = if math {
             math_style.unwrap_or("math")
         } else {
@@ -267,13 +267,7 @@ impl Models {
             "Provide 1 to 512 characters"
         );
         if raw_math {
-            let mut strokes = self.mixed_segment( text, true, style, math_style, seeds.item(0))?;
-            let scale = crate::math_scale::MATH_EM_POINTS / crate::math_scale::ENGLISH_LINE_POINTS;
-            for [x, y] in strokes.iter_mut().flatten() {
-                *x *= scale;
-                *y *= scale;
-            }
-            return Ok(strokes);
+            return Ok(self.mixed_segment(text, true, style, math_style, seeds.item(0))?.strokes);
         }
         let parts = worksheet::parse(text)?;
         worksheet::flow(&parts, |text, math, i| {

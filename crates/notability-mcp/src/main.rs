@@ -102,7 +102,8 @@ struct Create {
     /// JSON object with title, optional paper, and pages. Each page has objects
     /// with type stroke, line, rectangle, ellipse, circle, polygon, text, image,
     /// latex, handwriting, or handwritten_latex. Positions are page-local points.
-    /// Handwriting objects take text or latex, at, optional style, size and seed.
+    /// Handwriting objects take text or latex, at, and optional style, size, width and seed.
+    /// Text and math default to the same 18-point nominal size and 0.92-point pen.
     /// In handwriting text, use $...$ for inline LaTeX or $$...$$ for display LaTeX.
     /// Image files and PDF backgrounds are paths inside the configured assets directory.
     document: notability_note::Document,
@@ -330,7 +331,7 @@ impl Server {
             use notability_note::handwriting_seed::Seeds;
             let seed = input.seed.map_or_else(Seeds::random_base, Ok)?;
             let strokes = config.handwriting.generate_ink(&input.text, false, input.style.as_deref(), input.math_style.as_deref(), Seeds::new(seed))?;
-            Ok(serde_json::json!({ "strokes": strokes, "units": "English line height", "seed": seed }))
+            Ok(serde_json::json!({ "strokes": strokes, "units": "nominal handwriting size", "seed": seed }))
         }).await
     }
 
@@ -376,7 +377,7 @@ impl Server {
         self.run(false, move |config| native::inspect(config, input)).await
     }
 
-    #[tool(description = "Write directly on a new copy of a compatible legacy .note, preserving source PDF, old strokes and other assets. Use one-based native page coordinates from inspect_ink. Supports exact curve geometry from copied strokes and neural handwriting; for math-only use handwritten_latex. Never modifies the source. Long jobs report progress through get_job.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    #[tool(description = "Write directly on a new copy of a compatible legacy .note, preserving source PDF, old strokes and other assets. Use one-based native page coordinates from inspect_ink. Supports exact curve geometry from copied strokes and neural handwriting; for math-only use handwritten_latex. Math and text share the same nominal size and pen width. Use fit.preserve_scale for cells that must never resize glyphs. Never modifies the source. Long jobs report progress through get_job.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn write_on_note(&self, Parameters(input): Parameters<native::NativeEdit>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
         let count = input.handwriting_units();

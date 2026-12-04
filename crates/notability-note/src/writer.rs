@@ -184,13 +184,13 @@ pub(crate) fn pen() -> f32 {
     1.6
 }
 fn hand_pen() -> f32 {
-    1.25
+    crate::HANDWRITING_PEN
 }
 fn font_size() -> f32 {
     18.0
 }
 fn hand_size() -> f32 {
-    22.0
+    crate::HANDWRITING_SIZE
 }
 fn font() -> String {
     "HelveticaNeue".into()
