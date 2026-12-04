@@ -3,6 +3,7 @@ mod http;
 mod library;
 mod index;
 mod upload;
+mod jobs;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -46,6 +47,7 @@ struct Server {
     work: Arc<Semaphore>,
     authoring: Arc<Semaphore>,
     downloads: Arc<http::Downloads>,
+    boot: String,
     tool_router: ToolRouter<Self>,
 }
 
@@ -103,6 +105,9 @@ struct Create {
     source_pdf: Option<String>,
     /// Optional client-uploaded PDF. Mutually exclusive with source_pdf.
     file: Option<upload::Attachment>,
+    /// Return a job ID immediately after accepting inputs instead of waiting for rendering.
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -177,7 +182,8 @@ impl Server {
                 route.attr.meta = Some(meta);
             }
         }
-        Self { config, http, work: Arc::new(Semaphore::new(8)),
+        let boot = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        Self { config, http, boot, work: Arc::new(Semaphore::new(8)),
             authoring: Arc::new(Semaphore::new(1)), downloads, tool_router }
     }
 
@@ -235,23 +241,57 @@ impl Server {
     #[tool(description = "Compose and export a native .note and PDF in one call. Batch all handwriting, shapes and text in the document. Optionally use a library PDF as the background; original backups are never changed.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn compose_document(&self, Parameters(input): Parameters<Create>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
-        ensure!(!(input.file.is_some() && input.source_pdf.is_some()), "Choose one source").map_err(user_error)?;
+        if input.file.is_some() && input.source_pdf.is_some() { return Err(ErrorData::invalid_params("Choose one source",None)); }
+        // Reserve capacity before fetching any input so large concurrent uploads cannot flood the service.
+        let permit = self.authoring.clone().try_acquire_owned().map_err(|_| ErrorData::internal_error("Authoring is busy; retry shortly",None))?;
         let uploaded = match input.file { Some(file) => Some(upload::pdf(&self.config,file).await.map_err(user_error)?), None => None };
+        let config = self.config.clone();
         let downloads = self.downloads.clone();
-        self.run(true, move |config| {
+        let background = input.background;
+        let work = move |config: &Config| -> Result<Value> {
             let spec = serde_json::to_value(input.document)?;
-            let result = if let Some(file) = uploaded { library::compose_pdf(config,spec,file.path(),None)? } else { library::compose(config, spec, input.source_pdf.as_deref())? };
-            downloads.with_links(config, result)
+            if let Some(file) = uploaded { library::compose_pdf(config,spec,file.path(),None) }
+            else { library::compose(config, spec, input.source_pdf.as_deref()) }
+        };
+        if background {
+            let id = jobs::start(&config,&self.boot).map_err(user_error)?;
+            let job_id = id.clone();
+            let boot = self.boot.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = work(&config);
+                if let Err(e) = jobs::finish(&config,&job_id,&boot,result) { eprintln!("Could not record job result: {e:#}"); }
+            });
+            return reply(serde_json::json!({"job_id":id,"status":"pending","poll_after_seconds":3}));
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            downloads.with_links(&config,work(&config)?)
+        }).await.map_err(|_| ErrorData::internal_error("Worker failed",None))?.map_err(user_error)?;
+        reply(result)
+    }
+
+    #[tool(description = "Get a composition job result. When completed, includes native note and PDF download links. Pending jobs can be polled after the indicated delay.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_job(&self, Parameters(input): Parameters<NoteId>) -> Result<CallToolResult, ErrorData> {
+        let boot = self.boot.clone();
+        let downloads = self.downloads.clone();
+        self.run(false, move |config| {
+            let mut job = jobs::get(config,&input.id,&boot)?;
+            if job["status"] == "completed" {
+                let result = job["result"].take();
+                job["result"] = downloads.with_links(config,result)?;
+            }
+            Ok(job)
         }).await
     }
 
     #[tool(description = "Inspect a synced note, temporary import, generated PDF or attached PDF. Returns page geometry and an image. Use the returned ID as source_pdf for composition.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     async fn inspect_document(&self, Parameters(input): Parameters<Inspect>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
-        ensure!(input.id.is_some() != input.file.is_some(), "Provide exactly one document source").map_err(user_error)?;
+        if input.id.is_some() == input.file.is_some() { return Err(ErrorData::invalid_params("Provide exactly one document source",None)); }
         if input.file.is_some() { self.can_write(&context).map_err(user_error)?; }
+        let permit = self.work.clone().try_acquire_owned().map_err(|_| ErrorData::internal_error("Server is busy",None))?;
         let uploaded = match input.file { Some(file) => Some(upload::pdf(&self.config,file).await.map_err(user_error)?), None => None };
         let config = self.config.clone();
-        let permit = self.work.clone().try_acquire_owned().map_err(|_| ErrorData::internal_error("Server is busy",None))?;
         let (result,image) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             library::inspect(&config,input.id.as_deref(),uploaded.as_ref().map(|f| f.path()),input.page)
@@ -298,7 +338,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use inspect_document to see page geometry and images, then compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. For long compositions set background=true and check get_job with the returned job ID. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 

@@ -167,16 +167,11 @@ async fn send_file(config: &Config, id: &str, format: &str) -> Response {
     let Ok(metadata) = file.metadata().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let extension = match format {
-        "markdown" | "source_markdown" => "md",
-        "pdf" | "generated_pdf" => "pdf",
-        "note" if id.to_ascii_lowercase().ends_with(".ntb") => "ntb",
-        _ => "note",
-    };
+    let filename = library::download_name(config,id,format);
     ([
         (header::CONTENT_TYPE, mime.to_owned()),
         (header::CONTENT_LENGTH, metadata.len().to_string()),
-        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"notability.{extension}\"")),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
         (header::CACHE_CONTROL, "private, no-store".into()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
         (header::REFERRER_POLICY, "no-referrer".into()),

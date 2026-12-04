@@ -53,7 +53,7 @@ pub(crate) fn available(config: &Config, id: &str) -> Vec<Value> {
             let (path, mime) = file(config, id, format).ok()?;
             let bytes = path.metadata().ok()?.len();
             Some(json!({
-                "format": format, "mime_type": mime, "bytes": bytes,
+                "format": format, "mime_type": mime, "bytes": bytes, "name": download_name(config,id,format),
                 "url": file_url(config, id, format),
             }))
         })
@@ -215,6 +215,7 @@ pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result
             Ok(path)
         }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
         preview(stage)?;
+        fs::write(stage.join("title.txt"), &doc.title)?;
         Ok(())
     })?;
     Ok(json!({"id": id, "title": doc.title, "revision_of": revision_of, "files": available(config, &id)}))
@@ -227,6 +228,7 @@ pub fn worksheet(
         config.handwriting.worksheet(stage, title, text, style, math_style, seed)?;
         fs::rename(stage.join("worksheet.note"), stage.join("document.note"))?;
         fs::remove_file(stage.join("worksheet.json"))?;
+        fs::write(stage.join("title.txt"),title)?;
         Ok(())
     })?;
     Ok(json!({ "id": id, "title": title, "files": available(config, &id) }))
@@ -244,7 +246,7 @@ fn preview(stage: &Path) -> Result<()> {
     Ok(())
 }
 
-fn expired(path: &Path, ttl: u64) -> Result<bool> {
+pub(crate) fn expired(path: &Path, ttl: u64) -> Result<bool> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_dir(), "Invalid export directory");
     Ok(metadata.modified()?.elapsed().unwrap_or_default().as_secs() >= ttl)
@@ -269,7 +271,7 @@ pub fn cleanup(config: &Config) -> Result<()> {
 
 /// Copy the rendered PDF as a background, never editing the library source.
 /// Explicitly a PDF-based copy, not lossless native editing.
-pub fn compose(config: &Config, mut spec: Value, source_pdf: Option<&str>) -> Result<Value> {
+pub fn compose(config: &Config, spec: Value, source_pdf: Option<&str>) -> Result<Value> {
     let Some(source) = source_pdf else { return author(config, spec, None); };
     let pdf = source_pdf_path(config, source)?;
     compose_pdf(config, spec, &pdf, Some(source))
@@ -309,6 +311,7 @@ pub fn compose_pdf(config: &Config, mut spec: Value, pdf: &Path, source: Option<
         }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
         preview(stage)?;
         fs::remove_file(source)?;
+        fs::write(stage.join("title.txt"), &doc.title)?;
         Ok(())
     })?;
     if let Some(source) = source {
@@ -358,4 +361,20 @@ pub fn inspect(config: &Config, id: Option<&str>, uploaded: Option<&Path>, page:
     let image = fs::read(prefix.with_extension("png"))?;
     ensure!(image.len() <= 8*1024*1024, "Preview exceeds 8 MiB");
     Ok((json!({"id":id,"pages":pages,"page":page,"geometry":info.lines().filter(|l| l.starts_with("Page") && (l.contains("size:") || l.contains("rot:"))).collect::<Vec<_>>(),"coordinate_system":"page-local, origin top left; note width is 610 points on letter paper or 593.33 on A4; scale PDF height proportionally"}),image))
+}
+
+pub fn download_name(config: &Config,id: &str,format: &str) -> String {
+    let extension = match format {
+        "markdown" | "source_markdown" => "md",
+        "pdf" | "generated_pdf" => "pdf",
+        "note" if id.to_ascii_lowercase().ends_with(".ntb") => "ntb",
+        _ => "note",
+    };
+    let generated_title = if format.starts_with("generated") && id.len()==32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        resolve(&config.output,&Path::new(id).join("title.txt")).and_then(|p| read_text(&p,1024)).ok()
+    } else { None };
+    let title = generated_title.as_deref().unwrap_or_else(|| Path::new(id).file_stem().and_then(|s| s.to_str()).unwrap_or("Notability"));
+    let safe: String = title.chars().take(120).map(|c| if c.is_ascii_alphanumeric() || matches!(c,' ' | '-' | '_' | '.') { c } else { '_' }).collect();
+    let safe = safe.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    format!("{}.{extension}",if safe.is_empty() { "Notability" } else { safe })
 }
