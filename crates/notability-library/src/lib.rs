@@ -37,12 +37,15 @@ impl Library {
             private_dir(&path, false)?;
             Ok(path)
         };
+        let authoring = folder("Authoring")?;
+        let exports = authoring.join("Exports");
+        private_dir(&exports, false)?;
         Ok(Self {
             raw: folder("Raw")?,
             processed: folder("Processed")?,
             models: folder("Models")?,
             assets: folder("Assets")?,
-            generated: folder("Generated")?,
+            generated: exports,
             state: folder("State")?,
             root,
         })

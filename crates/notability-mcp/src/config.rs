@@ -20,7 +20,7 @@ struct FileConfig {
     handwriting: BTreeMap<String, Style>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerConfig {
     listen: Option<SocketAddr>,
@@ -28,6 +28,13 @@ struct ServerConfig {
     oauth: Option<OAuth>,
     #[serde(default)]
     browser_downloads: bool,
+    #[serde(default = "default_retention")]
+    export_retention_seconds: u64,
+}
+
+fn default_retention() -> u64 { 86_400 }
+impl Default for ServerConfig {
+    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, export_retention_seconds: default_retention() } }
 }
 
 #[derive(Deserialize)]
@@ -45,6 +52,8 @@ pub struct Config {
     pub raw: PathBuf,
     pub processed: PathBuf,
     pub output: PathBuf,
+    pub index: PathBuf,
+    pub export_retention_seconds: u64,
     pub assets: PathBuf,
     pub listen: Option<SocketAddr>,
     pub public_url: Option<String>,
@@ -62,12 +71,15 @@ impl Config {
         let file: FileConfig = toml::from_str(&fs::read_to_string(&path)?)
             .map_err(|error| anyhow::anyhow!("Invalid config: {}", error.message()))?;
         let library = Library::open(&base.join(file.library.root))?;
+        anyhow::ensure!((3600..=604800).contains(&file.mcp.export_retention_seconds), "Export retention must be 1 hour to 7 days");
         let handwriting = Models::new(library.models, file.handwriting)?;
         Ok(Self {
             root: library.root,
             raw: library.raw,
             processed: library.processed,
             output: library.generated,
+            index: library.state.join("search.sqlite3"),
+            export_retention_seconds: file.mcp.export_retention_seconds,
             assets: library.assets,
             public_url: file.mcp.public_url,
             listen: file.mcp.listen,

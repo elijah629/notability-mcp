@@ -166,6 +166,7 @@ impl<'a> Worker<'a> {
 
         let pdf = scratch.path().join("note.pdf");
         let extension = entry.relative.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+        let extension = if extension == "markdown" { "md".to_owned() } else { extension };
         let records = match extension.as_str() {
             "md" => Vec::new(),
             "pdf" => {

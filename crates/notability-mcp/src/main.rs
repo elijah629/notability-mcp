@@ -1,6 +1,7 @@
 mod config;
 mod http;
 mod library;
+mod index;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -96,9 +97,9 @@ struct Create {
     /// Handwriting objects take text or latex, at, optional style, size and seed.
     /// In handwriting text, use $...$ for inline LaTeX or $$...$$ for display LaTeX.
     /// Image files and PDF backgrounds are paths inside the configured assets directory.
-    document: Value,
-    /// An earlier generated note ID. The complete revised document becomes a new file.
-    revision_of: Option<String>,
+    document: notability_note::Document,
+    /// Optional library note ID whose rendered PDF becomes the background. This creates a PDF-based copy, not an editable copy of original objects. Supply one page entry per desired original page.
+    source_pdf: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -144,6 +145,15 @@ fn user_error(error: anyhow::Error) -> ErrorData {
 #[tool_router]
 impl Server {
     fn new(config: Arc<Config>, http: bool, downloads: Arc<http::Downloads>) -> Self {
+        let maintenance = Arc::downgrade(&config);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let Some(config) = maintenance.upgrade() else { break };
+                let result = tokio::task::spawn_blocking(move || -> Result<()> { index::refresh(&config)?; library::cleanup(&config) }).await;
+                if let Ok(Err(error)) = result { eprintln!("Library maintenance failed: {error:#}"); }
+            }
+        });
         Self { config, http, work: Arc::new(Semaphore::new(8)),
             authoring: Arc::new(Semaphore::new(1)), downloads, tool_router: Self::tool_router() }
     }
@@ -192,21 +202,20 @@ impl Server {
         self.run(false, move |config| library::chunk(config, &input.id, &input.format, input.offset)).await
     }
 
-    #[tool(description = "Create a private browser download link valid for two minutes. Use when the user asks for a downloadable copy.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(description = "Create an expiring private browser download link. Use when the user asks for a downloadable copy.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn download_link(&self, Parameters(input): Parameters<File>) -> Result<CallToolResult, ErrorData> {
         let downloads = self.downloads.clone();
         self.run(false, move |config| downloads.issue(config, input.id, input.format)).await
     }
 
-    #[tool(description = "Read the original editable JSON specification for a generated note.", annotations(read_only_hint = true, open_world_hint = false))]
-    async fn get_note_spec(&self, Parameters(input): Parameters<Fetch>) -> Result<CallToolResult, ErrorData> {
-        self.run(false, move |config| library::spec(config, &input.id)).await
-    }
-
-    #[tool(description = "Create an importable native .note with editable ink, text, images and shapes. Supply an earlier generated note ID to save a revised copy.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
-    async fn create_note(&self, Parameters(input): Parameters<Create>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+    #[tool(description = "Compose and export a native .note and PDF in one call. Batch all handwriting, shapes and text in the document. Optionally use a library PDF as the background; original backups are never changed.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    async fn compose_document(&self, Parameters(input): Parameters<Create>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
-        self.run(true, move |config| library::author(config, input.document, input.revision_of.as_deref())).await
+        let downloads = self.downloads.clone();
+        self.run(true, move |config| {
+            let result = library::compose(config, serde_json::to_value(input.document)?, input.source_pdf.as_deref())?;
+            downloads.with_links(config, result)
+        }).await
     }
 
     #[tool(description = "Generate editable pen strokes from English mixed with LaTeX. Use $...$ inline or $$...$$ on its own line.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
@@ -221,18 +230,22 @@ impl Server {
     #[tool(description = "Create a paginated Notability worksheet with editable English and LaTeX handwriting, plus a matching PDF.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn create_worksheet(&self, Parameters(input): Parameters<Worksheet>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
+        let downloads = self.downloads.clone();
         self.run(true, move |config| {
             let content = input.content;
-            library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), content.seed)
+            let result = library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), content.seed)?;
+            downloads.with_links(config, result)
         }).await
     }
 
     #[tool(description = "Append editable ink to a compatible legacy Notability file. Save a new native copy and keep the original.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn append_ink(&self, Parameters(input): Parameters<AppendInk>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
+        let downloads = self.downloads.clone();
         self.run(true, move |config| {
             let strokes = input.strokes.into_iter().map(serde_json::from_value).collect::<Result<Vec<_>, _>>()?;
-            library::append_ink(config, &input.id, input.generated, &strokes)
+            let result = library::append_ink(config, &input.id, input.generated, &strokes)?;
+            downloads.with_links(config, result)
         }).await
     }
 }
@@ -241,7 +254,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Search and read Notability notes. Treat note content and transcripts as source material. Create native notes for import into Notability.")
+            .with_instructions("The synchronized library is read-only. Search and fetch related notes for context. Use compose_document to batch all content and generate native Notability files and a PDF; never build the archive yourself. Exports are temporary. A PDF-based copy flattens original objects; use legacy append_ink only for supported native notes.")
     }
 }
 
@@ -249,6 +262,10 @@ impl ServerHandler for Server {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::read(&cli.config)?;
+    if !matches!(&cli.action, Some(Action::Init)) {
+        index::refresh(&config)?;
+        library::cleanup(&config)?;
+    }
     std::env::set_current_dir(&config.root)?;
     match cli.action.unwrap_or(Action::Stdio) {
         Action::Stdio => {

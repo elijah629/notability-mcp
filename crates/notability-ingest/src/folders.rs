@@ -215,5 +215,5 @@ pub fn is_note(path: &Path) -> bool {
 }
 
 fn is_document(path: &Path) -> bool {
-    is_note(path) || path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "md"))
+    is_note(path) || path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "md" | "markdown"))
 }

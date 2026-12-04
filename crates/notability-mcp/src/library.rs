@@ -8,9 +8,9 @@ use crate::config::Config;
 
 pub use notability_library::resolve;
 
-const MAX_TEXT: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_TEXT: u64 = 2 * 1024 * 1024;
 
-fn list(root: &Path, folder: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn list(root: &Path, folder: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending = vec![folder.to_path_buf()];
     let mut visited = 0;
@@ -46,7 +46,7 @@ fn source_format(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn available(config: &Config, id: &str) -> Vec<Value> {
+pub(crate) fn available(config: &Config, id: &str) -> Vec<Value> {
     ["note", "pdf", "markdown", "source_markdown", "generated", "generated_pdf"]
         .into_iter()
         .filter_map(|format| {
@@ -83,12 +83,12 @@ pub fn browse(config: &Config, folder: Option<&str>, offset: usize) -> Result<Va
     Ok(json!({"notes": results, "next_offset": (end < entries.len()).then_some(end)}))
 }
 
-fn title(text: &str, id: &str) -> String {
+pub(crate) fn title(text: &str, id: &str) -> String {
     text.lines().next().and_then(|line| line.strip_prefix("# "))
         .unwrap_or(id).to_owned()
 }
 
-fn url(config: &Config, id: &str) -> String {
+pub(crate) fn url(config: &Config, id: &str) -> String {
     let id = URL_SAFE_NO_PAD.encode(id);
     match &config.public_url {
         Some(base) => format!("{}/files/{id}/markdown", base.trim_end_matches('/')),
@@ -97,23 +97,7 @@ fn url(config: &Config, id: &str) -> String {
 }
 
 pub fn search(config: &Config, query: &str) -> Result<Value> {
-    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
-    ensure!(!terms.is_empty() && query.len() <= 512, "Provide a search query of up to 512 bytes");
-    let mut results = Vec::new();
-    for relative in list(&config.raw, Path::new(""))? {
-        let id = relative.to_string_lossy();
-        let text = readable_markdown(config, &relative)
-            .and_then(|path| read_text(&path, MAX_TEXT)).unwrap_or_default();
-        let lower = text.to_lowercase();
-        let id_lower = id.to_lowercase();
-        if terms.iter().all(|term| lower.contains(term) || id_lower.contains(term)) {
-            let title = title(&text, &id);
-            let score = terms.iter().filter(|term| title.to_lowercase().contains(*term)).count();
-            results.push((score, json!({"id": id, "title": title, "url": url(config, &id)})));
-        }
-    }
-    results.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Ok(json!({"results": results.into_iter().take(25).map(|(_, result)| result).collect::<Vec<_>>() }))
+    crate::index::search(config, query)
 }
 
 pub fn read_text(path: &Path, limit: u64) -> Result<String> {
@@ -122,7 +106,7 @@ pub fn read_text(path: &Path, limit: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn readable_markdown(config: &Config, relative: &Path) -> Result<PathBuf> {
+pub(crate) fn readable_markdown(config: &Config, relative: &Path) -> Result<PathBuf> {
     resolve(&config.raw, relative)?;
     resolve(&config.processed, &relative.join("note.md")).or_else(|error| {
         if source_format(relative) == Some("source_markdown") {
@@ -145,6 +129,7 @@ pub fn fetch(config: &Config, id: &str, offset: usize) -> Result<Value> {
 pub fn file(config: &Config, id: &str, format: &str) -> Result<(PathBuf, &'static str)> {
     if matches!(format, "generated" | "generated_pdf") {
         ensure!(id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()), "Invalid generated note ID");
+        ensure!(!expired(&config.output.join(id), config.export_retention_seconds)?, "Export expired");
         let (name, mime) = if format == "generated_pdf" { ("worksheet.pdf", "application/pdf") }
             else { ("document.note", "application/zip") };
         return Ok((resolve(&config.output, &Path::new(id).join(name))?, mime));
@@ -195,7 +180,8 @@ pub fn chunk(config: &Config, id: &str, format: &str, offset: u64) -> Result<Val
     }))
 }
 
-fn artifact(config: &Config, write: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
+pub(crate) fn artifact(config: &Config, write: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
+    cleanup(config)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("Generate note ID: {error}"))?;
     let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -215,7 +201,7 @@ pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result
     let model_objects = doc.pages.iter().flat_map(|page| &page.objects).filter(|object| {
         matches!(object, notability_note::Object::Handwriting { .. } | notability_note::Object::HandwrittenLatex { .. })
     }).count();
-    ensure!(model_objects <= 8, "Provide at most eight generated handwriting objects per note");
+    ensure!(model_objects <= 128, "Provide at most 128 generated handwriting objects per note");
     if let Some(previous) = revision_of {
         file(config, previous, "generated")?;
     }
@@ -228,13 +214,10 @@ pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result
             ensure!(asset_bytes.get() <= 64 * 1024 * 1024, "Document assets exceed 64 MiB");
             Ok(path)
         }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
-        let mut plan = File::create(stage.join("document.json"))?;
-        serde_json::to_writer(&mut plan, &spec)?;
-        plan.flush()?;
-        plan.sync_all()?;
+        preview(stage)?;
         Ok(())
     })?;
-    Ok(json!({"id": id, "title": doc.title, "revision_of": revision_of, "url": file_url(config, &id, "generated")}))
+    Ok(json!({"id": id, "title": doc.title, "revision_of": revision_of, "files": available(config, &id)}))
 }
 
 pub fn worksheet(
@@ -243,7 +226,7 @@ pub fn worksheet(
     let id = artifact(config, |stage| {
         config.handwriting.worksheet(stage, title, text, style, math_style, seed)?;
         fs::rename(stage.join("worksheet.note"), stage.join("document.note"))?;
-        fs::rename(stage.join("worksheet.json"), stage.join("document.json"))?;
+        fs::remove_file(stage.join("worksheet.json"))?;
         Ok(())
     })?;
     Ok(json!({ "id": id, "title": title, "files": available(config, &id) }))
@@ -251,12 +234,69 @@ pub fn worksheet(
 
 pub fn append_ink(config: &Config, source: &str, generated: bool, strokes: &[notability_note::Stroke]) -> Result<Value> {
     let (path, _) = file(config, source, if generated { "generated" } else { "note" })?;
-    let id = artifact(config, |stage| notability_note::append_ink(&path, &stage.join("document.note"), strokes))?;
-    Ok(json!({"id": id, "revision_of": source, "url": file_url(config, &id, "generated")}))
+    let id = artifact(config, |stage| { notability_note::append_ink(&path, &stage.join("document.note"), strokes)?; preview(stage) })?;
+    Ok(json!({"id": id, "revision_of": source, "files": available(config, &id)}))
 }
 
-pub fn spec(config: &Config, id: &str) -> Result<Value> {
-    file(config, id, "generated")?;
-    let path = resolve(&config.output, &Path::new(id).join("document.json"))?;
-    Ok(serde_json::from_reader(File::open(path)?)?)
+fn preview(stage: &Path) -> Result<()> {
+    let scratch = tempfile::tempdir_in(stage)?;
+    notability_render::convert(&stage.join("document.note"), scratch.path(), &stage.join("worksheet.pdf"))?;
+    Ok(())
+}
+
+fn expired(path: &Path, ttl: u64) -> Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_dir(), "Invalid export directory");
+    Ok(metadata.modified()?.elapsed().unwrap_or_default().as_secs() >= ttl)
+}
+
+pub fn cleanup(config: &Config) -> Result<()> {
+    for entry in fs::read_dir(&config.output)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type()?.is_dir() { continue; }
+        if expired(&entry.path(), config.export_retention_seconds)? {
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {},
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy the rendered PDF as a background, never editing the library source.
+/// Explicitly a PDF-based copy, not lossless native editing.
+pub fn compose(config: &Config, mut spec: Value, source_pdf: Option<&str>) -> Result<Value> {
+    let Some(source) = source_pdf else { return author(config, spec, None); };
+    let (pdf, _) = file(config, source, "pdf")?;
+    let pages = spec.get_mut("pages").and_then(Value::as_array_mut).context("Expected pages")?;
+    for (i, page) in pages.iter_mut().enumerate() {
+        let page = page.as_object_mut().context("Expected page object")?;
+        ensure!(!page.contains_key("background") || page["background"].is_null(), "Source PDF conflicts with an explicit background");
+        page.insert("background".into(), json!({"pdf":"source.pdf","page":i+1}));
+    }
+    let doc: notability_note::Document = serde_json::from_value(spec)?;
+    ensure!((1..=200).contains(&doc.pages.len()), "Provide 1 to 200 pages");
+    ensure!(doc.pages.iter().map(|p| p.objects.len()).sum::<usize>() <= 500, "Provide at most 500 objects");
+    let mut count = 0;
+    for obj in doc.pages.iter().flat_map(|p| &p.objects) {
+        if matches!(obj, notability_note::Object::Handwriting { .. } | notability_note::Object::HandwrittenLatex { .. }) { count += 1; }
+    }
+    ensure!(count <= 128, "Provide at most 128 handwriting objects");
+    ensure!(pdf.metadata()?.len() <= 64 * 1024 * 1024, "Source PDF exceeds 64 MiB");
+    let id = artifact(config, |stage| {
+        let source = stage.join("source.pdf");
+        fs::copy(&pdf, &source)?;
+        notability_note::make(&doc, &stage.join("document.note"), |path| {
+            if path == Path::new("source.pdf") { Ok(source.clone()) }
+            else { anyhow::bail!("External image assets are not supported in PDF-copy mode") }
+        }, |text, math, style, seed| config.handwriting.generate(text, math, style, seed))?;
+        preview(stage)?;
+        fs::remove_file(source)?;
+        Ok(())
+    })?;
+    Ok(json!({"id":id,"title":doc.title,"source":source,"source_mode":"pdf_background","files":available(config,&id)}))
 }

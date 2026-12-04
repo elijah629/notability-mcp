@@ -24,6 +24,7 @@ pub struct Access {
 #[derive(Default)]
 pub struct Downloads(Mutex<HashMap<String, DownloadGrant>>);
 
+#[derive(Clone)]
 struct DownloadGrant {
     expires: Instant,
     id: String,
@@ -31,8 +32,22 @@ struct DownloadGrant {
 }
 
 impl Downloads {
+    pub fn with_links(&self, config: &Config, mut result: serde_json::Value) -> Result<serde_json::Value> {
+        if !config.browser_downloads || config.public_url.is_none() { return Ok(result); }
+        let id = result["id"].as_str().context("Missing export ID")?.to_owned();
+        if let Some(files) = result["files"].as_array_mut() {
+            for file in files {
+                let format = file["format"].as_str().context("Missing export format")?.to_owned();
+                let grant = self.issue(config, id.clone(), format)?;
+                file["download_url"] = grant["url"].clone();
+                file["expires_in"] = grant["expires_in"].clone();
+            }
+        }
+        Ok(result)
+    }
+
     pub fn issue(&self, config: &Config, id: String, format: String) -> Result<serde_json::Value> {
-        const TTL: Duration = Duration::from_secs(120);
+        let ttl = Duration::from_secs(if format.starts_with("generated") { config.export_retention_seconds.min(86_400) } else { 120 });
         let base = config.public_url.as_deref().filter(|_| config.browser_downloads)
             .context("Browser downloads are disabled")?;
         library::file(config, &id, &format)?;
@@ -43,8 +58,8 @@ impl Downloads {
         let mut grants = self.0.lock().map_err(|_| anyhow::anyhow!("Download service unavailable"))?;
         grants.retain(|_, grant| grant.expires > now);
         ensure!(grants.len() < 256, "Too many active download links");
-        grants.insert(token.clone(), DownloadGrant { expires: now + TTL, id, format });
-        Ok(json!({"url": format!("{}/downloads/{token}", base.trim_end_matches('/')), "expires_in": TTL.as_secs()}))
+        grants.insert(token.clone(), DownloadGrant { expires: now + ttl, id, format });
+        Ok(json!({"url": format!("{}/downloads/{token}", base.trim_end_matches('/')), "expires_in": ttl.as_secs()}))
     }
 }
 
@@ -135,7 +150,7 @@ async fn browser_download(
     State((config, downloads)): State<(Arc<Config>, Arc<Downloads>)>,
     Path(token): Path<String>,
 ) -> Response {
-    let grant = downloads.0.lock().ok().and_then(|mut grants| grants.remove(&token));
+    let grant = downloads.0.lock().ok().and_then(|grants| grants.get(&token).cloned());
     match grant {
         Some(grant) if grant.expires > Instant::now() => send_file(&config, &grant.id, &grant.format).await,
         _ => StatusCode::NOT_FOUND.into_response(),

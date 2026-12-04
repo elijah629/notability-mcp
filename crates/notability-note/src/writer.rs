@@ -1,6 +1,7 @@
 use crate::archive::Tree;
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -15,7 +16,7 @@ type Point = [f32; 2];
 type Color = [u8; 4];
 const BLACK: Color = [0, 0, 0, 255];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
     pub title: String,
@@ -24,7 +25,7 @@ pub struct Document {
     pub pages: Vec<Page>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Paper {
     #[default]
@@ -51,7 +52,7 @@ impl Paper {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     background: Option<PdfBackground>,
@@ -59,14 +60,14 @@ pub struct Page {
     pub objects: Vec<Object>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PdfBackground {
     pdf: std::path::PathBuf,
     page: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Object {
     Stroke {

@@ -20,6 +20,8 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+rusqlite.workspace = true
+notability-render = { path = "../notability-render" }
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true

@@ -14,6 +14,7 @@ pdftotext = "pdftotext"
 # listen = "127.0.0.1:18766"
 # public_url = "https://notes.example.com"
 # browser_downloads = true
+# export_retention_seconds = 86400
 
 # [mcp.oauth]
 # issuer = "https://auth.example.com"

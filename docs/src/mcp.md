@@ -1,50 +1,11 @@
-# MCP and handwriting
+# MCP retrieval and authoring
 
-Run commands from the workspace root. To run from a different working directory, pass the absolute path to `library/notability-mcp.toml` with `--config`.
+The synchronized backup library is read-only to MCP. Use `search` for ranked full-text results with snippets and available file formats, `fetch` for document text and transcripts, and `list_notes` to browse. An incremental SQLite index is rebuilt at startup and refreshed every 30 seconds. It is derived data and may be deleted while the service is stopped.
 
-## Connect a client
+Use `compose_document` to request a native Notability file and a PDF in one operation. Supply a typed document containing all text, ink, shapes and handwriting objects. For an existing library PDF, set `source_pdf` to its note ID and provide page entries corresponding to the original PDF pages. This makes a flattened PDF-background copy, not a lossless edit of the native note. Native append remains restricted to compatible legacy archives. General native preview rendering requires macOS Quartz.
 
-For a local stdio client, configure the command below with your absolute checkout path.
+Generated artifacts are isolated in `Authoring/Exports`, published atomically, and expire after 24 hours by default. Enable browser downloads behind the authenticated HTTPS service to get temporary links in the composition response. Keep the downloaded file locally. Repeated downloads are permitted until expiry; the raw source and processed files are never altered by authoring.
 
-```sh
-nix run /path/to/handwriting-models#notability-mcp -- \
-  --config /path/to/handwriting-models/library/notability-mcp.toml stdio
-```
+Use `generate_ink` for standalone strokes or `create_worksheet` for automatic mixed English/LaTeX layout. Configure Scrawler and DiffMath in the shared TOML; prepare Scrawler weights with `python3 crates/notability-handwriting/prepare_weights.py`. The default model locations are `Models/scrawler` and `Models/diffmath/math.safetensors`.
 
-For a remote client such as ChatGPT, configure the `[mcp]` and `[mcp.oauth]` sections, place the loopback listener behind HTTPS, and run `nix run .#notability-mcp -- http`. Give the client the public `/mcp` URL. Configure your OAuth server with HTTPS discovery, token introspection and the public MCP URL as the access token audience. Allow the configured subjects and grant `notes:read` for discovery and retrieval or both `notes:read` and `notes:write` for authoring. Supply the introspection credential through the environment variable named in `secret_env`.
-
-Use `search` or `list_notes` to discover notes. Call `fetch` for searchable Markdown and recording transcripts, `get_note_files` to discover the source and processed formats, and `get_file` for content chunks. With browser downloads enabled, `download_link` issues an expiring browser URL.
-
-## Configure handwriting
-
-The `english` style uses Scrawler. Copy a cropped photo of one handwritten line to `library/Models/styles/sample.jpg` or set the path to your own reference. PNG, JPEG, and WebP work. Each style supports multiple references and optional sample transcriptions. For existing online ink, set `strokes = true` on the reference and supply one JSON line object in an array, with `text` and `strokes`. Each stroke is an ordered list of `[x, y]` points.
-
-Use the existing prepared Scrawler model files or convert the pinned English-capable weights from the workspace root:
-
-```sh
-python3 crates/notability-handwriting/prepare_weights.py
-```
-
-The conversion requires Python with `torch`, `safetensors`, and `huggingface_hub`. It writes to `library/Models/scrawler/`. See the [weight license](https://huggingface.co/levossadtchi/Scrawler-open) and the notices shipped beside the handwriting crate. The runtime runs in Rust.
-
-The `math` style uses the DiffMath bundle at `library/Models/diffmath/math.safetensors`. Change the checkpoint or add other named styles in the shared service TOML. Restart MCP after replacing models or references. The built-in budgets are 16 denoising steps and one candidate for English and 32 steps for math. Set `steps` or English `attempts` per style when you need more compute per request.
-
-## Generate editable ink
-
-Call `generate_ink` for strokes or `create_worksheet` for a paginated native note and PDF. Send prose and LaTeX in one text field. Use `$...$` for inline math, `$$...$$` for display math, and blank lines for writing space.
-
-Example arguments to `create_worksheet`:
-
-```json
-{
-  "title": "Algebra review",
-  "content": {
-    "text": "Solve $2x+3=11$ and show your work.\n\nThen simplify $$\\frac{x+1}{2}.$$",
-    "style": "english",
-    "math_style": "math",
-    "seed": 0
-  }
-}
-```
-
-Open the returned `generated` file in Notability to edit the strokes. Use the returned PDF for printing. Call `create_note` for an explicit page layout with text, images, shapes, and handwriting objects. Call `append_ink` to add strokes to a compatible note while preserving its original.
+Direct attachment ingestion, asynchronous jobs and lossless modern archive editing are not implemented in this change.
