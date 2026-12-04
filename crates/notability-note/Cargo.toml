@@ -1,0 +1,17 @@
+[package]
+name = "notability-note"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.4"
+clap.workspace = true
+image.workspace = true
+plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

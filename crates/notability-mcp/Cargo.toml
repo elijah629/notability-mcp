@@ -1,0 +1,32 @@
+[package]
+name = "notability-mcp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["cpu"]
+cpu = ["notability-handwriting/cpu"]
+metal = ["notability-handwriting/metal"]
+rocm = ["notability-handwriting/rocm"]
+
+[dependencies]
+notability-handwriting = { path = "../notability-handwriting", default-features = false }
+notability-library = { path = "../notability-library" }
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+notability-note = { path = "../notability-note" }
+rmcp = { version = "1", features = ["transport-io", "transport-streamable-http-server"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+getrandom = "0.4"
+tower-http = { version = "0.6", features = ["limit"] }
+schemars = "1"
+tokio-util = { version = "0.7", features = ["io"] }

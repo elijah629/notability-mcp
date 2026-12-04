@@ -1,9 +1,19 @@
 [workspace]
-members = ["diffmath", "scrawler"]
-default-members = ["diffmath"]
+members = ["crates/*"]
+default-members = ["crates/notability-mcp"]
 resolver = "3"
 
 [workspace.dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+plist = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "fs"] }
+toml = "0.8"
 anyhow = "1"
 burn = { version = "=0.22.1", default-features = false }
 rand = "0.8"

@@ -1,26 +1,14 @@
-# Handwriting models
+# Notability MCP
 
-This Cargo workspace contains [DiffMath](diffmath/README.md) for mathematical ink and [Scrawler](scrawler/README.md) for English handwriting. Both use Burn. The top-level Nix flake provides the shared development shell and ROCm environment.
-
-## Scrawler
-
-From this directory, pass one crop per sample. Repeat `--reference` for multiple samples of the same handwriting.
+A self-hosted library for importing, searching, and authoring Notability notes. It renders and transcribes backups locally and generates editable ink from mixed English and LaTeX through MCP.
 
 ```sh
-cargo run --release -p scrawler -- generate \
-  --text 'Meet me at the library.' \
-  --reference /path/to/sample-1.jpg \
-  --reference /path/to/sample-2.png \
-  --output scrawler-output
+install -d -m 700 library
+test -e library/notability-mcp.toml || install -m 600 docs/examples/notability-mcp.toml library/notability-mcp.toml
+test -e library/cubecl.toml || install -m 600 docs/examples/cubecl.toml library/cubecl.toml
+nix run .#notability-mcp -- init
 ```
 
-The same arguments work with `nix run .#scrawler -- generate` (CPU) and `nix run .#scrawler-rocm -- generate` (AMD GPU). Scrawler writes an ordered trajectory to `strokes.json` and a vector preview to `line.svg`.
+Put backups in `library/Raw/` and run `nix run .#notability-ingest -- run --local`. The Apple Silicon MCP build uses Metal. The separate Linux trainer uses ROCm and exports portable models to `library/Models/`.
 
-## DiffMath
-
-Run the existing commands from `diffmath/` so the local config, datasets, and runs resolve as before.
-
-```sh
-cd diffmath
-nix run .#pipeline -- model dit resume runs/YOUR-RUN
-```
+The [mdBook source](docs/src/SUMMARY.md) covers the [workspace and library](docs/src/structure.md), [MCP and handwriting](docs/src/mcp.md), [macOS ingestion](docs/src/ingestion.md), and [training and model transfer](docs/src/training.md).

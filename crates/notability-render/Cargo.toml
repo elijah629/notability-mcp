@@ -1,0 +1,18 @@
+[package]
+name = "notability-render"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+plist = "1"
+ratex-layout = "0.1"
+ratex-parser = "0.1"
+ratex-pdf = { version = "0.1", features = ["embed-fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+cc = "1"

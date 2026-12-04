@@ -1,0 +1,60 @@
+[package]
+name = "notability-diffmath"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+autobins = false
+default-run = "notability-train"
+
+[[bin]]
+name = "notability-train"
+path = "src/main.rs"
+required-features = ["training"]
+
+[features]
+# Persistent kernel and autotuning caches speed up repeated training launches.
+default = []
+training = [
+    "dep:bzip2", "dep:flate2", "dep:libc", "dep:roxmltree", "dep:rusqlite",
+    "dep:sha2", "dep:tar", "dep:rayon", "dep:zip", "dep:burn-cubecl",
+    "dep:burn-std", "dep:toml_edit", "rocm",
+]
+inference = []
+metal = ["burn/metal"]
+rocm = ["burn/rocm"]
+persistent-cache = ["burn/persistence"]
+# Optional native optimizer support for comparison experiments; unused in normal training.
+burn-native-optim = ["burn/optim"]
+
+[dependencies]
+anyhow.workspace = true
+bzip2 = { version = "0.4.4", optional = true }
+flate2 = { optional = true, version = "1", default-features = false, features = ["zlib-rs"] }
+libc = { version = "0.2", optional = true }
+rand.workspace = true
+roxmltree = { version = "0.21", optional = true }
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { version = "0.10", optional = true }
+tar = { version = "0.4", optional = true }
+rayon = { version = "1.12", optional = true }
+zip = { workspace = true, optional = true }
+burn = { workspace = true, features = [
+    "std",
+    "autodiff",
+    "flex",
+    "fusion",
+    "autotune",
+    "extension"
+] }
+burn-backend = { version = "=0.22.1", default-features = false }
+burn-cubecl = { optional = true, version = "=0.22.1", default-features = false }
+burn-dispatch = { version = "=0.22.1", default-features = false }
+burn-std = { version = "=0.22.1", optional = true }
+safetensors = "0.8"
+tempfile = "3"
+toml_edit = { optional = true, version = "0.25", features = ["serde"] }
+
+[dev-dependencies]
+burn = { workspace = true, features = ["flex"] }

@@ -1,0 +1,39 @@
+[library]
+root = "."
+
+[ingest]
+listen = "127.0.0.1:18765"
+ffmpeg = "ffmpeg"
+pdftotext = "pdftotext"
+# The macOS transcription helper defaults to State/bin/notability-parakeet.
+# ocr_cli = "State/bin/notability-ocr"
+
+[mcp]
+# Local MCP clients can use stdio directly.
+# For remote clients, configure HTTPS and OAuth.
+# listen = "127.0.0.1:18766"
+# public_url = "https://notes.example.com"
+# browser_downloads = true
+
+# [mcp.oauth]
+# issuer = "https://auth.example.com"
+# introspection_url = "https://auth.example.com/oauth2/introspect"
+# client_id = "notability-introspection"
+# secret_env = "NOTABILITY_INTROSPECTION_SECRET"
+# subjects = ["your-oauth-subject"]
+
+[handwriting.english]
+model = "scrawler"
+weights = "scrawler"
+# steps = 16
+# attempts = 1
+
+[[handwriting.english.references]]
+# Put a cropped image of your handwriting in library/Models/styles/.
+path = "styles/sample.jpg"
+# text = "Optional sample transcription"
+
+[handwriting.math]
+model = "diffmath"
+checkpoint = "diffmath/math.safetensors"
+# steps = 32

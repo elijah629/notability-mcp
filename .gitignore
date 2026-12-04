@@ -1,7 +1,10 @@
 /target/
 /result
 *.log
-/.local/
-/scrawler/weights/*.safetensors
-/scrawler/weights/vocab.json
-/scrawler-output/
+
+# Local configuration, credentials, notes, and model artifacts
+/library/
+/.env
+/.env.*
+/tools/parakeet/.build/
+/tools/parakeet/.swiftpm/

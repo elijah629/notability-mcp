@@ -1,12 +1,16 @@
 {
-  description = "DiffMath training and Scrawler inference with Burn and CubeCL";
+  description = "Notability MCP, document workflows, and portable handwriting models";
   inputs.nixpkgs.url = "tarball+https://releases.nixos.org/nixos/unstable/nixos-27.05pre1132319.e713fda5ec9f/nixexprs.tar.zst";
 
   outputs = { nixpkgs, ... }:
     let
-      system = "x86_64-linux";
+      systems = [ "x86_64-linux" "aarch64-darwin" ];
+      eachSystem = nixpkgs.lib.genAttrs systems;
+      perSystem = system:
+      let
       pkgs = import nixpkgs { inherit system; };
       inherit (pkgs) lib;
+      linux = pkgs.stdenv.isLinux;
       rocm = pkgs.rocmPackages;
       cppRuntime = pkgs.stdenv.cc.cc.lib;
 
@@ -38,31 +42,40 @@
         AMDGPU_ASIC_ID_TABLE_PATHS = "${pkgs.libdrm}/share/libdrm";
       };
 
-      toolchain = pkgs.mkShell (buildEnvironment // runtimeEnvironment // {
-        nativeBuildInputs = buildTools ++ [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.python3 ];
+      documents = [ pkgs.ffmpeg pkgs.poppler-utils ];
+      shell = training: pkgs.mkShell ((lib.optionalAttrs training (buildEnvironment // runtimeEnvironment)) // {
+        nativeBuildInputs = buildTools ++ [ pkgs.cargo pkgs.rustc pkgs.rustfmt pkgs.python3 ] ++ documents;
         buildInputs = buildLibraries;
-        shellHook = ''
+        shellHook = lib.optionalString training ''
           export LD_LIBRARY_PATH="${runtimeLibraries}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';
       });
-      sources = name: lib.fileset.toSource {
+      sources = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions ([
-          ./Cargo.toml ./Cargo.lock
-          ./diffmath/Cargo.toml ./diffmath/src
-          ./scrawler/Cargo.toml ./scrawler/src
-        ] ++ lib.optionals (name == "diffmath") [ ./diffmath/vocab.json ./diffmath/diffmath.toml ]);
+        fileset = lib.fileset.unions [
+          ./Cargo.toml ./Cargo.lock ./crates ./docs/examples/diffmath.toml
+        ];
       };
-      build = name: { extraFlags ? [ ], gpu ? false }: pkgs.rustPlatform.buildRustPackage (
-        (if gpu then buildEnvironment else { }) // {
+      build = name: { package ? name, extraFlags ? [ ], gpu ? false, tools ? [ ] }: pkgs.rustPlatform.buildRustPackage (
+        (lib.optionalAttrs (gpu && linux) buildEnvironment) // {
           pname = name;
           version = "0.1.0";
-          src = sources name;
+          src = sources;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" name ] ++ extraFlags;
-          nativeBuildInputs = buildTools;
-          buildInputs = lib.optionals gpu buildLibraries;
+          cargoBuildFlags = [ "-p" package "--bin" name ] ++ extraFlags;
+          nativeBuildInputs = buildTools ++ lib.optional (tools != [ ]) pkgs.makeWrapper;
+          buildInputs = buildLibraries;
+          CARGO_INCREMENTAL = "0";
           doCheck = false;
+          installPhase = ''
+            runHook preInstall
+            binary="target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/${name}"
+            install -Dm755 "$binary" "$out/bin/${name}"
+            ${lib.optionalString (tools != [ ]) ''
+              wrapProgram "$out/bin/${name}" --prefix PATH : "${lib.makeBinPath tools}"
+            ''}
+            runHook postInstall
+          '';
           meta.mainProgram = name;
         }
       );
@@ -76,33 +89,43 @@
           --suffix AMDGPU_ASIC_ID_TABLE_PATHS : "${runtimeEnvironment.AMDGPU_ASIC_ID_TABLE_PATHS}"
         env -u LD_LIBRARY_PATH "$out/bin/${binary.pname}" --help >/dev/null
       '';
-      diffmath = wrapRocm (build "diffmath" { gpu = true; });
-      scrawler = build "scrawler" { };
-      scrawlerRocm = wrapRocm (build "scrawler" {
+      acceleratorFlags = feature: [ "--no-default-features" "--features" feature ];
+      nativeInference = lib.optionalAttrs (!linux) { extraFlags = acceleratorFlags "metal"; };
+      notability-train = wrapRocm (build "notability-train" {
+        package = "notability-diffmath";
         gpu = true;
-        extraFlags = [ "--no-default-features" "--features" "rocm" ];
+        extraFlags = acceleratorFlags "training,persistent-cache";
       });
-      app = name: package: description: {
-        type = "app";
-        program = "${package}/bin/${name}";
-        meta.description = description;
+      packages = {
+        default = notability-mcp;
+        notability-mcp = build "notability-mcp" ({ tools = documents; } // nativeInference);
+        notability-ingest = build "notability-ingest" { tools = documents; };
+        notability-note = build "notability-note" { tools = documents; };
+      } // lib.optionalAttrs linux {
+        inherit notability-train;
+        pipeline = notability-train;
+        notability-mcp-rocm = wrapRocm (build "notability-mcp" {
+          gpu = true;
+          tools = documents;
+          extraFlags = acceleratorFlags "rocm";
+        });
       };
-      pipelineApp = app "diffmath" diffmath "Run a DiffMath pipeline action with settings from diffmath.toml";
+      notability-mcp = packages.notability-mcp;
+      programName = name:
+        if name == "pipeline" then "notability-train"
+        else if builtins.elem name [ "default" "notability-mcp-rocm" ] then "notability-mcp"
+        else name;
+      in {
+        inherit packages;
+        apps = lib.mapAttrs (name: package: {
+          type = "app";
+          program = "${package}/bin/${programName name}";
+        }) packages;
+        devShells = { default = shell false; } // lib.optionalAttrs linux { training = shell true; };
+      };
     in {
-      packages.${system} = {
-        default = diffmath;
-        pipeline = diffmath;
-        rocm = diffmath;
-        inherit scrawler;
-        scrawler-rocm = scrawlerRocm;
-      };
-      apps.${system} = {
-        default = pipelineApp;
-        pipeline = pipelineApp;
-        rocm = pipelineApp;
-        scrawler = app "scrawler" scrawler "Generate English pen strokes with Scrawler on CPU";
-        scrawler-rocm = app "scrawler" scrawlerRocm "Generate English pen strokes with Scrawler on ROCm";
-      };
-      devShells.${system} = { default = toolchain; inherit toolchain; };
+      packages = eachSystem (system: (perSystem system).packages);
+      apps = eachSystem (system: (perSystem system).apps);
+      devShells = eachSystem (system: (perSystem system).devShells);
     };
 }

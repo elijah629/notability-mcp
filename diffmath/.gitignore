@@ -1,6 +1,0 @@
-.private/
-/data/
-/runs/
-/target/
-/result
-*.log

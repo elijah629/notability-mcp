@@ -1,0 +1,24 @@
+[package]
+name = "notability-handwriting"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+default = ["cpu"]
+cpu = ["burn/flex"]
+rocm = ["diffmath/rocm"]
+metal = ["diffmath/metal"]
+
+[dependencies]
+anyhow.workspace = true
+diffmath = { package = "notability-diffmath", path = "../notability-diffmath", default-features = false, features = ["inference"] }
+notability-note = { path = "../notability-note" }
+notability-library = { path = "../notability-library" }
+burn = { workspace = true, features = ["std"] }
+half = "2.7"
+image.workspace = true
+rand.workspace = true
+safetensors = "0.8"
+serde.workspace = true
+serde_json.workspace = true
