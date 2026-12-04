@@ -89,7 +89,8 @@ def training_config(text):
     section = re.search(r'(?ms)^\[data\][ \t]*\n(.*?)(?=^\[|\Z)',text)
     if section:
         body = section.group(1)
-        if not re.search(r'(?m)^\s*prepared_dir\s*=',body) and re.search(r'(?m)^\s*dataset_dir\s*=\s*["\']data["\']',body):
+        standard_data = not re.search(r'(?m)^\s*dataset_dir\s*=',body) or re.search(r'(?m)^\s*dataset_dir\s*=\s*["\']data["\']',body)
+        if not re.search(r'(?m)^\s*prepared_dir\s*=',body) and standard_data:
             text = text[:section.start(1)]+'prepared_dir = "prepared"\n'+text[section.start(1):]
     return text
 

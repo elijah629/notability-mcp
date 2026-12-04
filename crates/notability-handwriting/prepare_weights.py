@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import hashlib
+import tempfile
 from pathlib import Path
 
 import torch
@@ -31,6 +33,9 @@ def main():
     downloads = ml / "downloads" / "scrawler" / "huggingface"
     output = ml / "models" / "scrawler"
     output.mkdir(parents=True, exist_ok=True)
+    # Stage the complete conversion before replacing any deployed file.
+    staging = tempfile.TemporaryDirectory(prefix=".scrawler-", dir=output.parent)
+    stage = Path(staging.name)
     vocab = None
     for name, (source, key) in FILES.items():
         if args.download_cache:
@@ -49,11 +54,25 @@ def main():
             for k, v in checkpoint[key].items()
             if not k.startswith(("enc.proj.", "enc.cls."))
         }
-        save_file(tensors, output / f"{name}.safetensors")
+        save_file(tensors, stage / f"{name}.safetensors")
     if vocab is None:
         raise ValueError("No vocabulary found in source checkpoints")
-    (output / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False) + "\n")
-    (output / "manifest.json").write_text(json.dumps({"source": REPO, "revision": REVISION, "format": "safetensors", "components": {name: source for name, (source, _) in FILES.items()}}, indent=2) + "\n")
+    (stage / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False) + "\n")
+    hashes = {}
+    for path in sorted(stage.iterdir()):
+        with path.open("rb") as handle:
+            digest = hashlib.sha256()
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+            hashes[path.name] = digest.hexdigest()
+    manifest = {"source": REPO, "revision": REVISION, "local_override": args.download_cache is not None,
+                "format": "safetensors", "components": {name: source for name, (source, _) in FILES.items()},
+                "sha256": hashes}
+    (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    for name in hashes:
+        (stage / name).replace(output / name)
+    (stage / "manifest.json").replace(output / "manifest.json")
+    staging.cleanup()
 
 
 if __name__ == "__main__":

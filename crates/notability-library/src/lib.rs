@@ -36,6 +36,7 @@ impl Library {
         let folder = |name| -> Result<PathBuf> {
             let path = root.join(name);
             private_dir(&path, true)?;
+            ensure!(path.canonicalize()? == path, "Managed folder must not traverse a symlink: {}", path.display());
             Ok(path)
         };
         for (old, new) in [("Raw","notability"),("Models","ml/models"),("Training","ml/diffmath")] {

@@ -92,8 +92,12 @@ impl Config {
     pub fn read(path: &Path) -> Result<Self> {
         let input = fs::read_to_string(path)
             .with_context(|| format!("Read {}", path.display()))?;
-        toml_edit::de::from_str(&input)
-            .with_context(|| format!("Read settings from {}", path.display()))
+        let mut settings: Self = toml_edit::de::from_str(&input)
+            .with_context(|| format!("Read settings from {}", path.display()))?;
+        if settings.data.prepared_dir.is_none() && settings.data.dataset_dir == Path::new("data") {
+            settings.data.prepared_dir = Some("prepared".into());
+        }
+        Ok(settings)
     }
 
     pub fn stage(&self, stage: Stage) -> &Training {
