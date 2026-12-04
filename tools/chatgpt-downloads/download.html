@@ -62,7 +62,17 @@ function showFiles(files) {
     button.addEventListener("click",()=>download([f]));
     row.append(label,button); $("files").append(row);
   }
+  showLibraryAction();
   resize();
+}
+
+function showLibraryAction() {
+  if (!currentFiles.length || typeof window.openai?.uploadFile !== "function" || $("library-save")) return;
+  const button=document.createElement("button");
+  button.id="library-save";button.type="button";
+  button.textContent=currentFiles.length>1 ? "Save both to ChatGPT Library" : "Save to ChatGPT Library";
+  button.addEventListener("click",saveToLibrary);
+  $("actions").append(button);
 }
 function receive(meta) {
   const data=meta?.notabilityExport;
@@ -105,10 +115,10 @@ window.addEventListener("message", event => {
     clearTimeout(timer);job=null;prepared.clear();post({id:msg.id,result:{}});
   }
 });
-window.addEventListener("openai:set_globals",event=>receive(event.detail?.globals?.toolResponseMetadata));
+window.addEventListener("openai:set_globals",event=>{receive(event.detail?.globals?.toolResponseMetadata);showLibraryAction();});
 receive(window.openai?.toolResponseMetadata);
-rpc("ui/initialize",{appInfo:{name:"Notability Downloads",version:"4.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
-  .then(result=>{hostCaps=result?.hostCapabilities||{};connected=true;post({method:"ui/notifications/initialized"});if (job) schedulePoll(0);resize();new ResizeObserver(resize).observe(document.body);})
+rpc("ui/initialize",{appInfo:{name:"Notability Downloads",version:"5.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  .then(result=>{hostCaps=result?.hostCapabilities||{};connected=true;post({method:"ui/notifications/initialized"});if (job) schedulePoll(0);showLibraryAction();resize();new ResizeObserver(resize).observe(document.body);})
   .catch(()=>{if (job && typeof window.openai?.callTool==="function") {connected=true;schedulePoll(0);} else if (!currentFiles.length) status("ChatGPT could not open the export card.");});
 async function prepare(item) {
   if (prepared.has(key(item))) return prepared.get(key(item));
@@ -153,6 +163,47 @@ function addLink(file,url) {
   });
   $("actions").append(link);
 }
+function asFile(file) {
+  return new File([Uint8Array.from(file.binary,c=>c.charCodeAt(0))],file.name,{type:file.mime});
+}
+function idFromUpload(result) {
+  const id=typeof result==="string" ? result : result?.fileId||result?.file_id;
+  return typeof id==="string" && id.trim() ? id : null;
+}
+const savedToLibrary = new Set();
+async function saveToLibrary() {
+  if (running || typeof window.openai?.uploadFile !== "function") return;
+  running=true;status("Saving selected files to your ChatGPT Library…");
+  const items = currentFiles.slice();
+  try {
+    for (const item of items) {
+      try {
+        if (savedToLibrary.has(key(item))) continue;
+        const response=await window.openai.uploadFile(asFile(await prepare(item)),{library:true});
+        if (idFromUpload(response)) savedToLibrary.add(key(item));
+      } catch (_) { /* One file’s failure should not prevent saving the other. */ }
+    }
+    const count=items.filter(item=>savedToLibrary.has(key(item))).length;
+    if (count===items.length) status("Saved to ChatGPT Library. Open Library on your phone to download the original files.");
+    else if (count) status(`Saved ${count} of ${items.length} files to ChatGPT Library. Tap again to retry the other file.`);
+    else status("This Chat client didn’t save the files to Library. Open the same conversation in Safari to download.");
+  } finally {running=false;resize();}
+}
+function offerDeviceShare(files) {
+  if (typeof navigator.share!=="function" || typeof navigator.canShare!=="function") return false;
+  try {
+    const payload=files.map(asFile);
+    if (!navigator.canShare({files:payload})) return false;
+    $("device-share")?.remove();
+    const b=document.createElement("button");b.id="device-share";b.type="button";b.textContent="Share / Save to Files";
+    b.addEventListener("click",()=>{
+      // Keep the share call on a fresh user gesture, not after asynchronous fetching.
+      navigator.share({files:payload}).then(()=>status("File sent to the iPhone share sheet."))
+        .catch(err=>{if (err?.name!=="AbortError") status("The iPhone share sheet couldn’t save this file. Try ChatGPT Library or Safari.");});
+    });
+    $("actions").append(b);return true;
+  } catch (_) {return false;}
+}
 async function download(items) {
   if (running) return;
   running=true;status("Preparing "+(items.length===1 ? "the original file…" : "the original Notability note and PDF…"));
@@ -172,9 +223,8 @@ async function download(items) {
       let served=0;
       for (const file of files) {
         try {
-          const payload=new File([Uint8Array.from(file.binary,c=>c.charCodeAt(0))],file.name,{type:file.mime});
-          const ref=await window.openai.uploadFile(payload,{library:false});
-          const fileId=typeof ref==="string" ? ref : ref?.fileId||ref?.file_id;
+          const ref=await window.openai.uploadFile(asFile(file),{library:false});
+          const fileId=idFromUpload(ref);
           if (!fileId) continue;
           const url=extractDownloadUrl(await window.openai.getFileDownloadUrl({fileId}));
           if (url) {addLink(file,url);served++;}
@@ -183,7 +233,10 @@ async function download(items) {
       if (served===files.length) return status("Use the save links below.");
       if (served) return status("ChatGPT returned only some files. The available files are linked below.");
     }
-    status("This Chat client received the files but did not offer a save action. Open this conversation in ChatGPT on the web to download.");
+    if (offerDeviceShare(files)) return status("Choose Share / Save to Files to save on this phone.");
+    showLibraryAction();
+    status($("library-save") ? "This client did not offer direct saving. Use Save to ChatGPT Library, or open this conversation in Safari." :
+      "This Chat client could not save the files directly. Open this same conversation in Safari to download.");
   } catch(err) {status(err instanceof Error ? err.message : "ChatGPT could not prepare the files.");}
   finally {running=false;resize();}
 }

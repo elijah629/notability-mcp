@@ -2,7 +2,7 @@
 from pathlib import Path
 import os
 
-URI = "ui://widget/notability-export-v4.html"
+URI = "ui://widget/notability-export-v5.html"
 AUTHOR = {"compose_document", "create_worksheet"}
 GENERATED = {"generated", "generated_pdf"}
 OLD_URI = "ui://notability/download.html"
@@ -21,7 +21,7 @@ def resource(method, params):
         return {"resources": [RESOURCE]}
     if method == "resources/templates/list":
         return {"resourceTemplates": []}
-    if method == "resources/read" and params.get("uri") in (URI, OLD_URI, "ui://widget/notability-download.html", "ui://widget/notability-download-v2.html", "ui://widget/notability-export-v3.html"):
+    if method == "resources/read" and params.get("uri") in (URI, OLD_URI, "ui://widget/notability-download.html", "ui://widget/notability-download-v2.html", "ui://widget/notability-export-v3.html", "ui://widget/notability-export-v4.html"):
         ui = {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}
         meta = {
             "ui": ui,
