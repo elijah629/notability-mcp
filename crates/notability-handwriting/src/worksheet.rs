@@ -220,7 +220,9 @@ pub fn write(
 ) -> Result<()> {
     let mut pages = vec![Vec::new()];
     let mut y = MARGIN;
-    for LineLayout { strokes, height } in lines(parts, WIDTH - 2.0 * MARGIN, generate)? {
+    let layout = crate::profile::measure("worksheet.ink_layout", || lines(parts, WIDTH - 2.0 * MARGIN, generate))?;
+    let paginate = crate::profile::Span::new("worksheet.paginate");
+    for LineLayout { strokes, height } in layout {
         if y + height > HEIGHT - MARGIN && !strokes.is_empty() {
             pages.push(Vec::new());
             y = MARGIN;
@@ -239,6 +241,8 @@ pub fn write(
             height.max(15.0) + 10.0
         };
     }
+    drop(paginate);
+    let native = crate::profile::Span::new("worksheet.native_export");
     let note_pages: Vec<_> = pages
         .iter()
         .map(|page| {
@@ -250,7 +254,7 @@ pub fn write(
         })
         .collect();
     let spec = json!({"title": title, "paper": "letter", "pages": note_pages});
-    let note = serde_json::from_value(spec.clone())?;
+    let note = serde_json::from_value(spec)?;
     fs::create_dir_all(output)?;
     notability_note::make(
         &note,
@@ -258,11 +262,8 @@ pub fn write(
         |_| bail!("Unexpected worksheet asset"),
         |_, _, _, _| bail!("Expected rendered worksheet strokes"),
     )?;
-    fs::write(
-        output.join("worksheet.json"),
-        serde_json::to_vec_pretty(&spec)?,
-    )?;
-    pdf(&output.join("worksheet.pdf"), &pages)?;
+    drop(native);
+    crate::profile::measure("worksheet.pdf_export", || pdf(&output.join("worksheet.pdf"), &pages))?;
     Ok(())
 }
 

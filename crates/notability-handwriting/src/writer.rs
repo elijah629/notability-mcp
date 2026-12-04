@@ -221,8 +221,8 @@ impl Writer {
             "English attempts must be between 1 and 16"
         );
         let tokens = self.tokenize(text)?;
-        let durations: Vec<usize> = self
-            .durations(&tokens, reference.planner_style.clone())
+        let durations: Vec<usize> = crate::profile::measure("english.plan", || self
+            .durations(&tokens, reference.planner_style.clone()))
             .into_iter()
             .map(|d| (d as f32 * reference.spread).round_ties_even().max(1.0) as usize)
             .collect();
@@ -232,7 +232,7 @@ impl Writer {
             "this line needs {length} points, maximum {MAX_POINTS}. Split the line"
         );
         let device = &self.model.device;
-        let (bias, static_features) = self.conditioning(&tokens, &durations, reference);
+        let (bias, static_features) = crate::profile::measure("english.conditioning.submit", || self.conditioning(&tokens, &durations, reference));
         let schedule: Vec<usize> = (0..steps)
             .map(|i| {
                 ((NOISE_STEPS - 1) as f32 * (1.0 - i as f32 / (steps - 1) as f32)).round() as usize
@@ -241,6 +241,7 @@ impl Writer {
         let mut best = None;
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..attempts {
+            let gpu = crate::profile::Span::new("english.diffusion_and_readback");
             let noise = (0..length * 3).map(|_| normal(&mut rng)).collect();
             let mut z = floats(noise, [1, length, 3], device);
             let mut x0 = Tensor::zeros([1, length, 3], device);
@@ -265,6 +266,7 @@ impl Writer {
                 }
             }
             let line = decode(values(x0));
+            drop(gpu);
             let candidate = ink::absolute(&line);
             ink::bounds(&candidate)?;
             if attempts == 1 {

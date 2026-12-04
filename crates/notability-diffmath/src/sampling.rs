@@ -103,6 +103,7 @@ pub struct Runner {
 #[cfg(feature = "inference")]
 impl Runner {
     pub fn load(checkpoint: &Path, device: &Device) -> Result<Self> {
+        let _profile = crate::profile::Span::new("math.weights.load");
         let archive = Archive::open(checkpoint)?;
         let archive = archive.tensors()?;
         let saved = InferenceManifest::read(&archive)?;
@@ -176,15 +177,17 @@ impl Runner {
             seed: Some(seed),
             ..Default::default()
         };
+        let _profile = crate::profile::Span::new("math.segment.total");
+        let prompt = crate::profile::measure("math.prompt", || self.prompt(latex))?;
         let (points, _) = generate_points(
-            &self.prompt(latex)?,
+            &prompt,
             &request,
             self.max_points,
             &self.dit,
             self.decoder(),
             &self.device,
         )?;
-        render::pen_strokes(&points, request.pen_threshold)
+        crate::profile::measure("math.strokes", || render::pen_strokes(&points, request.pen_threshold))
     }
 }
 
@@ -272,18 +275,30 @@ fn generate_points(
         guidance: request.guidance,
         length_variation: request.length_variation,
     };
-    let (latent, valid, points) = dit.generate(tree, count, &options)?;
+    // GPU submission can be asynchronous. The combined span includes the readback.
+    let _gpu = crate::profile::Span::new("math.gpu.total");
+    let detail = std::env::var("NOTABILITY_PROFILE_GPU_DETAIL").as_deref() == Ok("1");
+    if detail {
+        crate::timing::begin(device);
+    }
+    let generated = crate::profile::measure("math.diffusion.submit", || dit.generate(tree, count, &options));
+    if detail {
+        match crate::timing::finish() {
+            Ok(summary) => eprintln!("notability_profile phase=math.gpu.synchronized {summary}"),
+            Err(_) => eprintln!("notability_profile phase=math.gpu.synchronized unavailable"),
+        }
+    }
+    let (latent, valid, points) = generated?;
     let latent =
         latent * decoder.std.clone().unsqueeze::<3>() + decoder.mean.clone().unsqueeze::<3>();
-    let ink = decoder
-        .vae
-        .decode(latent, valid)
-        .slice([0..1, 0..points, 0..3]);
+    let ink = crate::profile::measure("math.vae.submit", || {
+        decoder.vae.decode(latent, valid).slice([0..1, 0..points, 0..3])
+    });
     let coords = ink.clone().slice([0..1, 0..points, 0..2]);
     let pen = activation::sigmoid(ink.slice([0..1, 0..points, 2..3]));
-    let data = Tensor::cat(vec![coords, pen], 2)
-        .try_into_data_as::<f32>()?
-        .try_to_vec::<f32>()?;
+    let data = crate::profile::measure("math.readback", || -> Result<Vec<f32>> {
+        Ok(Tensor::cat(vec![coords, pen], 2).try_into_data_as::<f32>()?.try_to_vec::<f32>()?)
+    })?;
     let points: Vec<_> = data
         .chunks_exact(3)
         .map(|row| [row[0], row[1], row[2]])

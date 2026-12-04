@@ -104,3 +104,5 @@ pub fn select_device(name: &str) -> Result<Device> {
         _ => bail!("unknown device {name:?}; expected cpu, rocm, or metal"),
     }
 }
+
+pub use diffmath::profile;

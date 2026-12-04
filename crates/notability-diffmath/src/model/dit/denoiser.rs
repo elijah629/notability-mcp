@@ -13,7 +13,7 @@ use super::super::{
     ModelConfig,
     fixed_norm::fixed_norm,
     layers::{
-        Attention, AttentionMask, Convolution, FeedForward, Linear, Rotary, chunks, frequencies,
+        Attention, AttentionMask, Convolution, CrossKv, FeedForward, Linear, Rotary, chunks, frequencies,
         indices, sinusoidal,
     },
 };
@@ -73,7 +73,7 @@ impl Block {
         })
     }
 
-    fn forward(&self, x: Tensor<3>, context: &BlockContext<'_>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, context: &BlockContext<'_>, cached: Option<&CrossKv>) -> Tensor<3> {
         let modulation = timing::measure("modulation", || {
             self.modulation
                 .forward(context.condition.clone())
@@ -116,7 +116,11 @@ impl Block {
             (Some(attention), Some((shift, scale, gate)), Some((graph, mask))) => {
                 let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
                 timing::measure("cross_attention", || {
-                    x + gate * attention.forward(y, graph.clone(), mask)
+                    let value = match cached {
+                        Some(kv) => attention.attend_projected(y, kv, mask),
+                        None => attention.forward(y, graph.clone(), mask),
+                    };
+                    x + gate * value
                 })
             }
             _ => x,
@@ -145,6 +149,16 @@ pub struct Positions {
     sequence: Option<Tensor<3>>,
     alignment: Tensor<2>,
     time_frequencies: Tensor<2>,
+}
+
+/// Prompt-dependent values that do not change during one inference sample.
+pub struct PreparedSampling {
+    dtype: FloatDType,
+    aligned: Tensor<3>,
+    valid: Tensor<3>,
+    self_mask: AttentionMask,
+    graph: Option<(Tensor<3>, AttentionMask)>,
+    block_kv: Vec<Option<CrossKv>>,
 }
 
 pub struct DenoiserInput {
@@ -260,7 +274,36 @@ impl Denoiser {
         }
     }
 
+    pub fn prepare_sampling(
+        &self, valid: &Tensor<2, Bool>, graph: &Tensor<3>,
+        graph_valid: &Tensor<2, Bool>, positions: &Positions,
+    ) -> PreparedSampling {
+        let dtype = self.input.dtype();
+        let valid_float = valid.clone().float();
+        let aligned = align_content(
+            graph.clone(), graph_valid.clone().float(), valid_float.clone(), positions.alignment.clone(),
+        ).cast(dtype);
+        let graph = self.cross_attention.then(|| (graph.clone().cast(dtype), AttentionMask::new(graph_valid.clone(), dtype)));
+        let block_kv = graph.as_ref().map_or_else(Vec::new, |(values, _)| {
+            self.blocks.iter().map(|block| block.cross_attention.as_ref()
+                .map(|attention| attention.project_cross_context(values.clone()))).collect()
+        });
+        PreparedSampling {
+            dtype, aligned, graph, block_kv,
+            valid: valid_float.unsqueeze_dim::<3>(2).cast(dtype),
+            self_mask: AttentionMask::new(valid.clone(), dtype),
+        }
+    }
+
     pub fn forward(&self, input: &DenoiserInput, positions: &Positions) -> Tensor<3> {
+        self.forward_impl(input, positions, None)
+    }
+
+    pub fn forward_sampling(&self, input: &DenoiserInput, positions: &Positions, prepared: &PreparedSampling) -> Tensor<3> {
+        self.forward_impl(input, positions, Some(prepared))
+    }
+
+    fn forward_impl(&self, input: &DenoiserInput, positions: &Positions, prepared: Option<&PreparedSampling>) -> Tensor<3> {
         let time_features = sinusoidal(
             input.time.clone() * self.steps as f64,
             positions.time_frequencies.clone(),
@@ -272,19 +315,16 @@ impl Denoiser {
         let condition = self.condition.forward(time_features, activation::silu);
         let dtype = FloatDType::from(condition.dtype());
         let condition = condition * scale.unsqueeze_dim::<2>(1).cast(dtype);
-        let valid = input.valid.clone().float();
-        let graph_valid = input.graph_valid.clone().float();
-        let aligned = align_content(
-            input.graph.clone(),
-            graph_valid,
-            valid.clone(),
-            positions.alignment.clone(),
-        );
-        let x = self.input.forward(Tensor::cat(
-            vec![input.noisy.clone().cast(dtype), aligned.cast(dtype)],
-            2,
-        ));
-        let valid_values = valid.unsqueeze_dim::<3>(2).cast(dtype);
+        // Fall back to the ordinary path if a future model uses mixed weight dtypes.
+        let prepared = prepared.filter(|cached| cached.dtype == dtype);
+        let aligned = prepared.map(|cache| cache.aligned.clone()).unwrap_or_else(|| {
+            align_content(input.graph.clone(), input.graph_valid.clone().float(),
+                input.valid.clone().float(), positions.alignment.clone()).cast(dtype)
+        });
+        let x = self.input.forward(Tensor::cat(vec![input.noisy.clone().cast(dtype), aligned], 2));
+        let valid_values = prepared.map(|cache| cache.valid.clone()).unwrap_or_else(|| {
+            input.valid.clone().float().unsqueeze_dim::<3>(2).cast(dtype)
+        });
         let pos = match &self.positional_convolution {
             Some(conv) => conv.forward(x.clone() * valid_values.clone()),
             None => positions
@@ -294,21 +334,25 @@ impl Denoiser {
                 .clone(),
         };
         let mut x = (x + pos) * valid_values;
-        let self_mask = AttentionMask::new(input.valid.clone(), dtype);
-        let graph = self.cross_attention.then(|| {
-            (
-                input.graph.clone().cast(dtype),
-                AttentionMask::new(input.graph_valid.clone(), dtype),
-            )
-        });
+        let owned_self_mask;
+        let owned_graph;
+        let (self_mask, graph, block_kv) = if let Some(cache) = prepared {
+            (&cache.self_mask, cache.graph.as_ref(), cache.block_kv.as_slice())
+        } else {
+            owned_self_mask = AttentionMask::new(input.valid.clone(), dtype);
+            owned_graph = self.cross_attention.then(|| {
+                (input.graph.clone().cast(dtype), AttentionMask::new(input.graph_valid.clone(), dtype))
+            });
+            (&owned_self_mask, owned_graph.as_ref(), &[][..])
+        };
         let context = BlockContext {
-            graph: graph.as_ref().map(|(graph, mask)| (graph, mask)),
-            self_mask: &self_mask,
+            graph: graph.map(|(graph, mask)| (graph, mask)),
+            self_mask,
             condition: &condition,
             rotary: positions.rope.as_ref(),
         };
-        for block in &self.blocks {
-            x = block.forward(x, &context);
+        for (idx, block) in self.blocks.iter().enumerate() {
+            x = block.forward(x, &context, block_kv.get(idx).and_then(Option::as_ref));
         }
         self.output.forward(fixed_norm(x)).cast(FloatDType::F32)
             * input.valid.clone().float().unsqueeze_dim::<3>(2)

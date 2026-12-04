@@ -3,6 +3,7 @@
 
 mod checkpoint;
 mod model;
+pub mod profile;
 mod relast;
 mod render;
 mod sampling;

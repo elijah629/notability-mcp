@@ -181,7 +181,7 @@ pub fn chunk(config: &Config, id: &str, format: &str, offset: u64) -> Result<Val
 }
 
 pub(crate) fn artifact(config: &Config, write: impl FnOnce(&Path) -> Result<()>) -> Result<String> {
-    cleanup(config)?;
+    notability_handwriting::profile::measure("export.cleanup", || cleanup(config))?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("Generate note ID: {error}"))?;
     let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -224,10 +224,10 @@ pub fn author(config: &Config, spec: Value, revision_of: Option<&str>) -> Result
 pub fn worksheet(
     config: &Config, title: &str, text: &str, style: Option<&str>, math_style: Option<&str>, seed: u64,
 ) -> Result<Value> {
+    let _profile = notability_handwriting::profile::Span::new("worksheet.total");
     let id = artifact(config, |stage| {
         config.handwriting.worksheet(stage, title, text, style, math_style, seed)?;
         fs::rename(stage.join("worksheet.note"), stage.join("document.note"))?;
-        fs::remove_file(stage.join("worksheet.json"))?;
         fs::write(stage.join("title.txt"),title)?;
         Ok(())
     })?;
@@ -241,6 +241,7 @@ pub fn append_ink(config: &Config, source: &str, generated: bool, strokes: &[not
 }
 
 fn preview(stage: &Path) -> Result<()> {
+    let _profile = notability_handwriting::profile::Span::new("compose.pdf_render");
     let scratch = tempfile::tempdir_in(stage)?;
     notability_render::convert(&stage.join("document.note"), scratch.path(), &stage.join("worksheet.pdf"))?;
     Ok(())
@@ -272,6 +273,7 @@ pub fn cleanup(config: &Config) -> Result<()> {
 /// Copy the rendered PDF as a background, never editing the library source.
 /// Explicitly a PDF-based copy, not lossless native editing.
 pub fn compose(config: &Config, spec: Value, source_pdf: Option<&str>) -> Result<Value> {
+    let _profile = notability_handwriting::profile::Span::new("compose.total");
     let Some(source) = source_pdf else { return author(config, spec, None); };
     let pdf = source_pdf_path(config, source)?;
     compose_pdf(config, spec, &pdf, Some(source))

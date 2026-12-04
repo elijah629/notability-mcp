@@ -127,6 +127,8 @@ struct Worksheet {
     /// Title of the native Notability document.
     title: String,
     content: HandwrittenContent,
+    /// Return a job ID right away. Defaults to background for four or more display equations.
+    background: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -311,15 +313,32 @@ impl Server {
         }).await
     }
 
-    #[tool(description = "Create a paginated Notability worksheet with editable English and LaTeX handwriting, plus a matching PDF.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
+    #[tool(description = "Create a paginated editable Notability worksheet and PDF. Use background=true for long requests, then get_job; four or more display equations launch in the background by default.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]
     async fn create_worksheet(&self, Parameters(input): Parameters<Worksheet>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
-        let downloads = self.downloads.clone();
-        self.run(true, move |config| {
+        let background = input.background.unwrap_or_else(|| input.content.text.matches("$$").count() >= 8);
+        let generate = move |config: &Config| {
             let content = input.content;
-            let result = library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), content.seed)?;
-            downloads.with_links(config, result)
-        }).await
+            library::worksheet(config, &input.title, &content.text, content.style.as_deref(), content.math_style.as_deref(), content.seed)
+        };
+        if background {
+            let permit = self.authoring.clone().try_acquire_owned()
+                .map_err(|_| ErrorData::internal_error("Authoring is busy; retry shortly", None))?;
+            let config = self.config.clone();
+            let boot = self.boot.clone();
+            let id = jobs::start(&config, &boot).map_err(user_error)?;
+            let job_id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = generate(&config);
+                if let Err(e) = jobs::finish(&config, &job_id, &boot, result) {
+                    eprintln!("Could not record worksheet job result: {e:#}");
+                }
+            });
+            return reply(serde_json::json!({"job_id":id,"status":"pending","poll_after_seconds":3}));
+        }
+        let downloads = self.downloads.clone();
+        self.run(true, move |config| downloads.with_links(config, generate(config)?)).await
     }
 
     #[tool(description = "Append editable ink to a compatible legacy Notability file. Save a new native copy and keep the original.", annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false))]

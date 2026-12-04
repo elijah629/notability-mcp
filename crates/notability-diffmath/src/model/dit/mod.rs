@@ -359,22 +359,28 @@ impl MathDit {
         } else {
             (graph.features, graph.valid, count, valid.clone())
         };
+        // This cache lives only for the current sample and does not change the solver,
+        // precision, branch order, model weights, seed, or number of steps.
+        let prepared = (std::env::var_os("NOTABILITY_DISABLE_MATH_CACHE").is_none())
+            .then(|| self.denoiser.prepare_sampling(&denoise_valid, &graph_values, &graph_valid, &tables));
         let branches = if guided { 2 } else { 1 };
         let shape = [1, length, channels];
         for i in 0..opts.steps {
             let current = 1. - i as f64 / opts.steps as f64;
             let next = 1. - (i + 1) as f64 / opts.steps as f64;
-            let prediction = self.denoiser.forward(
-                &DenoiserInput {
-                    noisy: latent.clone().expand([branches, length, channels]),
-                    valid: denoise_valid.clone(),
-                    graph: graph_values.clone(),
-                    graph_valid: graph_valid.clone(),
-                    time: Tensor::full([branches], current, &device),
-                    counts: counts.clone(),
-                },
-                &tables,
-            );
+            let input = DenoiserInput {
+                noisy: latent.clone().expand([branches, length, channels]),
+                valid: denoise_valid.clone(),
+                graph: graph_values.clone(),
+                graph_valid: graph_valid.clone(),
+                time: Tensor::full([branches], current, &device),
+                counts: counts.clone(),
+            };
+            let prediction = if let Some(cache) = &prepared {
+                self.denoiser.forward_sampling(&input, &tables, cache)
+            } else {
+                self.denoiser.forward(&input, &tables)
+            };
             let estimate = if guided {
                 let conditioned = prediction.clone().select_dim::<2>(0, 0).reshape(shape);
                 let unconditioned = prediction.select_dim::<2>(0, 1).reshape(shape);

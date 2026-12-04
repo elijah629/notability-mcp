@@ -127,6 +127,11 @@ pub(crate) struct Attention {
     output: Linear,
 }
 
+pub(crate) struct CrossKv {
+    k: Tensor<4>,
+    v: Tensor<4>,
+}
+
 enum Projection {
     SelfAttention(Linear),
     CrossAttention { query: Linear, key_value: Linear },
@@ -191,20 +196,28 @@ impl Attention {
         context: Tensor<3>,
         mask: &AttentionMask,
     ) -> Tensor<3> {
-        let Projection::CrossAttention {
-            query: q,
-            key_value,
-        } = &self.projection
-        else {
+        let kv = self.project_cross_context(context);
+        self.attend_projected(query, &kv, mask)
+    }
+
+    pub(crate) fn project_cross_context(&self, context: Tensor<3>) -> CrossKv {
+        let Projection::CrossAttention { key_value, .. } = &self.projection else {
             unreachable!("cross-attention projection");
         };
         let [k, v] = chunks(key_value.forward(context), 2);
-        self.attend(
-            self.split(q.forward(query)),
-            self.split(k),
-            self.split(v),
-            mask,
-        )
+        CrossKv { k: self.split(k), v: self.split(v) }
+    }
+
+    pub(crate) fn attend_projected(
+        &self,
+        query: Tensor<3>,
+        kv: &CrossKv,
+        mask: &AttentionMask,
+    ) -> Tensor<3> {
+        let Projection::CrossAttention { query: q, .. } = &self.projection else {
+            unreachable!("cross-attention projection");
+        };
+        self.attend(self.split(q.forward(query)), kv.k.clone(), kv.v.clone(), mask)
     }
 
     fn attend(&self, q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, mask: &AttentionMask) -> Tensor<3> {

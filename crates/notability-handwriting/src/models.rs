@@ -107,9 +107,9 @@ impl Engine {
                     })
                     .collect::<Result<_>>()?;
                 let device = select_device(device)?;
-                let references = reference_lines(samples, &weights, &device, 0)?;
-                let writer = Writer::load(&weights, &device)?;
-                let reference = writer.reference(&references)?;
+                let references = crate::profile::measure("english.reference.read", || reference_lines(samples, &weights, &device, 0))?;
+                let writer = crate::profile::measure("english.weights.load", || Writer::load(&weights, &device))?;
+                let reference = crate::profile::measure("english.reference.encode", || writer.reference(&references))?;
                 Ok(Self::English(
                     Box::new(writer),
                     reference,
@@ -183,19 +183,22 @@ impl Models {
             math == matches!(style, Style::Diffmath { .. }),
             "Handwriting style {name:?} does not handle this kind of content"
         );
+        let waiting = crate::profile::Span::new("engine.lock.wait");
         let mut engines = self
             .engines
             .lock()
             .map_err(|_| anyhow::anyhow!("Handwriting runner failed"))?;
+        drop(waiting);
         if !engines.contains_key(name) {
+            let _profile = crate::profile::Span::new(if math { "math.engine.load" } else { "english.engine.load" });
             let engine = Engine::load(&self.root, &self.references_root, style)
                 .map_err(|error| anyhow::anyhow!("Load handwriting style {name:?}: {error:#}"))?;
             engines.insert(name.to_owned(), engine);
         }
         match &engines[name] {
-            Engine::English(writer, reference, steps, attempts) => Ok(writer
-                .generate(text, reference, seed, *steps, *attempts)?
-                .strokes),
+            Engine::English(writer, reference, steps, attempts) => crate::profile::measure("english.segment.total", || {
+                Ok(writer.generate(text, reference, seed, *steps, *attempts)?.strokes)
+            }),
             Engine::Math(runner, steps) => runner.strokes(text, *steps, seed),
         }
     }

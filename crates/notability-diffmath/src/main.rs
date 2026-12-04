@@ -4,6 +4,7 @@ mod config;
 mod corpus;
 mod hip_graph;
 mod model;
+mod profile;
 mod optim;
 mod relast;
 mod render;
