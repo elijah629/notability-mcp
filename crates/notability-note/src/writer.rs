@@ -1,16 +1,16 @@
 use crate::{archive::Tree, handwriting_seed::Seeds};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 type Point = [f32; 2];
 type Color = [u8; 4];
@@ -62,7 +62,10 @@ pub struct Page {
 
 impl Page {
     pub fn set_pdf_background(&mut self, pdf: std::path::PathBuf, page: u32) -> Result<()> {
-        ensure!(self.background.is_none(), "Source PDF conflicts with an explicit background");
+        ensure!(
+            self.background.is_none(),
+            "Source PDF conflicts with an explicit background"
+        );
         self.background = Some(PdfBackground { pdf, page });
         Ok(())
     }
@@ -277,7 +280,21 @@ impl Encoder {
             [("NS.objects", Tree::array(values))],
         )
     }
+    fn immutable_array(&mut self, values: Vec<Tree>) -> Result<Tree> {
+        self.object(
+            "NSArray",
+            &["NSArray", "NSObject"],
+            [("NS.objects", Tree::array(values))],
+        )
+    }
     fn map(&mut self, entries: impl IntoIterator<Item = (&'static str, Tree)>) -> Result<Tree> {
+        self.dictionary(entries, true)
+    }
+    fn dictionary(
+        &mut self,
+        entries: impl IntoIterator<Item = (&'static str, Tree)>,
+        mutable: bool,
+    ) -> Result<Tree> {
         let mut keys = Vec::new();
         let mut values = Vec::new();
         for (key, value) in entries {
@@ -285,8 +302,16 @@ impl Encoder {
             values.push(value);
         }
         self.object(
-            "NSMutableDictionary",
-            &["NSMutableDictionary", "NSDictionary", "NSObject"],
+            if mutable {
+                "NSMutableDictionary"
+            } else {
+                "NSDictionary"
+            },
+            if mutable {
+                &["NSMutableDictionary", "NSDictionary", "NSObject"]
+            } else {
+                &["NSDictionary", "NSObject"]
+            },
             [
                 ("NS.keys", Tree::array(keys)),
                 ("NS.objects", Tree::array(values)),
@@ -492,7 +517,7 @@ impl Ink {
             ("curvesazimuthunitvector", &self.azimuths),
             ("curvesaltitudeangles", &self.altitude),
         ] {
-            fields.push((key, enc.add(Tree::data(value))));
+            fields.push((key, Tree::data(value)));
         }
         if !self.shapes.is_empty() {
             let packed = dict([
@@ -501,7 +526,7 @@ impl Ink {
                 ("kinds", Tree::array(self.shape_kinds)),
             ])
             .encode()?;
-            fields.push(("shapes", enc.add(Tree::data(&packed))));
+            fields.push(("shapes", Tree::data(&packed)));
         }
         enc.object("InkedSpatialHash", &[], fields)
     }
@@ -688,6 +713,164 @@ fn uuid_string(uuid: [u8; 16]) -> String {
         .collect()
 }
 
+fn package_name(title: &str) -> String {
+    let safe: String = title
+        .chars()
+        .take(96)
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let limit = safe.floor_char_boundary(safe.len().min(120));
+    let safe = safe[..limit].trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if safe.is_empty() {
+        "Notability Document".into()
+    } else {
+        safe.into()
+    }
+}
+
+/// Match the invariants used by native Notability exports, not just ZIP CRCs.
+/// The renderer accepts more layouts than the iPad importer, so successful PDF
+/// conversion is not proof that the native package is safe to publish.
+fn validate_generated(path: &Path, folder: &str, pages: usize, pdfs: &[String]) -> Result<()> {
+    use plist::Value;
+    fn deref<'a>(objects: &'a [Value], value: &'a Value) -> Option<&'a Value> {
+        match value.as_uid() {
+            Some(uid) => objects.get(usize::try_from(uid.get()).ok()?),
+            None => Some(value),
+        }
+    }
+    fn field<'a>(objects: &'a [Value], value: &'a Value, key: &str) -> Option<&'a Value> {
+        deref(objects, value.as_dictionary()?.get(key)?)
+    }
+    fn root<'a>(value: &'a Value, key: &str) -> Option<(&'a [Value], &'a Value)> {
+        let archive = value.as_dictionary()?;
+        let objects = archive.get("$objects")?.as_array()?;
+        Some((
+            objects,
+            deref(objects, archive.get("$top")?.as_dictionary()?.get(key)?)?,
+        ))
+    }
+    let mut zip = ZipArchive::new(File::open(path)?)?;
+    let mut plist = |name: &str| -> Result<Value> {
+        let mut file = zip.by_name(&format!("{folder}/{name}"))?;
+        ensure!(
+            file.size() <= 64 * 1024 * 1024,
+            "Generated plist is too large"
+        );
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Value::from_reader(std::io::Cursor::new(bytes))?)
+    };
+    let session = plist("Session.plist")?;
+    let metadata = plist("metadata.plist")?;
+    let (objects, doc) = root(&session, "$0").context("Generated session root is invalid")?;
+    let (meta, info) = root(&metadata, "root").context("Generated metadata root is invalid")?;
+    ensure!(
+        field(objects, doc, "packagePath").and_then(Value::as_string) == Some(folder)
+            && field(meta, info, "notePackagePath").and_then(Value::as_string) == Some(folder),
+        "Generated package path does not match its archive folder"
+    );
+    let rich = field(objects, doc, "richText").context("Missing rich text store")?;
+    let paper = field(
+        objects,
+        doc,
+        "NBNoteTakingSessionDocumentPaperLayoutModelKey",
+    )
+    .context("Missing native paper layout")?;
+    let entries = |value| {
+        field(objects, value, "pageLayoutArray")
+            .and_then(|layout| field(objects, layout, "NS.objects"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    };
+    let rich_pages = entries(rich).context("Missing rich page layout")?;
+    let paper_pages = entries(paper).context("Missing paper page layout")?;
+    ensure!(
+        rich_pages.len() == pages && paper_pages.len() == pages,
+        "Generated page count does not match input"
+    );
+    let layout_keys = |value| {
+        deref(objects, value)
+            .and_then(|v| field(objects, v, "NS.keys"))
+            .and_then(Value::as_array)
+    };
+    for row in paper_pages {
+        let keys = layout_keys(row).context("Invalid paper page descriptor")?;
+        ensure!(
+            !keys
+                .iter()
+                .any(|k| deref(objects, k).and_then(Value::as_string)
+                    == Some("kPageLayoutPDFFileKey")),
+            "Paper layout must not contain PDF objects"
+        );
+    }
+    let ink = field(objects, rich, "Handwriting Overlay")
+        .and_then(|overlay| field(objects, overlay, "SpatialHash"))
+        .and_then(Value::as_dictionary)
+        .context("Missing native ink store")?;
+    for key in [
+        "curvespoints",
+        "curvesnumpoints",
+        "curvesstyles",
+        "curveswidth",
+        "curvescolors",
+        "curveUUIDs",
+        "options",
+        "curvesfractionalwidths",
+        "curvesforces",
+        "curvesazimuthunitvector",
+        "curvesaltitudeangles",
+    ] {
+        ensure!(
+            ink.get(key).and_then(Value::as_data).is_some(),
+            "Native ink requires inline bytes: {key}"
+        );
+    }
+    let size = |key| {
+        ink.get(key)
+            .and_then(|v| deref(objects, v))
+            .and_then(Value::as_unsigned_integer)
+            .and_then(|n| usize::try_from(n).ok())
+            .context("Missing generated ink count")
+    };
+    let (curves, points, anchors) = (
+        size("numcurves")?,
+        size("numpoints")?,
+        size("numfractionalwidths")?,
+    );
+    for (key, count, stride) in [
+        ("curvesnumpoints", curves, 4),
+        ("curvespoints", points, 8),
+        ("curveswidth", curves, 4),
+        ("curvescolors", curves, 4),
+        ("curvesstyles", curves, 1),
+        ("curveUUIDs", curves, 16),
+        ("options", curves, 8),
+        ("curvesfractionalwidths", anchors, 4),
+        ("curvesforces", anchors, 4),
+        ("curvesazimuthunitvector", anchors, 8),
+        ("curvesaltitudeangles", anchors, 4),
+    ] {
+        ensure!(
+            ink.get(key).and_then(Value::as_data).map(<[u8]>::len) == count.checked_mul(stride),
+            "Native ink field has the wrong length: {key}"
+        );
+    }
+    for filename in pdfs {
+        let mut file = zip.by_name(&format!("{folder}/PDFs/{filename}"))?;
+        let mut header = [0; 5];
+        file.read_exact(&mut header)?;
+        ensure!(&header == b"%PDF-", "Invalid embedded PDF");
+    }
+    Ok(())
+}
+
 pub fn make(
     doc: &Document,
     output: &Path,
@@ -719,12 +902,14 @@ pub fn make(
         bytes
     };
     let doc_uuid = next_id();
+    let package_name = package_name(&doc.title);
     let mut enc = Encoder::new()?;
     let mut ink = Ink::default();
     let mut media = Vec::new();
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     let mut pdfs = BTreeMap::<std::path::PathBuf, (String, u64)>::new();
     let mut layouts = Vec::new();
+    let mut paper_layouts = Vec::new();
     let mut y_offset = 0.0;
     let mut handwriting_index = 0;
     let mut random_base = None;
@@ -745,7 +930,7 @@ pub fn make(
                 let name = format!("{}.pdf", uuid_string(next_id()));
                 ensure!(bytes.starts_with(b"%PDF-"), "background must be a PDF");
                 let filename = enc.value(&name)?;
-                let highlights = enc.array(vec![])?;
+                let highlights = enc.immutable_array(vec![])?;
                 let version = enc.add(Tree::int(2));
                 let content = enc.add(Tree::int(1));
                 let kind = enc.add(Tree::int(0));
@@ -780,6 +965,11 @@ pub fn make(
         } else {
             page_height
         };
+        let paper_layout = layout
+            .iter()
+            .filter(|(key, _)| *key != "kPageLayoutPDFFileKey")
+            .map(|(key, value)| (*key, Tree::uid(value.uid_value())));
+        paper_layouts.push(enc.dictionary(paper_layout, false)?);
         layouts.push(enc.map(layout)?);
         let at = |[x, y]: Point| [x, y + y_offset];
         for (object_index, object) in page.objects.iter().enumerate() {
@@ -1029,7 +1219,8 @@ pub fn make(
                         ensure!(!latex.trim().is_empty(), "LaTeX is empty");
                         let frame = Media {
                             at: at(*origin),
-                            size: box_size.unwrap_or_else(|| crate::assets::math_size(latex, *size)),
+                            size: box_size
+                                .unwrap_or_else(|| crate::assets::math_size(latex, *size)),
                             font_size: *size,
                             color: *color,
                             uuid: uid,
@@ -1083,8 +1274,10 @@ pub fn make(
                         let strokes = generate(text, math, style.as_deref(), seeds)?;
                         let [x, y] = at(*origin);
                         for stroke in strokes {
-                            let points: Vec<_> = stroke.into_iter()
-                                .map(|[u, v]| [x + u * size, y + v * size]).collect();
+                            let points: Vec<_> = stroke
+                                .into_iter()
+                                .map(|[u, v]| [x + u * size, y + v * size])
+                                .collect();
                             ink.stroke(&polyline(&points), *width, *color, 3, next_id())?;
                         }
                     }
@@ -1100,14 +1293,14 @@ pub fn make(
     let spatial = ink.spatial(&mut enc)?;
     let overlay = enc.simple("HandwritingObject", [("SpatialHash", spatial)])?;
     let layout = enc.array(layouts)?;
-    let layout_index = layout.uid_value();
+    let paper_layout = enc.array(paper_layouts)?;
     let paper = paper_attributes_with_background(&mut enc, doc.paper, !pdfs.is_empty())?;
     let paper_model = enc.object(
         "Notability.NoteDocumentPaperLayoutModel",
         &["NoteDocumentPaperLayoutModel", "NSObject"],
         [
             ("documentPaperAttributes", paper),
-            ("pageLayoutArray", layout),
+            ("pageLayoutArray", paper_layout),
         ],
     )?;
     let device = enc.value(device)?;
@@ -1119,8 +1312,9 @@ pub fn make(
             ("nativeLayoutDeviceStringKey", device),
         ],
     )?;
-    let pdfs = enc.array(pdfs.into_values().map(|(_, i)| Tree::uid(i)).collect())?;
-    let media_objects = enc.array(media)?;
+    let pdf_names: Vec<_> = pdfs.values().map(|(name, _)| name.clone()).collect();
+    let pdfs = enc.immutable_array(pdfs.into_values().map(|(_, i)| Tree::uid(i)).collect())?;
+    let media_objects = enc.immutable_array(media)?;
     let timestamps = enc.map([])?;
     let rich = formatted(
         &mut enc,
@@ -1135,7 +1329,7 @@ pub fn make(
             ("pdfFiles", pdfs),
             ("mediaObjects", media_objects),
             ("recordingTimestampString", timestamps),
-            ("pageLayoutArray", Tree::uid(layout_index)),
+            ("pageLayoutArray", layout),
         ],
     )?;
     let playback = enc.simple(
@@ -1151,7 +1345,7 @@ pub fn make(
     let apple_time = (seed as f64 / 1e9) - 978_307_200.0;
     let date = enc.simple("NSDate", [("NS.time", Tree::real(apple_time))])?;
     let name = enc.value(&doc.title)?;
-    let package = enc.value(&doc.title)?;
+    let package = enc.value(&package_name)?;
     let subject = enc.value("unsortedNotesKey")?;
     let language = enc.value("en_US")?;
     let version = enc.value("15.4")?;
@@ -1175,6 +1369,7 @@ pub fn make(
             ("NBNoteTakingSessionBundleVersionNumberKey", version),
             ("NBNoteTakingSessionHandwritingLanguageKey", language),
             ("NBNoteTakingSessionMinorVersionNumberKey", Tree::int(0)),
+            ("NBNoteTakingSessionLastUsedFontKey", Tree::uid(0)),
             ("NBPaperMajorVersionNumber", Tree::int(3)),
             ("NBPaperMinorVersionNumber", Tree::int(0)),
             (
@@ -1192,11 +1387,11 @@ pub fn make(
     let mut enc = Encoder::new()?;
     let uuid = enc.value(&uuid_string(doc_uuid))?;
     let title = enc.value(&doc.title)?;
-    let path = enc.value(&doc.title)?;
+    let path = enc.value(&package_name)?;
     let subject = enc.value("unsortedNotesKey")?;
     let tags = enc.value("")?;
-    let products = enc.array(vec![])?;
-    let gallery = enc.array(vec![])?;
+    let products = enc.immutable_array(vec![])?;
+    let gallery = enc.immutable_array(vec![])?;
     let changes = enc.map([])?;
     let date = enc.simple("NSDate", [("NS.time", Tree::real(apple_time))])?;
     let date_index = date.uid_value();
@@ -1235,8 +1430,11 @@ pub fn make(
         .create_new(true)
         .open(&temporary)?;
     let result = (|| -> Result<()> {
-        let prefix = format!("{}/", uuid_string(doc_uuid));
+        let prefix = format!("{package_name}/");
         let mut zip = ZipWriter::new(file);
+        for directory in ["", "Assets/", "Images/", "PDFs/", "Recordings/"] {
+            zip.add_directory(format!("{prefix}{directory}"), SimpleFileOptions::default())?;
+        }
         files.extend([
             ("Session.plist".into(), session),
             ("metadata.plist".into(), metadata),
@@ -1250,6 +1448,7 @@ pub fn make(
             zip.write_all(&bytes)?;
         }
         zip.finish()?.sync_all()?;
+        validate_generated(&temporary, &package_name, doc.pages.len(), &pdf_names)?;
         fs::hard_link(&temporary, output)
             .with_context(|| format!("publish {}", output.display()))?;
         Ok(())
@@ -1258,4 +1457,42 @@ pub fn make(
     result?;
     cleanup?;
     Ok(())
+}
+
+#[cfg(test)]
+mod native_export_tests {
+    use super::*;
+
+    #[test]
+    fn exported_archive_uses_native_folder_and_inline_ink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proof.note");
+        let document: Document = serde_json::from_value(serde_json::json!({
+            "title": "Algebra / review",
+            "pages": [
+                {"objects": [{"type":"stroke","points":[[10,20],[30,40],[45,50]]}]},
+                {"objects": [{"type":"stroke","points":[[12,21],[31,42]]}]},
+            ],
+        }))
+        .unwrap();
+        make(
+            &document,
+            &path,
+            |_| anyhow::bail!("unexpected asset"),
+            |_, _, _, _| anyhow::bail!("unexpected inference"),
+        )
+        .unwrap();
+        validate_generated(&path, "Algebra _ review", 2, &[]).unwrap();
+        assert!(validate_generated(&path, "Algebra _ review", 1, &[]).is_err());
+        assert!(validate_generated(&path, "wrong", 2, &[]).is_err());
+        assert!(validate_generated(&path, "Algebra _ review", 2, &["missing.pdf".into()]).is_err());
+        assert_eq!(crate::validate_native_ink(&path).unwrap(), 2);
+    }
+
+    #[test]
+    fn package_paths_are_bounded_and_safe() {
+        assert_eq!(package_name(".."), "Notability Document");
+        assert_eq!(package_name("../A\\B"), "_A_B");
+        assert!(package_name(&"📄".repeat(250)).len() <= 120);
+    }
 }
