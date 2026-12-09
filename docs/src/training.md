@@ -12,7 +12,7 @@ nix run .#notability-train -- model vae resume runs/YOUR-ADAPTIVE-VAE-RUN
 nix run .#notability-train -- model vae evaluate runs/YOUR-ADAPTIVE-VAE-RUN --split test
 ```
 
-Training runs until stopped by default. Press Ctrl+C once to stop after the current update and save the checkpoint. Pass `--steps N` to set a total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations. Use `--config PATH` or `DIFFMATH_CONFIG` for explicit settings overrides. Paths in an override are relative to its directory.
+Training runs until stopped by default. Press Ctrl+C once to stop after the current update and save the checkpoint. Pass `--steps N` to set a total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations.
 
 The router trains against a default budget of 16 latent tokens per 100 input points across a batch. Each expression gets its own count and segment boundaries from learned scores, with a minimum of one token. The packed record includes two bytes per token for its duration in points, which the decoder uses to place the token along the trajectory. Evaluation reports packed bytes and compares held-out token counts on inputs with exactly the same point count and different pen-lift counts or amounts of turning. Earlier adaptive checkpoints still support evaluation. Start a fresh run to train with timed compression.
 
@@ -24,4 +24,4 @@ Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `
 nix run .#notability-train -- export-inference runs/YOUR-DIT-RUN
 ```
 
-Each export atomically publishes `library/ml/diffmath/math.safetensors` by default. Set `export.path` in an explicit TOML override to choose another native inference bundle. It contains the DiT, its embedded VAE, the vocabulary, and latent normalization statistics. Copy it to the same relative path on the Mac, then restart MCP. Copy `ml/scrawler/` and `ml/scrawler/styles/` for English handwriting. The Mac needs the service config and the weights and references it names. Dataset archives, optimizer checkpoints, and the training process stay on Linux.
+Each export atomically publishes `library/ml/diffmath/math.safetensors`. It contains the DiT, its embedded VAE, the vocabulary, and latent normalization statistics. Copy it to the same relative path on the Mac, then restart MCP. Copy `ml/scrawler/` and `ml/scrawler/styles/` for English handwriting. The Mac needs the service config and the weights and references it names. Dataset archives, optimizer checkpoints, and the training process stay on Linux.

@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use config::{Config, Stage};
 
 const USAGE: &str = "\
-Usage: nix run .#notability-train -- [--config PATH] <action>
+Usage: nix run .#notability-train -- <action>
 
   device     Show the selected ROCm device
   datasets   List available dataset archives
@@ -36,8 +36,8 @@ Usage: nix run .#notability-train -- [--config PATH] <action>
   vocab --sets a,b [--vocab PATH]     Export observed training tokens as a JSON array
   export-inference RUN  Package trained DiT and VAE weights
 
-Rust defaults are used unless --config PATH or DIFFMATH_CONFIG is supplied.
-Relative paths are based at library/ml/diffmath or the explicit config directory.";
+The trainer uses built-in defaults.
+Relative paths are based at library/ml/diffmath when that directory exists.";
 
 const MODEL_USAGE: &str = "\
 Usage: notability-train model <vae|dit> <operation>
@@ -249,17 +249,7 @@ impl Action {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mut name = args.next().with_context(|| USAGE)?;
-    let config_path = if name == "--config" {
-        let path = args
-            .next()
-            .filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
-            .context("--config requires a path")?;
-        name = args.next().with_context(|| USAGE)?;
-        Some(PathBuf::from(path))
-    } else {
-        None
-    };
+    let name = args.next().with_context(|| USAGE)?;
     let action = Action::parse(name.to_str().context("action must be valid UTF-8")?, args)?;
     match &action {
         Action::Help(usage) => {
@@ -268,32 +258,17 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    let explicit_config = config_path.or_else(|| std::env::var_os("DIFFMATH_CONFIG").map(PathBuf::from));
-    let mut settings = if let Some(config_path) = explicit_config {
-        let config_path = config_path.canonicalize()
-            .with_context(|| format!("Open training config {}", config_path.display()))?;
-        let training_dir = config_path.parent().context("Training config needs a parent")?;
-        let settings = Config::read(&config_path)?;
+    let training_dir = std::path::Path::new(config::TRAINING_DIR);
+    if training_dir.is_dir() {
         std::env::set_current_dir(training_dir)?;
-        settings
-    } else {
-        let training_dir = std::path::Path::new(config::TRAINING_DIR);
-        if training_dir.is_dir() {
-            std::env::set_current_dir(training_dir)?;
-        }
-        let mut settings = Config::default();
-        settings.data.prepared_dir = Some("prepared".into());
-        settings
-    };
+    }
+    let mut settings = Config::default();
+    settings.data.prepared_dir = Some("prepared".into());
 
     match action {
         Action::ExportInference(source) => {
-            let output = settings.export.path.clone();
-            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            ensure!(output.extension().is_some_and(|e| e == "safetensors"), "Export path must end in .safetensors");
-            training::export_inference(&source, &output)?;
+            let output = std::path::Path::new("math.safetensors");
+            training::export_inference(&source, output)?;
             crate::term_out!("Exported {}", output.canonicalize()?.display());
         }
         Action::Status(run) => training::status(&run)?,

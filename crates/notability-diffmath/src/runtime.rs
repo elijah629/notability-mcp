@@ -203,10 +203,6 @@ pub fn rocm(config: &Runtime) -> Result<Gpu> {
     };
     let device = devices[index].clone();
     let supports_bf16 = device.supports_dtype(FloatDType::BF16);
-    ensure!(
-        !matches!(config.precision, Precision::Bf16) || supports_bf16,
-        "selected ROCm device does not support BF16"
-    );
     device.sync().context("initialize ROCm")?;
     Ok(Gpu {
         device,

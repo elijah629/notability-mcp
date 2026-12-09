@@ -17,7 +17,7 @@ default = []
 training = [
     "dep:bzip2", "dep:flate2", "dep:libc", "dep:roxmltree", "dep:rusqlite",
     "dep:sha2", "dep:tar", "dep:rayon", "dep:zip", "dep:burn-cubecl",
-    "dep:burn-std", "dep:toml_edit", "rocm",
+    "dep:burn-std", "rocm",
 ]
 inference = []
 metal = ["burn/metal"]
@@ -54,7 +54,6 @@ burn-dispatch = { version = "=0.22.1", default-features = false }
 burn-std = { version = "=0.22.1", optional = true }
 safetensors = "0.8"
 tempfile = "3"
-toml_edit = { optional = true, version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["flex"] }

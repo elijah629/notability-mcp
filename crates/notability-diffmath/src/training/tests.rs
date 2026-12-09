@@ -52,17 +52,20 @@ fn latent_cache_key_survives_embedding_frozen_vae_in_dit_checkpoint() -> Result<
 #[test]
 fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str("[data]\nprepare_splits = [\"train\", \"valid\"]\n")?;
+    let mut cfg = Config::default();
+    cfg.data.prepare_splits = vec!["train".into(), "valid".into()];
     cfg.runtime.precision = Precision::Fp32;
     cfg.runtime.vram_limit_gib = None;
     cfg.runtime.require_hard_vram_limit = false;
-    let mut settings = Finetune::default();
     let base_path = temp.path().join("base.safetensors");
-    settings.base_checkpoint = Some(base_path.clone());
-    settings.run = temp.path().join("personal");
-    settings.steps = 1;
-    settings.batch_size = 1;
-    cfg.dit.training = settings.training()?;
+    let run = temp.path().join("personal");
+    let settings = Finetune { base_checkpoint: Some(base_path.clone()), steps: 1, learning_rate_scale: 0.1 };
+    cfg.dit.training.run = Some(run.clone());
+    cfg.dit.training.steps = Some(settings.steps);
+    cfg.dit.training.batch_size = 1;
+    cfg.dit.training.seed = 42;
+    cfg.dit.training.save_every = 100;
+    cfg.dit.training.validate_every = 100;
     cfg.dit.cache_latents = false;
     cfg.dit.prefetch_batches = 0;
     cfg.dit.sampling.every = 0;
@@ -157,12 +160,12 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     // Omit base optimizer tensors so this fails if startup tries to resume them.
     checkpoint::save(&base_path, entries)?;
 
-    fs::create_dir(&settings.run)?;
-    let mut log = RunLog::open(&settings.run, true)?;
+    fs::create_dir(&run)?;
+    let mut log = RunLog::open(&run, true)?;
     train_on(&cfg, Stage::Dit, false, Some(&settings), &mut log, |_| {
         Ok(Gpu::test_cpu())
     })?;
-    let personal_file = Archive::open(&settings.run)?;
+    let personal_file = Archive::open(&run)?;
     let personal = personal_file.tensors()?;
     let saved = decode(&personal)?;
     assert_eq!(saved.step, 1);
@@ -275,7 +278,7 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
 fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
     use std::io::Write;
     let tmp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str("")?;
+    let mut cfg = Config::default();
     cfg.data.dataset_dir = tmp.path().join("data");
     cfg.data.max_points = 32;
     cfg.data.max_tokens = 8;
@@ -338,7 +341,7 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
 #[test]
 fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str("")?;
+    let mut cfg = Config::default();
     cfg.runtime.precision = Precision::Fp32;
     cfg.adaptive_vae.optimizer.muon_bf16 = false;
     cfg.adaptive_vae.training.run = Some(temp.path().join("base"));

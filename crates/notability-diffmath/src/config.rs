@@ -1,7 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -33,17 +30,14 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Precision {
     #[default]
     Auto,
-    Bf16,
     Fp32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Runtime {
     pub gpu_index: Option<usize>,
     pub vram_limit_gib: Option<u32>,
@@ -62,42 +56,16 @@ impl Default for Runtime {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub struct Config {
-    #[serde(default)]
     pub runtime: Runtime,
-    #[serde(default)]
     pub data: Data,
-    #[serde(default)]
     pub adaptive_vae: AdaptiveVae,
-    #[serde(default)]
     pub dit: Dit,
-    #[serde(default)]
     pub evaluation: Evaluation,
-    #[serde(default)]
-    pub export: Export,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Export { pub path: PathBuf }
-impl Default for Export {
-    fn default() -> Self { Self { path: "math.safetensors".into() } }
 }
 
 impl Config {
-    pub fn read(path: &Path) -> Result<Self> {
-        let input = fs::read_to_string(path)
-            .with_context(|| format!("Read {}", path.display()))?;
-        let mut settings: Self = toml_edit::de::from_str(&input)
-            .with_context(|| format!("Read settings from {}", path.display()))?;
-        if settings.data.prepared_dir.is_none() && settings.data.dataset_dir == Path::new("data") {
-            settings.data.prepared_dir = Some("prepared".into());
-        }
-        Ok(settings)
-    }
-
     pub fn stage(&self, stage: Stage) -> &Training {
         match stage {
             Stage::FixedRateVae => unreachable!("legacy VAE cannot train"),
@@ -127,8 +95,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct AdaptiveVae {
     pub routing: crate::model::adaptive::Routing,
     pub training: Training,
@@ -151,55 +118,14 @@ impl Default for AdaptiveVae {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Finetune {
     pub base_checkpoint: Option<PathBuf>,
-    pub run: PathBuf,
     pub steps: usize,
-    pub batch_size: usize,
     pub learning_rate_scale: f64,
-    pub seed: u64,
-    pub save_every: usize,
-    pub validate_every: usize,
-}
-
-impl Default for Finetune {
-    fn default() -> Self {
-        Self {
-            base_checkpoint: None,
-            run: "runs/dit-personal".into(),
-            steps: 1_000,
-            batch_size: 16,
-            learning_rate_scale: 0.1,
-            seed: 42,
-            save_every: 100,
-            validate_every: 100,
-        }
-    }
 }
 
 impl Finetune {
-    #[cfg(test)]
-    pub fn training(&self) -> Result<Training> {
-        ensure!(self.steps > 0, "finetune.steps must be positive");
-        ensure!(
-            (0.0..=1.0).contains(&self.learning_rate_scale) && self.learning_rate_scale > 0.0,
-            "finetune.learning_rate_scale must be in (0, 1]"
-        );
-        let training = Training {
-            run: Some(self.run.clone()),
-            steps: Some(self.steps),
-            batch_size: self.batch_size,
-            seed: self.seed,
-            save_every: self.save_every,
-            validate_every: self.validate_every,
-            ..Training::default()
-        };
-        training.validate()?;
-        Ok(training)
-    }
-
     pub fn optimizer(&self, base: &OptimizerConfig) -> OptimizerConfig {
         OptimizerConfig {
             muon_lr: base.muon_lr * self.learning_rate_scale,
@@ -214,8 +140,7 @@ impl Finetune {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Data {
     pub database: PathBuf,
     pub dataset_dir: PathBuf,
@@ -303,8 +228,7 @@ fn validate_splits(splits: &[String], allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Dit {
     pub training: Training,
     pub sampling: DitSampling,
@@ -367,8 +291,7 @@ impl Dit {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct DitSampling {
     pub every: usize,
     pub expressions: Vec<String>,
@@ -415,8 +338,7 @@ impl DitSampling {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Training {
     pub run: Option<PathBuf>,
     pub steps: Option<usize>,
@@ -497,8 +419,7 @@ impl Training {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug)]
 pub struct Evaluation {
     pub checkpoint: Option<PathBuf>,
     pub split: String,
