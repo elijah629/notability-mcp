@@ -48,7 +48,7 @@ Existing DiT checkpoints support status and migrate.";
 const ADAPTIVE_USAGE: &str = "\
 Usage: notability-train model vae <operation>
 
-  train --sets NAME[,NAME...] [--steps N] [--cpu]
+  train --sets NAME[,NAME...] [--batch-size N] [--steps N] [--cpu]
   resume RUN [--steps N] [--cpu]
   evaluate CHECKPOINT [--split valid|test] [--max-batches N] [--cpu]
   status RUN
@@ -57,7 +57,7 @@ Usage: notability-train model vae <operation>
 Steps are total optimizer updates. Training is uncapped by default.";
 
 enum AdaptiveOperation {
-    Train { sets: Vec<String>, steps: Option<usize> },
+    Train { sets: Vec<String>, steps: Option<usize>, batch_size: Option<usize> },
     Resume { run: PathBuf, steps: Option<usize> },
     Evaluate { checkpoint: PathBuf, split: Option<String>, max_batches: Option<usize> },
 }
@@ -164,6 +164,7 @@ impl Action {
         let mut cpu = false;
         let mut sets = None;
         let mut steps = None;
+        let mut batch_size = None;
         let mut split = None;
         let mut max_batches = None;
         let mut rest = rest.into_iter();
@@ -194,6 +195,11 @@ impl Action {
             match flag {
                 "--sets" if operation == "train" && sets.is_none() => sets = Some(parse_sets(value)?),
                 "--steps" if operation != "evaluate" && steps.is_none() => steps = Some(positive()?),
+                "--batch-size" if operation == "train" && batch_size.is_none() => {
+                    let size = positive()?;
+                    ensure!(size <= 32766, "--batch-size must be at most 32766");
+                    batch_size = Some(size);
+                }
                 "--split" if operation == "evaluate" && split.is_none() => {
                     let value = value.into_string().map_err(|_| anyhow::anyhow!("split must be UTF-8"))?;
                     ensure!(matches!(value.as_str(), "valid" | "test"), "--split must be valid or test");
@@ -204,7 +210,7 @@ impl Action {
             }
         }
         let request = match operation {
-            "train" => AdaptiveOperation::Train { sets: sets.context("--sets is required")?, steps },
+            "train" => AdaptiveOperation::Train { sets: sets.context("--sets is required")?, steps, batch_size },
             "resume" => AdaptiveOperation::Resume { run: path.unwrap(), steps },
             "evaluate" => AdaptiveOperation::Evaluate { checkpoint: path.unwrap(), split, max_batches },
             _ => unreachable!(),
@@ -340,7 +346,7 @@ fn run() -> Result<()> {
         Action::Adaptive(request, cpu) => {
             let stage = Stage::AdaptiveVae;
             match request {
-                AdaptiveOperation::Train { sets, steps } => {
+                AdaptiveOperation::Train { sets, steps, batch_size } => {
                     settings.data.validate_prepare()?;
                     settings.adaptive_vae.routing.validate()?;
                     settings.data.database = corpus::prepare_selected(&settings.data, &sets)?;
@@ -349,6 +355,7 @@ fn run() -> Result<()> {
                     crate::term_out!("Run: {}", run.display());
                     settings.adaptive_vae.training.run = Some(run);
                     if steps.is_some() { settings.adaptive_vae.training.steps = steps; }
+                    if let Some(batch_size) = batch_size { settings.adaptive_vae.training.batch_size = batch_size; }
                     training::train_adaptive(&settings, false, cpu)?;
                 }
                 AdaptiveOperation::Resume { run, steps } => {
@@ -419,8 +426,8 @@ mod tests {
     fn adaptive_commands_allow_defaults_and_reject_weight_import() -> Result<()> {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(
-            parse(&["vae", "train", "--sets=crohme23", "--steps", "4", "--cpu"])?,
-            Action::Adaptive(AdaptiveOperation::Train { steps: Some(4), .. }, true)
+            parse(&["vae", "train", "--sets=crohme23", "--steps", "4", "--batch-size", "8", "--cpu"])?,
+            Action::Adaptive(AdaptiveOperation::Train { steps: Some(4), batch_size: Some(8), .. }, true)
         ));
         assert!(matches!(
             parse(&["vae", "evaluate", "runs/adaptive-vae-test", "--split=test", "--max-batches=2"])?,
@@ -433,6 +440,7 @@ mod tests {
         training.steps = Some(4);
         assert_eq!(training.step_limit(), Some(4));
         assert!(parse(&["vae", "resume", "runs/adaptive-vae-test", "--steps", "0"]).is_err());
+        assert!(parse(&["vae", "resume", "runs/adaptive-vae-test", "--batch-size", "8"]).is_err());
         assert!(parse(&["vae", "train", "--sets", "crohme23", "--steps", "4", "--vae-checkpoint", "old"]).is_err());
         assert!(parse(&["vae", "fine_tune", "old"]).is_err());
         Ok(())

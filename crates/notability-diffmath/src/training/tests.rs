@@ -373,8 +373,10 @@ fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<(
     let original_tensors = original.tensors()?;
     let original_manifest = decode(&original_tensors)?;
     assert_eq!(original_manifest.step, 1);
+    assert_eq!(original_manifest.batch_size, 1);
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into(), "new".into()])?;
     cfg.adaptive_vae.training.steps = Some(2);
+    cfg.adaptive_vae.training.batch_size = 4;
     let error = train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("must reject before device"));
     assert!(error.unwrap_err().to_string().contains("corpus changed"));
     // Independent migration must preserve every non-manifest tensor byte.
@@ -397,6 +399,7 @@ fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<(
     train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let after = Archive::open(&run)?;
     let after_tensors = after.tensors()?;
+    assert_eq!(decode(&after_tensors)?.batch_size, 1);
     let manifest = decode(&after_tensors)?;
     assert_eq!(manifest.step, 2);
     assert_eq!(manifest.tokens, original_manifest.tokens);

@@ -14,6 +14,8 @@ nix run .#notability-train -- model vae evaluate runs/YOUR-ADAPTIVE-VAE-RUN --sp
 
 Training runs until stopped by default. Press Ctrl+C once to stop after the current update and save the checkpoint. Pass `--steps N` to set a total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations.
 
+The VAE trains on four expressions per update by default. Set `--batch-size N` on `train` to choose a different batch size. Resume uses the batch size stored in the checkpoint to keep the same data order.
+
 The router trains against a default budget of 16 latent tokens per 100 input points across a batch. Each expression gets its own count and segment boundaries from learned scores, with a minimum of one token. The packed record includes two bytes per token for its duration in points, which the decoder uses to place the token along the trajectory. Evaluation reports packed bytes and compares held-out token counts on inputs with exactly the same point count and different pen-lift counts or amounts of turning. Earlier adaptive checkpoints still support evaluation. Start a fresh run to train with timed compression.
 
 Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `bc0a573`. DiT training is paused until it supports the adaptive VAE's packed tokens. Existing DiT checkpoints can still be exported for the deployed runtime.

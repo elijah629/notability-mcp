@@ -635,6 +635,33 @@ impl BatchSource {
         self.batch_with_staging(step, device, shuffled, false)
     }
 
+    pub fn stroke_batch(&mut self, step: usize, device: &Device, shuffled: bool) -> Result<Tensor<3>> {
+        let range = self.batch_range(step, shuffled);
+        let group = &self.plan[range];
+        let query = format!(
+            "SELECT id, points, xy FROM ink WHERE id IN ({})",
+            placeholders(group.len())
+        );
+        let mut stmt = self.db.prepare_cached(&query)?;
+        let mut rows = stmt.query(params_from_iter(group))?;
+        let mut records = HashMap::with_capacity(group.len());
+        let mut max_points = 0;
+        while let Some(row) = rows.next()? {
+            let points: usize = row.get(1)?;
+            let xy: Vec<u8> = row.get(2)?;
+            ensure!(points > 0 && xy.len() == points * 12, "invalid cached ink row");
+            max_points = max_points.max(points);
+            records.insert(row.get::<_, i64>(0)?, xy);
+        }
+        let points = max_points.next_multiple_of(4);
+        let mut ink = vec![0.; group.len() * points * 4];
+        for (id, ink) in group.iter().zip(ink.chunks_exact_mut(points * 4)) {
+            let xy = records.remove(id).with_context(|| format!("cached ink row {id} is missing"))?;
+            unpack_ink(&xy, ink);
+        }
+        Ok(Tensor::from_data(TensorData::new(ink, [group.len(), points, 4]), device))
+    }
+
     pub fn batch_with_staging(
         &mut self,
         step: usize,
@@ -677,13 +704,7 @@ impl BatchSource {
             let Some((n, xy, graph, count)) = records.remove(id) else {
                 bail!("cached ink row {id} is missing");
             };
-            let entries = &mut ink[index * points * 4..][..n * 4];
-            for (record, ink) in xy.chunks_exact(12).zip(entries.chunks_exact_mut(4)) {
-                for (column, bytes) in ink[..3].iter_mut().zip(record.chunks_exact(4)) {
-                    *column = f32::from_le_bytes(bytes.try_into()?);
-                }
-                ink[3] = 1.;
-            }
+            unpack_ink(&xy, &mut ink[index * points * 4..][..n * 4]);
             let start = index * max_tokens * 4;
             tree[start..start + graph.len()].copy_from_slice(&graph);
             counts.push(count as f32);
@@ -702,6 +723,15 @@ impl BatchSource {
             Tensor::from_data(tree, device),
             Tensor::from_data(counts, device),
         ))
+    }
+}
+
+fn unpack_ink(xy: &[u8], ink: &mut [f32]) {
+    for (record, ink) in xy.chunks_exact(12).zip(ink.chunks_exact_mut(4)) {
+        for (column, bytes) in ink[..3].iter_mut().zip(record.chunks_exact(4)) {
+            *column = f32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        ink[3] = 1.;
     }
 }
 

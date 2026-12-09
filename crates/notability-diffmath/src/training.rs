@@ -218,7 +218,23 @@ enum Net {
 
 enum Batch {
     Ink(InkBatch),
+    Strokes(Tensor<3>),
     Latent(LatentBatch),
+}
+
+fn load_ink_batch(
+    source: &mut BatchSource,
+    index: usize,
+    device: &Device,
+    shuffled: bool,
+    pin: bool,
+    adaptive: bool,
+) -> Result<Batch> {
+    if adaptive {
+        source.stroke_batch(index, device, shuffled).map(Batch::Strokes)
+    } else {
+        source.batch_with_staging(index, device, shuffled, pin).map(Batch::Ink)
+    }
 }
 
 impl Net {
@@ -254,7 +270,7 @@ impl Net {
     ) -> Result<(Loss, usize)> {
         let net = match self {
             Self::Adaptive(net) => {
-                let Batch::Ink((ink, _, _)) = batch else { unreachable!() };
+                let Batch::Strokes(ink) = batch else { unreachable!() };
                 let rows = ink.dims()[0];
                 return Ok((net.loss(ink, train, step)?, rows));
             }
@@ -274,6 +290,7 @@ impl Net {
                 batch.count,
                 batch.points,
             ),
+            Batch::Strokes(_) => unreachable!(),
         };
         let rows = clean.dims()[0];
         let inputs = dit_inputs(
@@ -590,7 +607,7 @@ fn validation(
         let batch = if let Some(cache) = cache {
             Batch::Latent(cache.batch(&source.batch_ids(index, false), device, false)?)
         } else {
-            Batch::Ink(source.batch(index, device, false)?)
+            load_ink_batch(source, index, device, false, false, matches!(net, Net::Adaptive(_)))?
         };
         let (loss, _) = net.loss(
             batch,
@@ -780,10 +797,6 @@ fn train_on(
         Stage::FixedRateVae => unreachable!(),
         Stage::AdaptiveVae => (cfg.adaptive_vae.accumulation_steps, cfg.adaptive_vae.prefetch_batches),
     };
-    ensure!(
-        accumulation_steps > 0 && training.batch_size.checked_mul(accumulation_steps).is_some(),
-        "invalid effective training batch size"
-    );
     data.validate_training()?;
     training.validate()?;
     if stage == Stage::Dit {
@@ -828,6 +841,16 @@ fn train_on(
     let previous = resume.then(|| Archive::open(&latest)).transpose()?;
     let previous = previous.as_ref().map(Archive::tensors).transpose()?;
     let saved = previous.as_ref().map(decode).transpose()?;
+    let batch_size = match (&saved, stage) {
+        (Some(saved), Stage::AdaptiveVae) => saved.batch_size,
+        _ => training.batch_size,
+    };
+    ensure!(
+        (1..=32766).contains(&batch_size)
+            && accumulation_steps > 0
+            && batch_size.checked_mul(accumulation_steps).is_some(),
+        "invalid effective training batch size"
+    );
     if let Some(saved) = &saved {
         ensure!(
             saved.finetune.is_some() == finetune.is_some(),
@@ -940,7 +963,7 @@ fn train_on(
         vae: inherited.and_then(|source| source.vae.clone()),
         finetune: origin,
         selection,
-        batch_size: training.batch_size,
+        batch_size,
         accumulation_steps,
         migrations: Vec::new(),
     };
@@ -1002,7 +1025,7 @@ fn train_on(
         BatchSource::new(
             &data.database,
             &manifest.selection.splits,
-            training.batch_size,
+            batch_size,
             training.seed,
             &manifest.tokens,
             data.train_fraction,
@@ -1014,7 +1037,7 @@ fn train_on(
         Some(BatchSource::new(
             &data.database,
             &["valid".into()],
-            training.batch_size,
+            batch_size,
             training.seed,
             &manifest.tokens,
             1.,
@@ -1024,7 +1047,7 @@ fn train_on(
         None
     };
     // All additional reporting is CPU-only and happens before GPU setup.
-    let effective_batch = training.batch_size * accumulation_steps;
+    let effective_batch = batch_size * accumulation_steps;
     let batches_per_epoch = source.batches();
     let updates_per_epoch = batches_per_epoch as f64 / accumulation_steps as f64;
     let remaining = limit.map(|target| target.saturating_sub(manifest.step));
@@ -1032,7 +1055,7 @@ fn train_on(
     log.line(format_args!("Selected samples: {} train ({} batches/epoch) | {} validation | {} checkpoint token IDs",
         source.len(), batches_per_epoch, valid.as_ref().map_or(0, BatchSource::len), manifest.tokens.len()))?;
     log.line(format_args!("Batch: {} microbatch × {} accumulation = {} maximum samples/update | {:.2} updates/epoch",
-        training.batch_size, accumulation_steps, effective_batch, updates_per_epoch))?;
+        batch_size, accumulation_steps, effective_batch, updates_per_epoch))?;
     log.line(format_args!("Model: width {} | latent {} | layers {} | heads {} | limits {} points / {} nodes",
         manifest.model.width, manifest.model.latent, manifest.model.layers, manifest.model.heads, manifest.max_points, manifest.max_tokens))?;
     if let Some(remaining) = remaining {
@@ -1071,7 +1094,7 @@ fn train_on(
         stage.name(),
         gpu.description(),
         source.len(),
-        training.batch_size,
+        batch_size,
         accumulation_steps,
         manifest.step,
         if manifest.optimizer.full_adamw {
@@ -1140,9 +1163,7 @@ fn train_on(
                     .batch(&source.batch_ids(index, true), &device, pin)
                     .map(Batch::Latent)
             } else {
-                source
-                    .batch_with_staging(index, &device, true, pin)
-                    .map(Batch::Ink)
+                load_ink_batch(&mut source, index, &device, true, pin, stage == Stage::AdaptiveVae)
             }?;
             Ok((index, batch))
         }))
@@ -1165,8 +1186,8 @@ fn train_on(
             .checked_mul(accumulation_steps)
             .context("training batch index overflow")?;
         let batches = end - accumulation_steps..end;
-        let rows = if source.len().is_multiple_of(training.batch_size) {
-            training.batch_size * accumulation_steps
+        let rows = if source.len().is_multiple_of(batch_size) {
+            batch_size * accumulation_steps
         } else {
             batches.clone().map(|i| source.batch_len(i, true)).sum()
         };
@@ -1202,7 +1223,7 @@ fn train_on(
             let batch = if let Some(cache) = &train_cache {
                 Batch::Latent(cache.batch(&source.batch_ids(index, true), &device, false)?)
             } else {
-                Batch::Ink(source.batch(index, &device, true)?)
+                load_ink_batch(&mut source, index, &device, true, false, stage == Stage::AdaptiveVae)?
             };
             Ok((index, batch))
         };
@@ -1507,7 +1528,7 @@ pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
     let mut allocation = BTreeMap::<usize, Vec<Allocation>>::new();
     let mut examples = 0;
     for i in 0..batches {
-        let (ink, _, _) = source.batch(i * available / batches, &gpu.device, false)?;
+        let ink = source.stroke_batch(i * available / batches, &gpu.device, false)?;
         let [rows, width, _] = ink.dims();
         let (loss, counts) = net.evaluate(ink.clone(), manifest.step)?;
         metrics.add(&loss, rows as f64);
