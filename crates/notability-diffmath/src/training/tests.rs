@@ -52,11 +52,11 @@ fn latent_cache_key_survives_embedding_frozen_vae_in_dit_checkpoint() -> Result<
 #[test]
 fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str("[data]\nprepare_splits = [\"train\", \"valid\"]\n[finetune]\n")?;
+    let mut cfg: Config = toml_edit::de::from_str("[data]\nprepare_splits = [\"train\", \"valid\"]\n")?;
     cfg.runtime.precision = Precision::Fp32;
     cfg.runtime.vram_limit_gib = None;
     cfg.runtime.require_hard_vram_limit = false;
-    let mut settings = cfg.finetune.take().unwrap();
+    let mut settings = Finetune::default();
     let base_path = temp.path().join("base.safetensors");
     settings.base_checkpoint = Some(base_path.clone());
     settings.run = temp.path().join("personal");
@@ -276,82 +276,6 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn vae_branch_inherits_weights_and_retains_unknown_token() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let mut cfg: Config = toml_edit::de::from_str("")?;
-    cfg.runtime.precision = Precision::Fp32;
-    cfg.vae.training_precision = Some(Precision::Fp32);
-    cfg.vae.optimizer.muon_bf16 = false;
-    let base_path = temp.path().join("base.safetensors");
-    let settings = Finetune {
-        base_checkpoint: Some(base_path.clone()),
-        run: temp.path().join("branch"),
-        steps: 1,
-        batch_size: 1,
-        validate_every: 0,
-        ..Finetune::default()
-    };
-    cfg.vae.training = settings.training()?;
-    cfg.vae.prefetch_batches = 0;
-    cfg.data.dataset_dir = temp.path().join("datasets");
-    cfg.data.max_points = 32;
-    cfg.data.max_tokens = 8;
-    let folder = cfg.data.dataset_dir.join("new");
-    fs::create_dir_all(&folder)?;
-    {
-        use std::io::Write;
-        let mut gzip = flate2::write::GzEncoder::new(File::create(folder.join("ink.jsonl.gz"))?, flate2::Compression::fast());
-        for i in 1..=32 {
-            writeln!(gzip, "{}", serde_json::json!({"id":i.to_string(),"latex":"y","strokes":[[[0.,0.],[1.,i as f64 / 32.],[2.,0.]]]}))?;
-        }
-        gzip.finish()?;
-    }
-    cfg.data.database = corpus::prepare_selected(&cfg.data, &["new".into()])?;
-    let base = Manifest {
-        version: VERSION,
-        stage: Stage::Vae,
-        step: 100,
-        corpus: "old".into(),
-        relast_version: crate::relast::VERSION,
-        max_points: 32,
-        max_tokens: 8,
-        tokens: vec!["<pad>".into(), "<unk>".into(), "x".into()],
-        model: ModelConfig {
-            width: 32, latent: 8, heads: 2, layers: 1,
-            ..ModelConfig::default()
-        },
-        optimizer: OptimizerConfig { muon_bf16: false, ..OptimizerConfig::default() },
-        dit_adamw: false,
-        vae: None,
-        finetune: None,
-        selection: DataSelection { splits: vec!["train".into()], fraction: 1., max_examples: None, seed: 42 },
-        batch_size: 1,
-        accumulation_steps: 1,
-        migrations: Vec::new(),
-    };
-    let device = &Device::flex();
-    let weights = Parameters::new(None, "model", device);
-    Net::load(&ModelWeights::new(&weights, false, false), &base, device)?;
-    let mut entries = vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&base)?))];
-    entries.extend(weights.entries("model")?);
-    checkpoint::save(&base_path, entries)?;
-    let original = fs::read(&base_path)?;
-    fs::create_dir(&settings.run)?;
-    let mut log = RunLog::open(&settings.run, true)?;
-    train_on(&cfg, Stage::Vae, false, Some(&settings), &mut log, |_| Ok(Gpu::test_cpu()))?;
-    let branch = Archive::open(&settings.run)?;
-    let tensors = branch.tensors()?;
-    let saved = decode(&tensors)?;
-    assert_eq!(saved.step, 1);
-    assert_eq!(saved.tokens, base.tokens);
-    assert_eq!(saved.optimizer.aux_lr, base.optimizer.aux_lr * settings.learning_rate_scale);
-    assert_eq!(saved.finetune.unwrap().step, 100);
-    assert_eq!(fs::read(base_path)?, original);
-    Ok(())
-}
-
-
 // The independent migration operation is CPU-only even when the checkpoint
 // originated on ROCm. Exercise it without constructing any Burn tensors.
 #[test]
@@ -374,15 +298,22 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
     }
     let old = corpus::prepare_selected(&cfg.data, &["old".into()])?;
     let manifest = Manifest {
-        version: VERSION, stage: Stage::Vae, step: 123,
+        version: VERSION, stage: Stage::AdaptiveVae, step: 123,
         corpus: corpus::metadata(&old)?.fingerprint, relast_version: crate::relast::VERSION,
         max_points: 32, max_tokens: 8,
         tokens: vec!["<pad>".into(), "<unk>".into(), "x".into()],
-        model: ModelConfig { width: 32, latent: 8, heads: 2, layers: 1, ..Default::default() },
+        model: ModelConfig { width: 32, latent: 8, heads: 2, layers: 1, adaptive: Some(Default::default()), ..Default::default() },
         optimizer: OptimizerConfig::default(), dit_adamw: false, vae: None, finetune: None,
         selection: DataSelection { splits: vec!["train".into()], fraction: 1., max_examples: None, seed: 42 },
         batch_size: 1, accumulation_steps: 1, migrations: Vec::new(),
     };
+    let legacy = tmp.path().join("legacy.safetensors");
+    let mut legacy_manifest = serde_json::to_value(&manifest)?;
+    legacy_manifest["stage"] = serde_json::json!("vae");
+    legacy_manifest["model"].as_object_mut().unwrap().remove("adaptive");
+    checkpoint::save(&legacy, vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&legacy_manifest)?))])?;
+    let error = adaptive_corpus(&cfg, &legacy).unwrap_err();
+    assert!(error.to_string().contains("legacy VAE execution is retired"));
     let run = tmp.path().join("vae-fixture");
     fs::create_dir(&run)?;
     let latest = run.join(LATEST);
@@ -393,7 +324,7 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
     ])?;
     let before = fs::read(&latest)?;
     let sets = ["old".into(), "new".into()];
-    migrate(&cfg, Stage::Vae, &run, &sets)?;
+    migrate(&cfg, Stage::AdaptiveVae, &run, &sets)?;
     let archive = Archive::open(&latest)?;
     let tensors = archive.tensors()?;
     let updated = decode(&tensors)?;
@@ -406,28 +337,23 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
     assert_eq!(tensors.tensor("optimizer.fixture")?.data(), &[5,6,7,8]);
     assert_eq!(fs::read(run.join("before-data-migration-123-1.safetensors"))?, before);
     let after = fs::read(&latest)?;
-    migrate(&cfg, Stage::Vae, &run, &sets)?;
+    migrate(&cfg, Stage::AdaptiveVae, &run, &sets)?;
     assert_eq!(fs::read(latest)?, after);
     Ok(())
 }
 
 #[test]
-fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
+fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut cfg: Config = toml_edit::de::from_str("")?;
     cfg.runtime.precision = Precision::Fp32;
-    cfg.vae.training_precision = Some(Precision::Fp32);
-    cfg.vae.optimizer.muon_bf16 = false;
-    cfg.vae.training.run = Some(temp.path().join("base"));
-    cfg.vae.training.steps = Some(1);
-    cfg.vae.training.batch_size = 1;
-    cfg.vae.training.save_every = 1;
-    cfg.vae.training.validate_every = 0;
-    cfg.vae.prefetch_batches = 0;
-    cfg.vae.model = ModelConfig {
-        width: 32, latent: 8, heads: 2, layers: 1,
-        ..ModelConfig::default()
-    };
+    cfg.adaptive_vae.optimizer.muon_bf16 = false;
+    cfg.adaptive_vae.training.run = Some(temp.path().join("base"));
+    cfg.adaptive_vae.training.steps = Some(1);
+    cfg.adaptive_vae.training.batch_size = 1;
+    cfg.adaptive_vae.training.save_every = 1;
+    cfg.adaptive_vae.training.validate_every = 0;
+    cfg.adaptive_vae.prefetch_batches = 0;
     cfg.data.dataset_dir = temp.path().join("datasets");
     cfg.data.max_points = 32;
     cfg.data.max_tokens = 8;
@@ -442,19 +368,19 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
         gzip.finish()?;
     }
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into()])?;
-    let run = cfg.vae.training.run(Stage::Vae).to_owned();
+    let run = cfg.adaptive_vae.training.run(Stage::AdaptiveVae).to_owned();
     fs::create_dir(&run)?;
     let mut log = RunLog::open(&run, true)?;
-    train_on(&cfg, Stage::Vae, false, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    train_on(&cfg, Stage::AdaptiveVae, false, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let before_bytes = fs::read(run.join(LATEST))?;
     let original = Archive::open(&run)?;
     let original_tensors = original.tensors()?;
     let original_manifest = decode(&original_tensors)?;
     assert_eq!(original_manifest.step, 1);
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into(), "new".into()])?;
-    cfg.vae.training.steps = Some(2);
+    cfg.adaptive_vae.training.steps = Some(2);
     // Independent migration must preserve every non-manifest tensor byte.
-    migrate(&cfg, Stage::Vae, &run, &["old".into(), "new".into()])?;
+    migrate(&cfg, Stage::AdaptiveVae, &run, &["old".into(), "new".into()])?;
     let migrated = Archive::open(&run)?;
     let migrated_tensors = migrated.tensors()?;
     let migrated_manifest = decode(&migrated_tensors)?;
@@ -469,14 +395,14 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
         }
     }
     // Repeating the command is idempotent.
-    migrate(&cfg, Stage::Vae, &run, &["new".into(), "old".into()])?;
+    migrate(&cfg, Stage::AdaptiveVae, &run, &["new".into(), "old".into()])?;
     // Restore the base for the existing legacy combined-migration regression.
     fs::remove_file(run.join(LATEST))?;
     fs::hard_link(run.join("before-data-migration-1-1.safetensors"), run.join(LATEST))?;
-    let error = train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("must reject before device"));
+    let error = train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("must reject before device"));
     assert!(error.unwrap_err().to_string().contains("--migrate-data"));
     cfg.data.migrate_data = true;
-    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
+    train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let after = Archive::open(&run)?;
     let after_tensors = after.tensors()?;
     let manifest = decode(&after_tensors)?;
@@ -489,6 +415,6 @@ fn base_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<()> {
     assert_eq!(manifest.migrations[0].next, manifest.corpus);
     assert_eq!(fs::read(run.join("before-data-migration-1-1.safetensors"))?, before_bytes);
     cfg.data.migrate_data = false;
-    train_on(&cfg, Stage::Vae, true, None, &mut log, |_| bail!("completed run should not request GPU"))?;
+    train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("completed run should not request GPU"))?;
     Ok(())
 }

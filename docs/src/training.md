@@ -2,35 +2,19 @@
 
 Train DiffMath on Linux with ROCm. The Apple Silicon MCP build uses the exported weights through Metal and can run independently.
 
-From the workspace root, set up a new training library if needed:
+## Train the adaptive VAE
+
+Place the native archives under `library/ml/diffmath/data/`. From the workspace root, run the Rust trainer directly through its Nix app. The adaptive VAE uses built-in defaults and starts with fresh weights. It finds or prepares the selected corpus under `library/ml/diffmath/prepared/` and prints the new run path.
 
 ```sh
-install -d -m 700 library/ml/diffmath
-test -e library/ml/diffmath/diffmath.toml || install -m 600 docs/examples/diffmath.toml library/ml/diffmath/diffmath.toml
-test -e library/ml/diffmath/cubecl.toml || install -m 600 docs/examples/cubecl.toml library/ml/diffmath/cubecl.toml
-test -e library/ml/diffmath/vocab.json || install -m 600 crates/notability-diffmath/vocab.json library/ml/diffmath/vocab.json
-nix run .#notability-train -- datasets
+nix run .#notability-train -- model vae train --sets mathwriting,crohme23
+nix run .#notability-train -- model vae resume runs/YOUR-ADAPTIVE-VAE-RUN
+nix run .#notability-train -- model vae evaluate runs/YOUR-ADAPTIVE-VAE-RUN --split test
 ```
 
-Put source archives under `library/ml/diffmath/data/`. Set `data.prepared_dir = "prepared"` to keep converted databases and combined corpora separate from downloads. Existing checkpoints keep their original corpus fingerprint. The trainer resolves paths such as `data/`, `runs/`, and `vocab.json` relative to the training TOML. Pass `--config library/ml/diffmath/custom.toml` before the action to use a different recipe in the same directory. The `pipeline` Nix app is an alias for the trainer.
+The default target is 25,000 optimizer updates. Pass `--steps N` to set the total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations. An explicit `--config PATH` is available for settings overrides, with paths relative to that file.
 
-## Start or resume a run
-
-```sh
-nix run .#notability-train -- import --sets mathwriting,crohme23,hwrt
-nix run .#notability-train -- model vae train --sets mathwriting,crohme23,hwrt --vocab vocab.json
-nix run .#notability-train -- model dit train --sets mathwriting,crohme23,hwrt \
-  --vocab vocab.json --vae-checkpoint runs/YOUR-VAE-RUN
-```
-
-Use the path printed by the trainer. To resume an existing run, preserve its directory, optimizer checkpoint, and prepared corpus cache.
-
-```sh
-nix run .#notability-train -- model dit status runs/YOUR-DIT-RUN
-nix run .#notability-train -- model dit resume runs/YOUR-DIT-RUN
-```
-
-The resume path resolves the original corpus by fingerprint. Pass `--steps N` to set the total update limit; fine-tuning into a new run uses its own update budget. Use `model --help` for branching or explicit corpus migration. Vocabulary allowlists drop complete samples containing excluded symbols. The math model's trained vocabulary limits the formulas it can generate. `[dit.sampling]` controls optional visual progress previews written inside the training run.
+Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `bc0a573`. DiT training is paused until it supports the adaptive VAE's packed tokens. Existing DiT checkpoints can still be exported for the deployed runtime.
 
 ## Deploy to a Mac
 

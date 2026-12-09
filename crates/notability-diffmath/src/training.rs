@@ -247,7 +247,6 @@ fn latent_stats(
 }
 
 enum Net {
-    Vae(Box<MathVae>),
     Adaptive(Box<crate::model::adaptive::AdaptiveVae>),
     Dit(Box<MathDit>),
 }
@@ -261,7 +260,7 @@ impl Net {
     fn load(weights: &ModelWeights<'_, '_>, manifest: &Manifest, device: &Device) -> Result<Self> {
         let (cfg, vocab) = (&manifest.model, manifest.tokens.len());
         Ok(match manifest.stage {
-            Stage::Vae => Self::Vae(Box::new(MathVae::load(weights, cfg, vocab, device)?)),
+            Stage::Vae => bail!("legacy VAE execution is retired"),
             Stage::AdaptiveVae => Self::Adaptive(Box::new(crate::model::adaptive::AdaptiveVae::load(weights, cfg, device)?)),
             Stage::Dit => Self::Dit(Box::new(MathDit::load(weights, cfg, vocab, device)?)),
         })
@@ -288,17 +287,13 @@ impl Net {
         device: &Device,
         tables: &mut TableCache,
     ) -> Result<(Loss, usize)> {
-        let Self::Dit(net) = self else {
-            let Batch::Ink((ink, tree, _)) = batch else {
-                unreachable!()
-            };
-            let rows = ink.dims()[0];
-            let loss = match self {
-                Self::Vae(net) => net.loss(ink, tree, train, step),
-                Self::Adaptive(net) => net.loss(ink, train, step)?,
-                Self::Dit(_) => unreachable!(),
-            };
-            return Ok((loss, rows));
+        let net = match self {
+            Self::Adaptive(net) => {
+                let Batch::Ink((ink, _, _)) = batch else { unreachable!() };
+                let rows = ink.dims()[0];
+                return Ok((net.loss(ink, train, step)?, rows));
+            }
+            Self::Dit(net) => net,
         };
         let vae = frozen.expect("DiT requires the frozen VAE");
         let (clean, valid, tree, counts, point_counts) = match batch {
@@ -651,71 +646,22 @@ fn validation(
     metrics.text(batches as f64)
 }
 
-pub fn train(cfg: &Config, stage: Stage, resume: bool) -> Result<()> {
-    train_run(cfg, stage, resume, None)
-}
-
-pub fn finetune(mut cfg: Config, resume: bool) -> Result<()> {
-    let settings = cfg
-        .finetune
-        .take()
-        .context("add a [finetune] table to your config")?;
-    cfg.dit.training = settings.training()?;
-    train_run(&cfg, Stage::Dit, resume, Some(&settings))
-}
-
-/// Explicit checkpoint branching for either stage; preserve the configured GPU execution settings.
-pub fn finetune_stage(mut cfg: Config, stage: Stage, settings: Finetune, resume: bool) -> Result<()> {
-    settings.training()?;
-    let training = match stage {
-        Stage::Vae => &mut cfg.vae.training,
-        Stage::AdaptiveVae => bail!("adaptive VAE fine-tuning is unavailable"),
-        Stage::Dit => &mut cfg.dit.training,
-    };
-    training.run = Some(settings.run.clone());
-    training.steps = Some(settings.steps);
-    training.batch_size = settings.batch_size;
-    training.seed = settings.seed;
-    training.save_every = settings.save_every;
-    training.validate_every = settings.validate_every;
-    train_run(&cfg, stage, resume, Some(&settings))
-}
+pub const DIT_PAUSED: &str = "DiT execution is paused until it supports adaptive VAE tokens";
 
 /// Recover the exact immutable union used by a run, without asking the caller
-/// to repeat the original --sets. Legacy checkpoints use the configured database.
-pub fn resume_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
+/// to repeat the original --sets.
+pub fn adaptive_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
     let archive = Archive::open(run)?;
     let saved = decode(&archive.tensors()?)?;
+    ensure!(saved.stage == Stage::AdaptiveVae, "expected an adaptive VAE checkpoint; legacy VAE execution is retired");
     if corpus::metadata(&cfg.data.database).is_ok_and(|meta| meta.fingerprint == saved.corpus) {
         return Ok(None);
     }
     ensure!(saved.corpus.len() == 64 && saved.corpus.bytes().all(|b| b.is_ascii_hexdigit()), "invalid checkpoint corpus fingerprint");
-    // Existing checkpoints can still reference the old MathWriting database
-    // even after the raw archives and converted datasets have been reorganized.
-    for candidate in [
-        cfg.data.prepared_dataset("mathwriting").join("mathwriting.sqlite"),
-        cfg.data.dataset_dir.join("mathwriting.sqlite"),
-        cfg.data.dataset_dir.join("mathwriting").join("mathwriting.sqlite"),
-        PathBuf::from("data/mathwriting.sqlite"),
-    ] {
-        if candidate != cfg.data.database
-            && corpus::metadata(&candidate).is_ok_and(|meta| meta.fingerprint == saved.corpus)
-        {
-            return Ok(Some(candidate));
-        }
-    }
-    let filename = format!("union-{}.sqlite", saved.corpus);
-    let path = [
-        cfg.data.union_cache().join(&filename),
-        PathBuf::from("prepared/unions").join(&filename),
-        cfg.data.dataset_dir.join(".cache").join(&filename),
-        cfg.data.dataset_dir.join("datasets").join(".cache").join(&filename),
-        PathBuf::from("data/datasets/.cache").join(&filename),
-    ].into_iter().find(|path| path.is_file())
-        .context("checkpoint corpus is not cached; provide its original --sets or restore the legacy database")?;
+    let path = cfg.data.union_cache().join(format!("union-{}.sqlite", saved.corpus));
+    ensure!(path.is_file(), "checkpoint corpus is not cached at {}", path.display());
     let meta = corpus::metadata(&path)?;
     ensure!(meta.fingerprint == saved.corpus, "checkpoint corpus cache is invalid");
-    ensure!(!meta.datasets.is_empty() || !meta.archive.split(',').any(|name| name == "mathwriting"), "old MathWriting union may contain synthetic ink; use model <vae|dit> migrate RUN --sets mathwriting,... to use human-only data");
     Ok(Some(path))
 }
 
@@ -733,6 +679,7 @@ fn log_aliases(meta: &corpus::Metadata, splits: &[String], tokens: &[String], lo
 /// is the only tensor changed; model weights and optimizer state remain byte-exact.
 pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Result<()> {
     ensure!(run.is_dir(), "migration requires an existing run directory");
+    ensure!(stage != Stage::Vae, "legacy VAE migration is retired");
     ensure!(!sets.is_empty(), "migration requires --sets");
     let _lock = run_lock(run)?;
     let latest = run.join(LATEST);
@@ -787,7 +734,9 @@ pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Resul
     log.line(format_args!("Migrated to {} | saved step {} | original checkpoint {}",
         meta.archive, manifest.step, backup.display()))?;
     log.line(format_args!("All weights and optimizer tensors preserved. No training updates executed."))?;
-    log.line(format_args!("Next: model {} resume {}", stage.name(), run.display()))?;
+    if stage == Stage::AdaptiveVae {
+        log.line(format_args!("Next: model vae resume {}", run.display()))?;
+    }
     Ok(())
 }
 
@@ -815,26 +764,6 @@ pub fn status_stage(run: &Path, stage: Option<Stage>) -> Result<()> {
 }
 
 /// Determine branch provenance from the output checkpoint, not the original base file.
-pub fn resume_finetune(cfg: &Config, stage: Stage, run: &Path) -> Result<Option<Finetune>> {
-    let archive = Archive::open(run)?;
-    let saved = decode(&archive.tensors()?)?;
-    ensure!(saved.stage == stage, "checkpoint stage does not match train command");
-    Ok(saved.finetune.map(|origin| Finetune {
-        base_checkpoint: Some(origin.checkpoint),
-        run: run.to_owned(),
-        steps: saved.optimizer.decay_steps,
-        batch_size: saved.batch_size,
-        seed: saved.selection.seed,
-        learning_rate_scale: origin.learning_rate_scale,
-        save_every: cfg.stage(stage).save_every,
-        validate_every: cfg.stage(stage).validate_every,
-    }))
-}
-
-fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetune>) -> Result<()> {
-    train_run_on(cfg, stage, resume, finetune, runtime::rocm)
-}
-
 fn adaptive_device(cpu: bool, runtime: &Runtime) -> Result<Gpu> {
     if cpu { Ok(Gpu::cpu()) } else { runtime::rocm(runtime) }
 }
@@ -850,6 +779,7 @@ fn train_run_on(
     finetune: Option<&Finetune>,
     device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
 ) -> Result<()> {
+    ensure!(stage == Stage::AdaptiveVae, "{DIT_PAUSED}");
     let training = cfg.stage(stage);
     training.validate_run(stage)?;
     let run = training.run(stage);
@@ -879,6 +809,7 @@ fn train_on(
     log: &mut RunLog,
     device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
 ) -> Result<()> {
+    ensure!(stage == Stage::AdaptiveVae || (cfg!(test) && stage == Stage::Dit), "{DIT_PAUSED}");
     let training = cfg.stage(stage);
     let data = &cfg.data;
     let dit = &cfg.dit;
@@ -887,7 +818,7 @@ fn train_on(
     let limit = training.step_limit(stage);
     let (accumulation_steps, depth) = match stage {
         Stage::Dit => (dit.accumulation_steps, dit.prefetch_batches),
-        Stage::Vae => (cfg.vae.accumulation_steps, cfg.vae.prefetch_batches),
+        Stage::Vae => unreachable!(),
         Stage::AdaptiveVae => (cfg.adaptive_vae.accumulation_steps, cfg.adaptive_vae.prefetch_batches),
     };
     ensure!(
@@ -1127,7 +1058,7 @@ fn train_on(
         let path = dit
             .vae_checkpoint
             .as_deref()
-            .unwrap_or_else(|| cfg.vae.training.run(Stage::Vae));
+            .context("missing frozen VAE checkpoint")?;
         let archive = Archive::open(path)?;
         let vae = decode(&archive.tensors()?)?;
         ensure!(
@@ -1194,7 +1125,7 @@ fn train_on(
         training.log_every, training.save_every, training.validate_every, training.profile_every, training.profile_detail_every))?;
     let mut runtime_config = cfg.runtime.clone();
     runtime_config.precision = match stage {
-        Stage::Vae => cfg.vae.training_precision.unwrap_or(runtime_config.precision),
+        Stage::Vae => unreachable!(),
         Stage::AdaptiveVae => cfg.adaptive_vae.training_precision,
         Stage::Dit => runtime_config.precision,
     };
@@ -1285,7 +1216,7 @@ fn train_on(
             .context("prefetch index overflow")?;
         let mut source = make_source()?;
         let device = gpu.device.clone();
-        let pin = stage == Stage::Vae || (stage == Stage::Dit && dit.pin_prefetched_batches);
+        let pin = stage == Stage::Dit && dit.pin_prefetched_batches;
         let cache = train_cache.take();
         let mut ordered = Vec::new().into_iter();
         Some(Prefetch::new(first, depth, move |slot| {
@@ -1629,15 +1560,7 @@ fn profile_boundary(
     }
 }
 
-pub fn evaluate(cfg: &Config) -> Result<()> {
-    evaluate_on(cfg, false, false)
-}
-
 pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
-    evaluate_on(cfg, true, cpu)
-}
-
-fn evaluate_on(cfg: &Config, adaptive: bool, cpu: bool) -> Result<()> {
     let eval = &cfg.evaluation;
     ensure!(
         ["valid", "test"].contains(&eval.split.as_str()),
@@ -1647,34 +1570,23 @@ fn evaluate_on(cfg: &Config, adaptive: bool, cpu: bool) -> Result<()> {
         eval.batch_size > 0 && eval.max_batches != Some(0),
         "evaluation batch limits must be positive"
     );
-    let checkpoint = eval
-        .checkpoint
-        .as_deref()
-        .or_else(|| cfg.finetune.as_ref().map(|settings| settings.run.as_path()))
-        .unwrap_or_else(|| Path::new("runs/dit-default"));
+    let checkpoint = eval.checkpoint.as_deref().context("expected an adaptive VAE checkpoint path")?;
     let archive = Archive::open(checkpoint)?;
     let archive = archive.tensors()?;
     let manifest = decode(&archive)?;
-    ensure!(adaptive == (manifest.stage == Stage::AdaptiveVae), "evaluation checkpoint model family mismatch");
+    ensure!(manifest.stage == Stage::AdaptiveVae, "expected an adaptive VAE checkpoint; legacy VAE execution is retired");
     let corpus = corpus::metadata(&cfg.data.database)?;
     ensure!(
         corpus.fingerprint == manifest.corpus,
         "evaluation corpus differs from the checkpoint"
     );
     let mut runtime = cfg.runtime.clone();
-    if adaptive {
-        runtime.precision = cfg.adaptive_vae.training_precision;
-    }
+    runtime.precision = cfg.adaptive_vae.training_precision;
     let gpu = adaptive_device(cpu, &runtime)?;
-    if adaptive {
-        gpu.apply_vram_limit(&runtime)?;
-    }
+    gpu.apply_vram_limit(&runtime)?;
     let weights = Parameters::new(Some(&archive), "model", &gpu.device);
     let compute = ModelWeights::new(&weights, false, gpu.bf16);
     let net = Net::load(&compute, &manifest, &gpu.device)?;
-    let frozen = (manifest.stage == Stage::Dit)
-        .then(|| FrozenVae::load(&archive, &manifest, &gpu.device, None))
-        .transpose()?;
     let mut source = BatchSource::new(
         &cfg.data.database,
         std::slice::from_ref(&eval.split),
@@ -1687,7 +1599,7 @@ fn evaluate_on(cfg: &Config, adaptive: bool, cpu: bool) -> Result<()> {
     let batches = eval.max_batches.unwrap_or_else(|| source.batches());
     let metrics = validation(
         &net,
-        frozen.as_ref(),
+        None,
         &mut source,
         batches,
         manifest.step,

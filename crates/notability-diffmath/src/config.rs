@@ -12,6 +12,7 @@ use crate::{
     optim::OptimizerConfig,
 };
 
+pub const TRAINING_DIR: &str = "library/ml/diffmath";
 pub const CONFIG_PATH: &str = "library/ml/diffmath/diffmath.toml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,20 +66,21 @@ impl Default for Runtime {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub runtime: Runtime,
     #[serde(default)]
     pub data: Data,
-    #[serde(default)]
-    pub vae: Vae,
+    #[serde(default, rename = "vae")]
+    _retired_vae: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub adaptive_vae: AdaptiveVae,
     #[serde(default)]
     pub dit: Dit,
-    pub finetune: Option<Finetune>,
+    #[serde(default, rename = "finetune")]
+    _retired_finetune: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub evaluation: Evaluation,
     #[serde(default)]
@@ -106,7 +108,7 @@ impl Config {
 
     pub fn stage(&self, stage: Stage) -> &Training {
         match stage {
-            Stage::Vae => &self.vae.training,
+            Stage::Vae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => &self.adaptive_vae.training,
             Stage::Dit => &self.dit.training,
         }
@@ -114,7 +116,7 @@ impl Config {
 
     pub fn model(&self, stage: Stage) -> ModelConfig {
         match stage {
-            Stage::Vae => self.vae.model.clone(),
+            Stage::Vae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => ModelConfig {
                 width: 128, latent: 192, heads: 4, layers: 3,
                 adaptive: Some(self.adaptive_vae.routing.clone()),
@@ -126,7 +128,7 @@ impl Config {
 
     pub fn optimizer(&self, stage: Stage) -> &OptimizerConfig {
         match stage {
-            Stage::Vae => &self.vae.optimizer,
+            Stage::Vae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => &self.adaptive_vae.optimizer,
             Stage::Dit => &self.dit.optimizer,
         }
@@ -186,6 +188,7 @@ impl Default for Finetune {
 }
 
 impl Finetune {
+    #[cfg(test)]
     pub fn training(&self) -> Result<Training> {
         ensure!(self.steps > 0, "finetune.steps must be positive");
         ensure!(
@@ -436,30 +439,6 @@ impl DitSampling {
                 .with_context(|| format!("invalid dit.sampling expression {expression:?}"))?;
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Vae {
-    pub accumulation_steps: usize,
-    pub training_precision: Option<Precision>,
-    pub prefetch_batches: usize,
-    pub training: Training,
-    pub model: ModelConfig,
-    pub optimizer: OptimizerConfig,
-}
-
-impl Default for Vae {
-    fn default() -> Self {
-        Self {
-            accumulation_steps: 1,
-            training_precision: None,
-            prefetch_batches: 2,
-            training: Training::default(),
-            model: ModelConfig::default(),
-            optimizer: OptimizerConfig::default(),
-        }
     }
 }
 
