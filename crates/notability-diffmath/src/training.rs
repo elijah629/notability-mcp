@@ -143,6 +143,7 @@ fn decode(archive: &SafeTensors<'_>) -> Result<Manifest> {
         manifest.version
     );
     manifest.model.validate()?;
+    ensure!(manifest.model.adaptive.is_some() == (manifest.stage == Stage::AdaptiveVae), "checkpoint model family mismatch");
     Ok(manifest)
 }
 
@@ -247,6 +248,7 @@ fn latent_stats(
 
 enum Net {
     Vae(Box<MathVae>),
+    Adaptive(Box<crate::model::adaptive::AdaptiveVae>),
     Dit(Box<MathDit>),
 }
 
@@ -260,6 +262,7 @@ impl Net {
         let (cfg, vocab) = (&manifest.model, manifest.tokens.len());
         Ok(match manifest.stage {
             Stage::Vae => Self::Vae(Box::new(MathVae::load(weights, cfg, vocab, device)?)),
+            Stage::AdaptiveVae => Self::Adaptive(Box::new(crate::model::adaptive::AdaptiveVae::load(weights, cfg, device)?)),
             Stage::Dit => Self::Dit(Box::new(MathDit::load(weights, cfg, vocab, device)?)),
         })
     }
@@ -284,13 +287,18 @@ impl Net {
         train: bool,
         device: &Device,
         tables: &mut TableCache,
-    ) -> (Loss, usize) {
+    ) -> Result<(Loss, usize)> {
         let Self::Dit(net) = self else {
-            let (Self::Vae(net), Batch::Ink((ink, tree, _))) = (self, batch) else {
+            let Batch::Ink((ink, tree, _)) = batch else {
                 unreachable!()
             };
             let rows = ink.dims()[0];
-            return (net.loss(ink, tree, train, step), rows);
+            let loss = match self {
+                Self::Vae(net) => net.loss(ink, tree, train, step),
+                Self::Adaptive(net) => net.loss(ink, train, step)?,
+                Self::Dit(_) => unreachable!(),
+            };
+            return Ok((loss, rows));
         };
         let vae = frozen.expect("DiT requires the frozen VAE");
         let (clean, valid, tree, counts, point_counts) = match batch {
@@ -328,7 +336,7 @@ impl Net {
             total: out.total,
             metrics: vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)],
         };
-        (loss, rows)
+        Ok((loss, rows))
     }
 }
 
@@ -637,7 +645,7 @@ fn validation(
             false,
             device,
             &mut tables,
-        );
+        )?;
         metrics.add(&loss, 1.);
     }
     metrics.text(batches as f64)
@@ -661,6 +669,7 @@ pub fn finetune_stage(mut cfg: Config, stage: Stage, settings: Finetune, resume:
     settings.training()?;
     let training = match stage {
         Stage::Vae => &mut cfg.vae.training,
+        Stage::AdaptiveVae => bail!("adaptive VAE fine-tuning is unavailable"),
         Stage::Dit => &mut cfg.dit.training,
     };
     training.run = Some(settings.run.clone());
@@ -823,6 +832,24 @@ pub fn resume_finetune(cfg: &Config, stage: Stage, run: &Path) -> Result<Option<
 }
 
 fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetune>) -> Result<()> {
+    train_run_on(cfg, stage, resume, finetune, runtime::rocm)
+}
+
+fn adaptive_device(cpu: bool, runtime: &Runtime) -> Result<Gpu> {
+    if cpu { Ok(Gpu::cpu()) } else { runtime::rocm(runtime) }
+}
+
+pub fn train_adaptive(cfg: &Config, resume: bool, cpu: bool) -> Result<()> {
+    train_run_on(cfg, Stage::AdaptiveVae, resume, None, |runtime| adaptive_device(cpu, runtime))
+}
+
+fn train_run_on(
+    cfg: &Config,
+    stage: Stage,
+    resume: bool,
+    finetune: Option<&Finetune>,
+    device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
+) -> Result<()> {
     let training = cfg.stage(stage);
     training.validate_run(stage)?;
     let run = training.run(stage);
@@ -835,7 +862,7 @@ fn train_run(cfg: &Config, stage: Stage, resume: bool, finetune: Option<&Finetun
         (true, true) => "resume fine-tune",
     };
     log.line(format_args!("=== {} | {mode} ===", run.display()))?;
-    let result = train_on(cfg, stage, resume, finetune, &mut log, runtime::rocm);
+    let result = train_on(cfg, stage, resume, finetune, &mut log, device_for);
     if let Err(error) = &result
         && let Err(write_error) = log.write(format_args!("diffmath: {error:#}"))
     {
@@ -858,10 +885,10 @@ fn train_on(
     let run = training.run(stage);
     let latest = run.join(LATEST);
     let limit = training.step_limit(stage);
-    let accumulation_steps = if stage == Stage::Dit {
-        dit.accumulation_steps
-    } else {
-        cfg.vae.accumulation_steps
+    let (accumulation_steps, depth) = match stage {
+        Stage::Dit => (dit.accumulation_steps, dit.prefetch_batches),
+        Stage::Vae => (cfg.vae.accumulation_steps, cfg.vae.prefetch_batches),
+        Stage::AdaptiveVae => (cfg.adaptive_vae.accumulation_steps, cfg.adaptive_vae.prefetch_batches),
     };
     ensure!(
         accumulation_steps > 0 && training.batch_size.checked_mul(accumulation_steps).is_some(),
@@ -872,10 +899,10 @@ fn train_on(
     if stage == Stage::Dit {
         dit.validate()?;
     } else {
-        ensure!(
-            cfg.vae.prefetch_batches <= 32,
-            "vae.prefetch_batches must be at most 32"
-        );
+        ensure!(depth <= 32, "{} prefetch_batches must be at most 32", stage.name());
+    }
+    if stage == Stage::AdaptiveVae {
+        cfg.adaptive_vae.routing.validate()?;
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
     let pack = if stage == Stage::Dit {
@@ -966,9 +993,13 @@ fn train_on(
         (corpus_tokens, corpus.max_points, corpus.max_tokens)
     };
     let mut model =
-        inherited.map_or_else(|| cfg.model(stage).clone(), |source| source.model.clone());
+        inherited.map_or_else(|| cfg.model(stage), |source| source.model.clone());
     model.dit_rope &= stage == Stage::Dit;
     model.validate()?;
+    ensure!(model.adaptive.is_some() == (stage == Stage::AdaptiveVae), "model family mismatch");
+    if stage == Stage::AdaptiveVae {
+        ensure!(max_points <= u16::MAX as usize, "adaptive VAE point counts must fit u16");
+    }
     let mut optimizer = cfg.optimizer(stage).clone();
     let mut origin = None;
     if let (Some(settings), Some(saved)) = (finetune, &saved) {
@@ -1162,11 +1193,11 @@ fn train_on(
     log.line(format_args!("Intervals: metrics every {} | checkpoint every {} | validation every {} (0 disables) | profiling every {} / detail {}",
         training.log_every, training.save_every, training.validate_every, training.profile_every, training.profile_detail_every))?;
     let mut runtime_config = cfg.runtime.clone();
-    if stage == Stage::Vae
-        && let Some(precision) = cfg.vae.training_precision
-    {
-        runtime_config.precision = precision;
-    }
+    runtime_config.precision = match stage {
+        Stage::Vae => cfg.vae.training_precision.unwrap_or(runtime_config.precision),
+        Stage::AdaptiveVae => cfg.adaptive_vae.training_precision,
+        Stage::Dit => runtime_config.precision,
+    };
     let gpu = device_for(&runtime_config)?;
     gpu.apply_vram_limit(&runtime_config)?;
     let device = gpu.device.clone().autodiff();
@@ -1247,11 +1278,6 @@ fn train_on(
             valid_cache = Some(prepare(valid)?);
         }
     }
-    let depth = if stage == Stage::Dit {
-        dit.prefetch_batches
-    } else {
-        cfg.vae.prefetch_batches
-    };
     let prefetch = if depth > 0 {
         let first = manifest
             .step
@@ -1259,7 +1285,7 @@ fn train_on(
             .context("prefetch index overflow")?;
         let mut source = make_source()?;
         let device = gpu.device.clone();
-        let pin = stage == Stage::Vae || dit.pin_prefetched_batches;
+        let pin = stage == Stage::Vae || (stage == Stage::Dit && dit.pin_prefetched_batches);
         let cache = train_cache.take();
         let mut ordered = Vec::new().into_iter();
         Some(Prefetch::new(first, depth, move |slot| {
@@ -1365,7 +1391,7 @@ fn train_on(
                     true,
                     &device,
                     &mut tables,
-                );
+                )?;
                 (loss, count as f64 / rows as f64)
             } else {
                 let batches = (start..start + pack_size)
@@ -1604,6 +1630,14 @@ fn profile_boundary(
 }
 
 pub fn evaluate(cfg: &Config) -> Result<()> {
+    evaluate_on(cfg, false, false)
+}
+
+pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
+    evaluate_on(cfg, true, cpu)
+}
+
+fn evaluate_on(cfg: &Config, adaptive: bool, cpu: bool) -> Result<()> {
     let eval = &cfg.evaluation;
     ensure!(
         ["valid", "test"].contains(&eval.split.as_str()),
@@ -1621,12 +1655,20 @@ pub fn evaluate(cfg: &Config) -> Result<()> {
     let archive = Archive::open(checkpoint)?;
     let archive = archive.tensors()?;
     let manifest = decode(&archive)?;
+    ensure!(adaptive == (manifest.stage == Stage::AdaptiveVae), "evaluation checkpoint model family mismatch");
     let corpus = corpus::metadata(&cfg.data.database)?;
     ensure!(
         corpus.fingerprint == manifest.corpus,
         "evaluation corpus differs from the checkpoint"
     );
-    let gpu = runtime::rocm(&cfg.runtime)?;
+    let mut runtime = cfg.runtime.clone();
+    if adaptive {
+        runtime.precision = cfg.adaptive_vae.training_precision;
+    }
+    let gpu = adaptive_device(cpu, &runtime)?;
+    if adaptive {
+        gpu.apply_vram_limit(&runtime)?;
+    }
     let weights = Parameters::new(Some(&archive), "model", &gpu.device);
     let compute = ModelWeights::new(&weights, false, gpu.bf16);
     let net = Net::load(&compute, &manifest, &gpu.device)?;

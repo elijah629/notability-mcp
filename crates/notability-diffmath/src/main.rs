@@ -31,6 +31,7 @@ Usage: nix run .#notability-train -- [--config PATH] <action>
   prepare    Build the MathWriting database
   inspect    Show database statistics
   model <vae|dit> <operation>  Train, resume, migrate, fine_tune, status
+  model adaptive-vae --help    Experimental adaptive VAE
   model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
   inspect --sets a,b [--vocab PATH]   Show full combined corpus statistics
@@ -69,6 +70,22 @@ Usage: notability-train model <vae|dit> <operation>
 
 Run paths are directories under runs/. Fine-tune may also take a checkpoint file.
 The legacy train and finetune commands are still accepted.";
+
+const ADAPTIVE_USAGE: &str = "\
+Usage: notability-train model adaptive-vae <operation>
+
+  train --sets NAME[,NAME...] --steps N [--cpu]
+  resume RUN --steps N [--cpu]
+  evaluate CHECKPOINT [--split valid|test] [--max-batches N] [--cpu]
+  status RUN
+
+Steps are total optimizer updates.";
+
+enum AdaptiveOperation {
+    Train { sets: Vec<String>, steps: usize },
+    Resume { run: PathBuf, steps: usize },
+    Evaluate { checkpoint: PathBuf, split: Option<String>, max_batches: Option<usize> },
+}
 
 const TRAIN_USAGE: &str = "\
 Usage: notability-train train <vae|dit> --sets NAME[,NAME...] [options]
@@ -140,6 +157,7 @@ enum Action {
     Inspect,
     Train(Stage, bool),
     SelectedTrain(Stage, TrainRequest),
+    Adaptive(AdaptiveOperation, bool),
     SelectedCorpus(String, Vec<String>, Option<PathBuf>),
     Finetune(bool),
     Evaluate,
@@ -217,8 +235,72 @@ impl Action {
         Ok(action)
     }
 
+    fn parse_adaptive(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let operation = args.next().context(ADAPTIVE_USAGE)?;
+        let operation = operation.to_str().context("operation must be UTF-8")?;
+        let mut rest: Vec<_> = args.collect();
+        if matches!(operation, "--help" | "-h") || rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(Self::Help(ADAPTIVE_USAGE));
+        }
+        let path = match operation {
+            "train" => None,
+            "resume" | "evaluate" | "status" => {
+                ensure!(!rest.is_empty() && !rest[0].is_empty() && !rest[0].as_encoded_bytes().starts_with(b"--"),
+                    "expected a run/checkpoint path");
+                Some(PathBuf::from(rest.remove(0)))
+            }
+            _ => bail!("{ADAPTIVE_USAGE}"),
+        };
+        let mut cpu = false;
+        let mut sets = None;
+        let mut steps = None;
+        let mut split = None;
+        let mut max_batches = None;
+        let mut rest = rest.into_iter();
+        if operation == "status" {
+            ensure!(rest.len() == 0, "unexpected status argument");
+            return Ok(Self::ModelStatus(Stage::AdaptiveVae, path.unwrap()));
+        }
+        while let Some(arg) = rest.next() {
+            let option = arg.to_str().context("option must be UTF-8")?;
+            if option == "--cpu" {
+                ensure!(!cpu, "repeated --cpu");
+                cpu = true;
+                continue;
+            }
+            let (flag, inline) = option.split_once('=').map_or((option, None), |(flag, value)| (flag, Some(value)));
+            let value = inline.map(OsString::from).or_else(|| rest.next())
+                .filter(|value| !value.is_empty() && !value.as_encoded_bytes().starts_with(b"--"))
+                .with_context(|| format!("{flag} requires a value"))?;
+            let positive = || -> Result<usize> {
+                let value = value.to_str().context("limit must be UTF-8")?.parse()?;
+                ensure!(value > 0, "{flag} must be positive");
+                Ok(value)
+            };
+            match flag {
+                "--sets" if operation == "train" && sets.is_none() => sets = Some(parse_sets(value)?),
+                "--steps" if operation != "evaluate" && steps.is_none() => steps = Some(positive()?),
+                "--split" if operation == "evaluate" && split.is_none() => {
+                    let value = value.into_string().map_err(|_| anyhow::anyhow!("split must be UTF-8"))?;
+                    ensure!(matches!(value.as_str(), "valid" | "test"), "--split must be valid or test");
+                    split = Some(value);
+                }
+                "--max-batches" if operation == "evaluate" && max_batches.is_none() => max_batches = Some(positive()?),
+                _ => bail!("unknown or repeated option {flag} for {operation}"),
+            }
+        }
+        let request = match operation {
+            "train" => AdaptiveOperation::Train { sets: sets.context("--sets is required")?, steps: steps.context("--steps is required")? },
+            "resume" => AdaptiveOperation::Resume { run: path.unwrap(), steps: steps.context("--steps is required")? },
+            "evaluate" => AdaptiveOperation::Evaluate { checkpoint: path.unwrap(), split, max_batches },
+            _ => unreachable!(),
+        };
+        Ok(Self::Adaptive(request, cpu))
+    }
+
     fn parse_model(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
         let stage = match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("adaptive-vae") => return Self::parse_adaptive(args),
             Some("vae") => Stage::Vae,
             Some("dit") => Stage::Dit,
             Some("--help" | "-h") => return Ok(Self::Help(MODEL_USAGE)),
@@ -418,6 +500,7 @@ fn run() -> Result<()> {
                 crate::term_out!("Run: {}", run.display());
                 match stage {
                     Stage::Vae => settings.vae.training.run = Some(run),
+                    Stage::AdaptiveVae => unreachable!(),
                     Stage::Dit => settings.dit.training.run = Some(run),
                 }
             }
@@ -487,6 +570,7 @@ fn run() -> Result<()> {
                 } else {
                     let train = match stage {
                         Stage::Vae => &mut settings.vae.training,
+                        Stage::AdaptiveVae => unreachable!(),
                         Stage::Dit => &mut settings.dit.training,
                     };
                     train.run = Some(run);
@@ -512,11 +596,46 @@ fn run() -> Result<()> {
                 } else {
                     let train = match stage {
                         Stage::Vae => &mut settings.vae.training,
+                        Stage::AdaptiveVae => unreachable!(),
                         Stage::Dit => &mut settings.dit.training,
                     };
                     train.run = Some(run);
                     if let Some(steps) = request.steps { train.steps = Some(steps); }
                     training::train(&settings, stage, false)?;
+                }
+            }
+        }
+        Action::Adaptive(request, cpu) => {
+            let stage = Stage::AdaptiveVae;
+            match request {
+                AdaptiveOperation::Train { sets, steps } => {
+                    settings.data.validate_prepare()?;
+                    settings.adaptive_vae.routing.validate()?;
+                    settings.data.database = corpus::prepare_selected(&settings.data, &sets)?;
+                    settings.data.train_splits = vec!["train".into()];
+                    let run = generated_run(stage, false, &sets)?;
+                    crate::term_out!("Run: {}", run.display());
+                    settings.adaptive_vae.training.run = Some(run);
+                    settings.adaptive_vae.training.steps = Some(steps);
+                    training::train_adaptive(&settings, false, cpu)?;
+                }
+                AdaptiveOperation::Resume { run, steps } => {
+                    if let Some(path) = training::resume_corpus(&settings, &run)? {
+                        settings.data.database = path;
+                    }
+                    settings.data.train_splits = vec!["train".into()];
+                    settings.adaptive_vae.training.run = Some(run);
+                    settings.adaptive_vae.training.steps = Some(steps);
+                    training::train_adaptive(&settings, true, cpu)?;
+                }
+                AdaptiveOperation::Evaluate { checkpoint, split, max_batches } => {
+                    if let Some(path) = training::resume_corpus(&settings, &checkpoint)? {
+                        settings.data.database = path;
+                    }
+                    settings.evaluation.checkpoint = Some(checkpoint);
+                    if let Some(split) = split { settings.evaluation.split = split; }
+                    if max_batches.is_some() { settings.evaluation.max_batches = max_batches; }
+                    training::evaluate_adaptive(&settings, cpu)?;
                 }
             }
         }
@@ -594,6 +713,24 @@ mod tests {
         assert!(parse(&["vae", "train", "--sets", "hwrt", "--resume", "runs/vae-old"]).is_err());
         assert!(parse(&["vae", "migrate", "runs/vae-old", "--sets", "hwrt", "--steps", "5"]).is_err());
         assert!(parse(&["vae", "fine_tune", "runs/vae-old", "--sets", "hwrt", "--migrate-data"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_commands_require_bounded_training_and_reject_weight_import() -> Result<()> {
+        let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
+        assert!(matches!(
+            parse(&["adaptive-vae", "train", "--sets=crohme23", "--steps", "4", "--cpu"])?,
+            Action::Adaptive(AdaptiveOperation::Train { steps: 4, .. }, true)
+        ));
+        assert!(matches!(
+            parse(&["adaptive-vae", "evaluate", "runs/adaptive-vae-test", "--split=test", "--max-batches=2"])?,
+            Action::Adaptive(AdaptiveOperation::Evaluate { max_batches: Some(2), .. }, false)
+        ));
+        assert!(parse(&["adaptive-vae", "train", "--sets", "crohme23"]).is_err());
+        assert!(parse(&["adaptive-vae", "resume", "runs/adaptive-vae-test", "--steps", "0"]).is_err());
+        assert!(parse(&["adaptive-vae", "train", "--sets", "crohme23", "--steps", "4", "--vae-checkpoint", "old"]).is_err());
+        assert!(parse(&["adaptive-vae", "fine_tune", "old"]).is_err());
         Ok(())
     }
 

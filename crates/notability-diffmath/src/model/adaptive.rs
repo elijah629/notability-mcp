@@ -1,0 +1,824 @@
+//! A learned segmentation bottleneck for resampled (x, y, stroke start) sequences.
+//! Each record stores two little-endian u16 counts (tokens, points), followed by
+//! exactly that many 192-channel FP16 tokens. Encoder partitions are discarded.
+use anyhow::{Result, ensure};
+use burn::{
+    prelude::*,
+    tensor::{Distribution, FloatDType, IndexingUpdateOp, activation, f16},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::checkpoint::ModelWeights;
+
+use super::{
+    Loss, ModelConfig,
+    layers::{Attention, AttentionMask, Convolution, Linear, frequencies, indices},
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routing {
+    pub warmup_steps: usize,
+    pub rate_weight: f64,
+    pub threshold: f64,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            warmup_steps: 1000,
+            rate_weight: 0.03,
+            threshold: 0.5,
+        }
+    }
+}
+
+impl Routing {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.rate_weight.is_finite() && self.rate_weight >= 0.,
+            "invalid token rate weight"
+        );
+        ensure!(
+            self.threshold > 0. && self.threshold < 1.,
+            "boundary threshold must be in (0, 1)"
+        );
+        Ok(())
+    }
+}
+
+const CHANNELS: usize = 192;
+const RATE_REFERENCE: f64 = 128.;
+
+struct Layout {
+    points: Vec<usize>,
+    counts: Vec<usize>,
+}
+
+impl Layout {
+    fn token_slots(&self) -> (usize, Vec<i64>) {
+        let width = self.counts.iter().copied().max().unwrap();
+        let slots = self
+            .counts
+            .iter()
+            .enumerate()
+            .flat_map(|(row, &count)| (0..count).map(move |i| (row * width + i) as i64))
+            .collect();
+        (width, slots)
+    }
+}
+
+struct Partition {
+    layout: Layout,
+    starts: Vec<i64>,
+    ends: Vec<i64>,
+    sizes: Vec<f32>,
+    samples: Vec<i64>,
+    groups: Vec<i64>,
+}
+
+impl Partition {
+    fn new(points: &[usize], stride: usize, boundaries: &[i64], budget: Option<i64>) -> Self {
+        let mut partition = Self {
+            layout: Layout {
+                points: points.to_vec(),
+                counts: Vec::new(),
+            },
+            starts: Vec::new(),
+            ends: Vec::new(),
+            sizes: Vec::new(),
+            samples: Vec::new(),
+            groups: Vec::new(),
+        };
+        for (row, &length) in points.iter().enumerate() {
+            let offset = row * stride;
+            let previous = partition.starts.len();
+            let spacing = budget.map(|value| [2, 4, 8][value as usize]);
+            let mut start = 0;
+            for end in 1..=length {
+                let split = end == length
+                    || match spacing {
+                        Some(spacing) => end % spacing == 0,
+                        None => boundaries[offset + end] != 0,
+                    };
+                if split {
+                    let group = partition.starts.len() as i64;
+                    partition.starts.push((offset + start) as i64);
+                    partition.ends.push((offset + end - 1) as i64);
+                    partition.sizes.push((end - start) as f32);
+                    partition
+                        .samples
+                        .extend((offset + start..offset + end).map(|i| i as i64));
+                    partition
+                        .groups
+                        .extend(std::iter::repeat_n(group, end - start));
+                    start = end;
+                }
+            }
+            partition
+                .layout
+                .counts
+                .push(partition.starts.len() - previous);
+        }
+        partition
+    }
+
+    fn pool(&self, features: Tensor<3>) -> Tensor<2> {
+        let [batch, length, width] = features.dims();
+        let device = features.device();
+        let flat = features.reshape([batch * length, width]);
+        let index = |values: &[i64]| Tensor::<1, Int>::from_data(values, &device);
+        let mean = Tensor::zeros([self.starts.len(), width], &device).select_assign(
+            0,
+            index(&self.groups),
+            flat.clone().select(0, index(&self.samples)),
+            IndexingUpdateOp::Add,
+        ) / Tensor::<1>::from_data(self.sizes.as_slice(), &device).unsqueeze_dim::<2>(1);
+        Tensor::cat(
+            vec![
+                mean,
+                flat.clone().select(0, index(&self.starts)),
+                flat.select(0, index(&self.ends)),
+            ],
+            1,
+        )
+    }
+
+    fn row_sum(&self, tokens: Tensor<1>) -> Tensor<1> {
+        let device = tokens.device();
+        let rows: Vec<i64> = self
+            .layout
+            .counts
+            .iter()
+            .enumerate()
+            .flat_map(|(row, &count)| std::iter::repeat_n(row as i64, count))
+            .collect();
+        Tensor::zeros([self.layout.counts.len()], &device).select_assign(
+            0,
+            Tensor::from_data(rows.as_slice(), &device),
+            tokens,
+            IndexingUpdateOp::Add,
+        )
+    }
+}
+
+struct Record {
+    points: usize,
+    values: Vec<f32>,
+}
+
+impl Record {
+    fn encode(points: usize, values: &[f32]) -> Result<Vec<u8>> {
+        ensure!(
+            values.len().is_multiple_of(CHANNELS),
+            "incomplete latent token"
+        );
+        let count = values.len() / CHANNELS;
+        ensure!(
+            count > 0 && count <= points && points <= u16::MAX as usize,
+            "invalid ink counts"
+        );
+        let mut bytes = Vec::with_capacity(4 + values.len() * 2);
+        bytes.extend((count as u16).to_le_bytes());
+        bytes.extend((points as u16).to_le_bytes());
+        for &value in values {
+            let value = f16::from_f32(value);
+            ensure!(value.is_finite(), "nonfinite latent value");
+            bytes.extend(value.to_bits().to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() >= 4, "missing ink record header");
+        let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        let points = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        ensure!(
+            count > 0 && count <= points && bytes.len() == 4 + count * CHANNELS * 2,
+            "invalid ink record size"
+        );
+        let values: Vec<_> = bytes[4..]
+            .chunks_exact(2)
+            .map(|pair| f16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32())
+            .collect();
+        ensure!(
+            values.iter().all(|value| value.is_finite()),
+            "nonfinite latent value"
+        );
+        Ok(Self { points, values })
+    }
+}
+
+pub struct AdaptiveVae {
+    config: ModelConfig,
+    routing: Routing,
+    input: Linear,
+    stem: Vec<Convolution>,
+    q: Linear,
+    k: Linear,
+    boundary_bias: Tensor<1>,
+    posterior: Linear,
+    memory: Linear,
+    cross: Attention,
+    local: Convolution,
+    output: Linear,
+}
+
+impl AdaptiveVae {
+    pub fn load(
+        weights: &ModelWeights<'_, '_>,
+        cfg: &ModelConfig,
+        device: &Device,
+    ) -> Result<Self> {
+        let routing = cfg
+            .adaptive
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("adaptive VAE routing config is missing"))?;
+        ensure!(
+            cfg.latent as usize == CHANNELS,
+            "invalid adaptive VAE latent width"
+        );
+        routing.validate()?;
+        let width = cfg.width as usize;
+        let linear = |name, input, output| Linear::load(weights, name, input, output, true, device);
+        Ok(Self {
+            config: cfg.clone(),
+            routing,
+            input: linear("input", 3, width)?,
+            stem: [1, 2, 4]
+                .into_iter()
+                .map(|dilation| {
+                    Convolution::local(weights, &format!("stem.{dilation}"), width, dilation)
+                })
+                .collect::<Result<_>>()?,
+            q: linear("router.q", width * 2, width)?,
+            k: linear("router.k", width * 2, width)?,
+            boundary_bias: weights.get(
+                "router.boundary_bias",
+                [1],
+                crate::checkpoint::Init::Zero,
+            )?,
+            posterior: linear("posterior", width * 3, CHANNELS * 2)?,
+            memory: linear("memory", CHANNELS, width)?,
+            cross: Attention::load(weights, "cross", width, cfg.heads as usize, false, device)?,
+            local: Convolution::local(weights, "local", width, 1)?,
+            output: linear("trajectory", width, 3)?,
+        })
+    }
+
+    fn features(&self, ink: Tensor<3>, valid: &Tensor<2, Bool>) -> Tensor<3> {
+        let mut hidden = mask(
+            self.input.forward(mask(ink.slice_dim(2, 0..3), valid)),
+            valid,
+        );
+        for layer in &self.stem {
+            hidden = mask(
+                hidden.clone() + activation::silu(layer.forward(hidden)),
+                valid,
+            );
+        }
+        hidden.cast(FloatDType::F32)
+    }
+
+    fn logits(&self, hidden: Tensor<3>, valid: &Tensor<2, Bool>) -> Tensor<2> {
+        let [batch, length, width] = hidden.dims();
+        let mean = hidden.clone().sum_dim(1)
+            / valid
+                .clone()
+                .float()
+                .sum_dim(1)
+                .clamp_min(1.)
+                .unsqueeze_dim::<3>(2);
+        let routed = Tensor::cat(vec![hidden, mean.expand([batch, length, width])], 2);
+        let normalize = |x: Tensor<3>| {
+            let x = x.cast(FloatDType::F32);
+            x.clone() / (x.square().sum_dim(2) + 1e-6).sqrt()
+        };
+        let q = normalize(self.q.forward(routed.clone()));
+        let k = normalize(self.k.forward(routed));
+        let previous = Tensor::cat(
+            vec![
+                Tensor::zeros([batch, 1, width], &k.device()),
+                k.slice_dim(1, 0..length.saturating_sub(1).max(1)),
+            ],
+            1,
+        )
+        .slice_dim(1, 0..length);
+        (q * previous).sum_dim(2).squeeze_dim(2) * -4.
+            + self.boundary_bias.clone().unsqueeze_dim::<2>(0)
+            - 1.1
+    }
+
+    fn decode(&self, packed: Tensor<2>, layout: &Layout) -> Tensor<3> {
+        let device = packed.device();
+        let batch = layout.points.len();
+        let point_width = layout.points.iter().copied().max().unwrap();
+        let (token_width, slots) = layout.token_slots();
+        let token_valid = prefix_mask(&layout.counts, token_width, &device);
+        let point_valid = prefix_mask(&layout.points, point_width, &device);
+        let memory = Tensor::zeros([batch * token_width, CHANNELS], &device)
+            .select_assign(
+                0,
+                Tensor::from_data(slots.as_slice(), &device),
+                packed,
+                IndexingUpdateOp::Add,
+            )
+            .reshape([batch, token_width, CHANNELS]);
+        let width = self.config.width as usize;
+        let memory = self.memory.forward(memory).cast(FloatDType::F32)
+            + positions(&layout.counts, token_width, width, &device);
+        let queries = positions(&layout.points, point_width, width, &device);
+        let attention_mask = AttentionMask::new(token_valid, self.memory.dtype());
+        let hidden = mask(
+            queries.clone()
+                + self
+                    .cross
+                    .forward(queries, memory, &attention_mask)
+                    .cast(FloatDType::F32),
+            &point_valid,
+        );
+        let local = activation::silu(self.local.forward(hidden.clone()).cast(FloatDType::F32));
+        mask(
+            self.output.forward(hidden + local).cast(FloatDType::F32),
+            &point_valid,
+        )
+    }
+
+    fn decode_records(&self, records: &[Vec<u8>], device: &Device) -> Result<Tensor<3>> {
+        let mut layout = Layout {
+            points: Vec::new(),
+            counts: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for bytes in records {
+            let record = Record::decode(bytes)?;
+            layout.points.push(record.points);
+            layout.counts.push(record.values.len() / CHANNELS);
+            values.extend(record.values);
+        }
+        ensure!(!layout.points.is_empty(), "no ink records");
+        let rows = values.len() / CHANNELS;
+        let packed = Tensor::from_data(TensorData::new(values, [rows, CHANNELS]), device);
+        Ok(self.decode(packed, &layout))
+    }
+
+    fn records(mean: Tensor<2>, layout: &Layout) -> Result<Vec<Vec<u8>>> {
+        let data = mean.try_into_data_as::<f32>()?;
+        let mut remaining = data.as_slice::<f32>()?;
+        let mut records = Vec::with_capacity(layout.points.len());
+        for (&points, &count) in layout.points.iter().zip(&layout.counts) {
+            let (row, rest) = remaining.split_at(count * CHANNELS);
+            records.push(Record::encode(points, row)?);
+            remaining = rest;
+        }
+        Ok(records)
+    }
+
+    fn cost(
+        &self,
+        partition: &Partition,
+        hidden: Tensor<3>,
+        ink: &Tensor<3>,
+        train: bool,
+        step: usize,
+    ) -> Result<Reconstruction> {
+        let mut posterior = self
+            .posterior
+            .forward(partition.pool(hidden))
+            .cast(FloatDType::F32)
+            .chunk(2, 1)
+            .into_iter();
+        let mean = posterior.next().unwrap();
+        let logvar = posterior.next().unwrap().clamp(-10., 4.);
+        let device = mean.device();
+        let kl = (mean.clone().square() + logvar.clone().exp() - logvar.clone() - 1.)
+            .mean_dim(1)
+            .squeeze_dim::<1>(1)
+            * 0.5;
+        let kl = partition.row_sum(kl) / RATE_REFERENCE;
+        let output = if train {
+            let noise = Tensor::random(mean.dims(), Distribution::Normal(0., 1.), &device);
+            let sampled = mean + noise * (logvar * 0.5).exp();
+            let rounded = sampled.clone().cast(FloatDType::F16).cast(FloatDType::F32);
+            let packed = sampled.clone() + (rounded - sampled).detach();
+            self.decode(packed, &partition.layout)
+        } else {
+            self.decode_records(&Self::records(mean, &partition.layout)?, &device)?
+        };
+        let [_, points, _] = output.dims();
+        let valid = prefix_mask(&partition.layout.points, points, &device);
+        let ink = mask(ink.clone().slice_dim(1, 0..points), &valid);
+        let truth = ink.clone().slice_dim(2, 0..2);
+        let xy = output.clone().slice_dim(2, 0..2);
+        let delta = xy - truth;
+        let coord = average(
+            smooth(delta.clone(), self.config.coord_beta)
+                .mean_dim(2)
+                .squeeze_dim(2),
+            &valid,
+        );
+        let starts = ink.select_dim::<2>(2, 2);
+        let tangent = if points > 1 {
+            let same = valid
+                .clone()
+                .slice_dim(1, 1..points)
+                .bool_and(starts.clone().slice_dim(1, 1..points).equal_elem(0.));
+            let delta = delta.clone().slice_dim(1, 1..points) - delta.slice_dim(1, 0..points - 1);
+            average(
+                smooth(delta, self.config.tangent_beta)
+                    .mean_dim(2)
+                    .squeeze_dim(2),
+                &same,
+            )
+        } else {
+            Tensor::zeros(coord.dims(), &device)
+        };
+        let logits = output.select_dim::<2>(2, 2);
+        // The first point always starts a stroke. Count only subsequent lifts.
+        let internal = valid.clone().bool_and(
+            indices(points, &device)
+                .unsqueeze_dim::<2>(0)
+                .greater_elem(0.)
+                .expand(valid.dims()),
+        );
+        let predicted = logits
+            .clone()
+            .greater_equal_elem(0.)
+            .bool_and(internal.clone())
+            .float();
+        let actual = starts.clone() * internal.float();
+        let predicted_count = predicted.clone().sum_dim(1).squeeze_dim::<1>(1);
+        let actual_count = actual.clone().sum_dim(1).squeeze_dim::<1>(1);
+        let overlap = (predicted * actual).sum_dim(1).squeeze_dim::<1>(1);
+        let denominator = predicted_count.clone() + actual_count.clone();
+        let pen_f1 =
+            (overlap * 2. + denominator.clone().equal_elem(0.).float()) / denominator.clamp_min(1.);
+        let pen_count_error = (predicted_count - actual_count).abs();
+        let pen = average(
+            (logits.clone().clamp_min(0.) - logits.clone() * starts.clone()
+                + logits.abs().neg().exp().log1p())
+                * (starts * (self.config.pen_positive_weight - 1.) + 1.),
+            &valid,
+        );
+        let kl_scale = (step + 1) as f64 / self.config.kl_warmup.max(1) as f64;
+        let cost = coord.clone()
+            + tangent.clone() * self.config.tangent_weight
+            + pen.clone() * self.config.pen_weight
+            + kl.clone() * self.config.kl_weight * kl_scale.min(1.);
+        Ok(Reconstruction {
+            cost,
+            coord,
+            tangent,
+            pen,
+            kl,
+            pen_f1,
+            pen_count_error,
+        })
+    }
+
+    pub fn loss(&self, ink: Tensor<3>, train: bool, step: usize) -> Result<Loss> {
+        let [batch, length, _] = ink.dims();
+        let device = ink.device();
+        let valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
+        let hidden = self.features(ink.clone(), &valid);
+        let logits = self.logits(hidden.clone(), &valid);
+        let probabilities = activation::sigmoid(logits.clone());
+        let warmup = train && step < self.routing.warmup_steps;
+        let learn = train && !warmup;
+        let decide = || {
+            let random = Tensor::random([batch, length], Distribution::Uniform(0., 1.), &device);
+            probabilities.clone().greater(random).int()
+        };
+        let first = if learn {
+            decide()
+        } else {
+            probabilities
+                .clone()
+                .greater_equal_elem(self.routing.threshold)
+                .int()
+        };
+        let second = learn.then(decide);
+        let lengths = valid.clone().int().sum_dim(1);
+        let mut payloads = vec![lengths];
+        if warmup {
+            payloads.push(
+                Tensor::<2>::random([batch, 1], Distribution::Uniform(0., 3.), &device).int(),
+            );
+        } else {
+            payloads.push(first.clone());
+            payloads.extend(second.clone());
+        }
+        // Read the hard decisions once. Keep every feature and gradient on the device.
+        let readback = Tensor::cat(payloads, 1).try_into_data_as::<i64>()?;
+        let payload = readback.as_slice::<i64>()?;
+        let rows: Vec<_> = payload.chunks_exact(payload.len() / batch).collect();
+        let points: Vec<_> = rows.iter().map(|row| row[0] as usize).collect();
+        ensure!(
+            points
+                .iter()
+                .all(|&points| points > 0 && points <= u16::MAX as usize),
+            "invalid point count"
+        );
+        let hard_partition = |offset| {
+            let decisions: Vec<_> = rows
+                .iter()
+                .flat_map(|row| row[offset..offset + length].iter().copied())
+                .collect();
+            Partition::new(&points, length, &decisions, None)
+        };
+        let partition = if warmup {
+            // One sampled budget per microbatch keeps warmup execution shapes tight.
+            Partition::new(&points, length, &[], Some(rows[0][1]))
+        } else {
+            hard_partition(1)
+        };
+        let first_cost = self.cost(&partition, hidden.clone(), &ink, train, step)?;
+        let cost = first_cost.cost.clone();
+        let point_index = indices(length, &device).unsqueeze_dim::<2>(0);
+        let internal = valid
+            .bool_and(point_index.greater_elem(0.).expand([batch, length]))
+            .float();
+        let mut total = cost.clone().mean();
+        let mut tokens = partition.layout.counts.iter().sum::<usize>() as f64 / batch as f64;
+        if let Some(second) = second {
+            let other = hard_partition(1 + length);
+            let other_cost = self.cost(&other, hidden, &ink, train, step)?.cost;
+            tokens =
+                (tokens + other.layout.counts.iter().sum::<usize>() as f64 / batch as f64) * 0.5;
+            let policy = paired_policy(&logits, &internal, first, second, &cost, &other_cost);
+            let rate = (probabilities.clone() * internal.clone()).sum_dim(1).mean() + 1.;
+            let p = probabilities.clamp(1e-6, 1. - 1e-6);
+            let q = p.clone().neg() + 1.;
+            let negative_entropy = (p.clone() * p.log() + q.clone() * q.log()) * internal;
+            let exploration =
+                0.01 * (1. - (step - self.routing.warmup_steps) as f64 / 1000.).max(0.);
+            total = (cost + other_cost).mean() * 0.5
+                + policy
+                + rate * (self.routing.rate_weight / RATE_REFERENCE)
+                + negative_entropy.sum_dim(1).mean() * (exploration / RATE_REFERENCE);
+        }
+        let token_mean = Tensor::full([1], tokens, &device);
+        Ok(Loss {
+            total,
+            metrics: vec![
+                ("coord", first_cost.coord.mean()),
+                ("tangent", first_cost.tangent.mean()),
+                ("pen", first_cost.pen.mean()),
+                ("kl", first_cost.kl.mean()),
+                ("pen_f1", first_cost.pen_f1.mean()),
+                ("pen_count_mae", first_cost.pen_count_error.mean()),
+                (
+                    "points",
+                    Tensor::full(
+                        [1],
+                        points.iter().sum::<usize>() as f64 / batch as f64,
+                        &device,
+                    ),
+                ),
+                ("latent_tokens", token_mean.clone()),
+                ("payload_bytes", token_mean * (CHANNELS * 2) as f64 + 4.),
+            ],
+        })
+    }
+}
+
+struct Reconstruction {
+    cost: Tensor<1>,
+    coord: Tensor<1>,
+    tangent: Tensor<1>,
+    pen: Tensor<1>,
+    kl: Tensor<1>,
+    pen_f1: Tensor<1>,
+    pen_count_error: Tensor<1>,
+}
+
+fn paired_policy(
+    logits: &Tensor<2>,
+    internal: &Tensor<2>,
+    first: Tensor<2, Int>,
+    second: Tensor<2, Int>,
+    first_cost: &Tensor<1>,
+    second_cost: &Tensor<1>,
+) -> Tensor<1> {
+    // The Bernoulli log normalizer cancels when taking the difference.
+    let log_ratio = (logits.clone() * (first - second).float() * internal.clone())
+        .sum_dim(1)
+        .squeeze_dim::<1>(1);
+    ((first_cost.clone() - second_cost.clone()).detach() * log_ratio).mean() * 0.5
+}
+
+fn prefix_mask(counts: &[usize], width: usize, device: &Device) -> Tensor<2, Bool> {
+    let counts: Vec<_> = counts.iter().map(|&n| n as f32).collect();
+    indices(width, device)
+        .unsqueeze_dim::<2>(0)
+        .lower(Tensor::<1>::from_data(counts.as_slice(), device).unsqueeze_dim::<2>(1))
+}
+
+fn positions(counts: &[usize], length: usize, width: usize, device: &Device) -> Tensor<3> {
+    let scale: Vec<_> = counts
+        .iter()
+        .map(|&n| 32. / n.saturating_sub(1).max(1) as f32)
+        .collect();
+    let points = Tensor::<1>::from_data(scale.as_slice(), device).unsqueeze_dim::<2>(1)
+        * indices(length, device).unsqueeze_dim::<2>(0);
+    let phase = points.unsqueeze_dim::<3>(2)
+        * frequencies(width / 2, width / 2, device).reshape([1, 1, width / 2]);
+    Tensor::cat(vec![phase.clone().sin(), phase.cos()], 2)
+}
+
+fn mask(x: Tensor<3>, valid: &Tensor<2, Bool>) -> Tensor<3> {
+    let shape = x.dims();
+    x.mask_fill(
+        valid.clone().bool_not().unsqueeze_dim::<3>(2).expand(shape),
+        0.,
+    )
+}
+
+fn average(values: Tensor<2>, valid: &Tensor<2, Bool>) -> Tensor<1> {
+    let valid = valid.clone().float();
+    ((values * valid.clone()).sum_dim(1) / valid.sum_dim(1).clamp_min(1.)).squeeze_dim(1)
+}
+
+fn smooth(delta: Tensor<3>, beta: f64) -> Tensor<3> {
+    let beta = beta.max(1e-6);
+    let delta = delta.abs();
+    let bounded = delta.clone().clamp_max(beta);
+    bounded.clone().square() / (2. * beta) + delta - bounded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::Parameters;
+
+    fn config() -> ModelConfig {
+        ModelConfig {
+            width: 32,
+            latent: CHANNELS as i64,
+            heads: 4,
+            layers: 3,
+            adaptive: Some(Routing {
+                warmup_steps: 1,
+                rate_weight: 0.,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn values<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+        tensor.into_data().try_to_vec::<f32>().unwrap()
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 2e-5, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn partitions_pack_only_real_tokens_in_order() {
+        let device = Device::flex();
+        let partition = Partition::new(&[3, 3], 4, &[1, 0, 1, 1, 1, 0, 0, 1], None);
+        assert_eq!(partition.layout.counts, [2, 1]);
+        let features =
+            Tensor::<1>::from_data([1., 3., 8., 99., 4., 6., 2., 88.], &device).reshape([2, 4, 1]);
+        let packed = partition.pool(features);
+        assert_eq!(packed.dims(), [3, 3]);
+        assert_eq!(values(packed), [2., 1., 3., 8., 8., 8., 4., 4., 2.]);
+        let sums = partition.row_sum(Tensor::from_data([1., 2., 3.], &device));
+        assert_eq!(values(sums), [3., 3.]);
+    }
+
+    #[test]
+    fn record_checks_counts_size_and_finiteness() -> Result<()> {
+        let values = vec![0.5; CHANNELS * 3];
+        let bytes = Record::encode(11, &values)?;
+        assert_eq!(&bytes[..4], &[3, 0, 11, 0]);
+        assert_eq!(bytes.len(), 4 + 3 * 384);
+        let decoded = Record::decode(&bytes)?;
+        assert_eq!(decoded.points, 11);
+        assert_eq!(decoded.values, values);
+        assert!(Record::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Record::encode(2, &values).is_err());
+        assert!(Record::encode(3, &[f32::INFINITY; CHANNELS]).is_err());
+        let mut invalid = bytes;
+        invalid[4..6].copy_from_slice(&0x7c00_u16.to_le_bytes());
+        assert!(Record::decode(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn masked_encoder_and_record_only_decoder_are_batch_independent() -> Result<()> {
+        let device = Device::flex();
+        let weights = Parameters::new(None, "model", &device);
+        let model = AdaptiveVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &config(),
+            &device,
+        )?;
+        let short = [0.25, 0.5, 1., 1., 0.5, 1., 0., 1.];
+        let wider = [short.as_slice(), &[999., -999., 1., 0.]].concat();
+        let other = [0., 1., 1., 1., 0., 0., 0., 1., 1., -1., 1., 1.];
+        let encode = |data: &[f32], batch, width, lengths: &[usize]| -> Result<Vec<Vec<u8>>> {
+            let data = Tensor::<1>::from_data(data, &device).reshape([batch, width, 4]);
+            let valid = data.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
+            let hidden = model.features(data, &valid);
+            let decisions = model
+                .logits(hidden.clone(), &valid)
+                .greater_equal_elem(-1.1)
+                .int()
+                .try_into_data_as::<i64>()?;
+            let partition = Partition::new(lengths, width, decisions.as_slice()?, None);
+            let mean = model
+                .posterior
+                .forward(partition.pool(hidden))
+                .slice_dim(1, 0..CHANNELS);
+            AdaptiveVae::records(mean, &partition.layout)
+        };
+        let alone = encode(&short[..4], 1, 1, &[1])?;
+        let padded = encode(&wider, 1, 3, &[2])?;
+        let batched = encode(&[wider.as_slice(), &other].concat(), 2, 3, &[2, 3])?;
+        assert_eq!(padded[0], batched[0]);
+        assert_eq!(alone[0].len(), 4 + 384);
+        let unpadded = encode(&short[..8], 1, 2, &[2])?;
+        assert_eq!(unpadded, padded);
+        let single = values(model.decode_records(&unpadded, &device)?);
+        let mixed = values(model.decode_records(&batched, &device)?);
+        assert_close(&single, &mixed[..6]);
+        let swapped = [batched[1].clone(), batched[0].clone()];
+        let swapped = values(model.decode_records(&swapped, &device)?);
+        assert_close(&single, &swapped[9..15]);
+        Ok(())
+    }
+
+    #[test]
+    fn paired_estimator_matches_enumerated_bernoulli_gradient() {
+        let device = Device::flex().autodiff();
+        let logits = Tensor::<2>::zeros([1, 2], &device).require_grad();
+        let mask = Tensor::<2>::from_data([[0., 1.]], &device);
+        let mut expectation = Tensor::<1>::zeros([1], &device);
+        for a in 0..=1_i64 {
+            for b in 0..=1_i64 {
+                let decision = |value| Tensor::<2, Int>::from_data([[1, value]], &device);
+                let cost = |value| Tensor::from_data([2. * (1. - value as f32)], &device);
+                expectation = expectation
+                    + paired_policy(&logits, &mask, decision(a), decision(b), &cost(a), &cost(b))
+                        * 0.25;
+            }
+        }
+        let grads = expectation.backward();
+        let gradient = logits
+            .grad(&grads)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(gradient, [0., -0.5]);
+    }
+
+    #[test]
+    fn encoder_router_posterior_and_decoder_receive_joint_gradients() -> Result<()> {
+        let device = Device::flex().autodiff();
+        let weights = Parameters::new(None, "model", &device);
+        let compute = ModelWeights::new(&weights, true, false);
+        let mut cfg = config();
+        cfg.adaptive.as_mut().unwrap().rate_weight = 0.03;
+        let model = AdaptiveVae::load(&compute, &cfg, &device)?;
+        let ink = Tensor::from_data(
+            [[
+                [0., 0., 1., 1.],
+                [0.1, 0.5, 0., 1.],
+                [0.3, 0.4, 1., 1.],
+                [0.6, 0.3, 0., 1.],
+            ]],
+            &device,
+        );
+        compute.accumulate(model.loss(ink, true, 1)?.total.backward());
+        let grads = compute.finish();
+        for name in [
+            "input.weight",
+            "stem.1.weight",
+            "router.q.weight",
+            "router.k.weight",
+            "router.boundary_bias",
+            "posterior.weight",
+            "memory.weight",
+            "trajectory.weight",
+        ] {
+            let grad = values(
+                grads
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing gradient for {name}"))
+                    .clone(),
+            );
+            assert!(
+                grad.iter().all(|g| g.is_finite()),
+                "{name} has nonfinite gradients"
+            );
+            assert!(grad.iter().any(|&g| g != 0.), "{name} has zero gradients");
+        }
+        Ok(())
+    }
+}

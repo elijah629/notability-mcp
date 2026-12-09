@@ -18,6 +18,7 @@ pub const CONFIG_PATH: &str = "library/ml/diffmath/diffmath.toml";
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Vae,
+    AdaptiveVae,
     Dit,
 }
 
@@ -25,6 +26,7 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Self::Vae => "vae",
+            Self::AdaptiveVae => "adaptive-vae",
             Self::Dit => "dit",
         }
     }
@@ -73,6 +75,8 @@ pub struct Config {
     #[serde(default)]
     pub vae: Vae,
     #[serde(default)]
+    pub adaptive_vae: AdaptiveVae,
+    #[serde(default)]
     pub dit: Dit,
     pub finetune: Option<Finetune>,
     #[serde(default)]
@@ -103,21 +107,52 @@ impl Config {
     pub fn stage(&self, stage: Stage) -> &Training {
         match stage {
             Stage::Vae => &self.vae.training,
+            Stage::AdaptiveVae => &self.adaptive_vae.training,
             Stage::Dit => &self.dit.training,
         }
     }
 
-    pub fn model(&self, stage: Stage) -> &ModelConfig {
+    pub fn model(&self, stage: Stage) -> ModelConfig {
         match stage {
-            Stage::Vae => &self.vae.model,
-            Stage::Dit => &self.dit.model,
+            Stage::Vae => self.vae.model.clone(),
+            Stage::AdaptiveVae => ModelConfig {
+                width: 128, latent: 192, heads: 4, layers: 3,
+                adaptive: Some(self.adaptive_vae.routing.clone()),
+                ..Default::default()
+            },
+            Stage::Dit => self.dit.model.clone(),
         }
     }
 
     pub fn optimizer(&self, stage: Stage) -> &OptimizerConfig {
         match stage {
             Stage::Vae => &self.vae.optimizer,
+            Stage::AdaptiveVae => &self.adaptive_vae.optimizer,
             Stage::Dit => &self.dit.optimizer,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveVae {
+    pub routing: crate::model::adaptive::Routing,
+    pub training: Training,
+    pub optimizer: OptimizerConfig,
+    pub accumulation_steps: usize,
+    pub prefetch_batches: usize,
+    pub training_precision: Precision,
+}
+
+impl Default for AdaptiveVae {
+    fn default() -> Self {
+        Self {
+            routing: Default::default(),
+            training: Training { batch_size: 4, ..Default::default() },
+            optimizer: Default::default(),
+            accumulation_steps: 1,
+            prefetch_batches: 2,
+            training_precision: Precision::Fp32,
         }
     }
 }
@@ -467,6 +502,7 @@ impl Training {
     pub fn run(&self, stage: Stage) -> &Path {
         self.run.as_deref().unwrap_or_else(|| match stage {
             Stage::Vae => Path::new("runs/vae-default"),
+            Stage::AdaptiveVae => Path::new("runs/adaptive-vae-default"),
             Stage::Dit => Path::new("runs/dit-default"),
         })
     }
@@ -491,7 +527,7 @@ impl Training {
 
     pub fn step_limit(&self, stage: Stage) -> Option<usize> {
         let limit = self.steps.unwrap_or(match stage {
-            Stage::Vae => 25_000,
+            Stage::Vae | Stage::AdaptiveVae => 25_000,
             Stage::Dit => 0,
         });
         (limit != 0).then_some(limit)

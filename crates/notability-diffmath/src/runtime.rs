@@ -19,11 +19,16 @@ pub struct Gpu {
     memory: u64,
     target: Option<String>,
     memory_used: Option<PathBuf>,
+    cpu: bool,
 }
 
 impl Gpu {
     #[cfg(test)]
     pub fn test_cpu() -> Self {
+        Self::cpu()
+    }
+
+    pub fn cpu() -> Self {
         Self {
             device: Device::flex(),
             bf16: false,
@@ -32,6 +37,7 @@ impl Gpu {
             memory: 0,
             target: None,
             memory_used: None,
+            cpu: true,
         }
     }
 
@@ -54,6 +60,9 @@ impl Gpu {
     }
 
     fn describe(&self, precision: &str) -> String {
+        if self.cpu {
+            return format!("Flex CPU  {precision}");
+        }
         let mut description = format!("ROCm device {}  {precision}", self.index);
         if self.memory > 0 {
             description.push_str(&format!(
@@ -211,6 +220,7 @@ pub fn rocm(config: &Runtime) -> Result<Gpu> {
         memory,
         target,
         memory_used,
+        cpu: false,
         bf16: supports_bf16 && !matches!(config.precision, Precision::Fp32),
     })
 }

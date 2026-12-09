@@ -392,6 +392,27 @@ impl Convolution {
         stride: usize,
         up: bool,
     ) -> Result<Self> {
+        Self::load_with_dilation(archive, path, width, kernel_size, stride, up, 1)
+    }
+
+    pub(super) fn local(
+        archive: &ModelWeights<'_, '_>,
+        path: &str,
+        width: usize,
+        dilation: usize,
+    ) -> Result<Self> {
+        Self::load_with_dilation(archive, path, width, 3, 1, false, dilation)
+    }
+
+    fn load_with_dilation(
+        archive: &ModelWeights<'_, '_>,
+        path: &str,
+        width: usize,
+        kernel_size: usize,
+        stride: usize,
+        up: bool,
+        dilation: usize,
+    ) -> Result<Self> {
         let fan_in = width * kernel_size;
         let name = format!("{path}.weight");
         let weight = archive
@@ -422,8 +443,8 @@ impl Convolution {
                 bias,
                 stride,
                 kernel_size,
-                padding: nn::PaddingConfig1d::Explicit(1, 1),
-                dilation: 1,
+                padding: nn::PaddingConfig1d::Explicit(dilation, dilation),
+                dilation,
                 groups: 1,
             })
         })

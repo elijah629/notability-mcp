@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct ModelConfig {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paper_vae: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<adaptive::Routing>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paper_dit: bool,
     #[serde(skip_serializing_if = "is_one")]
@@ -37,6 +39,7 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             paper_vae: false,
+            adaptive: None,
             paper_dit: false,
             gmm_weight: 1.,
             ctc_weight: 1.,
@@ -126,6 +129,7 @@ pub fn is_auxiliary(name: &str) -> bool {
     .any(|suffix| name == *suffix || name.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
 }
 
+pub mod adaptive;
 mod attention_softmax;
 pub mod dit;
 mod fixed_norm;
