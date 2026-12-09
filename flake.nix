@@ -10,7 +10,7 @@
       let
       pkgs = import nixpkgs { inherit system; };
       inherit (pkgs) lib;
-      linux = pkgs.stdenv.isLinux;
+      linux = pkgs.stdenv.hostPlatform.isLinux;
       rocm = pkgs.rocmPackages;
       cppRuntime = pkgs.stdenv.cc.cc.lib;
 
