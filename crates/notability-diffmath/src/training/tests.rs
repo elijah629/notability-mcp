@@ -203,8 +203,6 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
 
 #[test]
 fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
-    let cfg: Config = toml_edit::de::from_str(include_str!("../../../../docs/examples/diffmath.toml"))?;
-    cfg.dit.validate()?;
     let device = &Device::flex();
     let config = DitSampling {
         every: 10,

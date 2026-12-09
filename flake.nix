@@ -53,7 +53,7 @@
       sources = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
-          ./Cargo.toml ./Cargo.lock ./crates ./docs/examples/diffmath.toml
+          ./Cargo.toml ./Cargo.lock ./crates
         ];
       };
       build = name: { package ? name, extraFlags ? [ ], gpu ? false, tools ? [ ] }: pkgs.rustPlatform.buildRustPackage (
