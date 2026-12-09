@@ -638,22 +638,21 @@ impl AdaptiveVae {
                 .all(|&points| points > 0 && points <= u16::MAX as usize),
             "invalid point count"
         );
-        let hard_partition = |offset| {
-            let decisions: Vec<_> = rows
-                .iter()
-                .flat_map(|row| {
-                    row[offset..offset + length]
-                        .iter()
-                        .map(|&value| value as i64)
-                })
-                .collect();
-            Partition::new(&points, length, &decisions, None)
-        };
         let partition = if warmup {
             // Pretrain the decoder on a range of compact latent sequences.
             Partition::new(&points, length, &[], Some([4, 6, 8][rows[0][1] as usize]))
         } else if learn {
-            hard_partition(1)
+            // Group each draw into its own batch half. The encoder is shared,
+            // and the posterior and decoder process both draws in one pass.
+            let decisions: Vec<_> = [1, 1 + length]
+                .into_iter()
+                .flat_map(|offset| {
+                    rows.iter().flat_map(move |row| {
+                        row[offset..offset + length].iter().map(|&value| value as i64)
+                    })
+                })
+                .collect();
+            Partition::new(&points.repeat(2), length, &decisions, None)
         } else {
             let scores: Vec<_> = rows
                 .iter()
@@ -661,14 +660,22 @@ impl AdaptiveVae {
                 .collect();
             Partition::from_probabilities(&points, length, &scores, &self.routing)
         };
-        let first_cost = self.cost(&partition, hidden.clone(), &ink, train, step)?;
-        let cost = first_cost.cost.clone();
+        let (hidden, ink) = if learn {
+            (
+                Tensor::cat(vec![hidden.clone(), hidden], 0),
+                Tensor::cat(vec![ink.clone(), ink], 0),
+            )
+        } else {
+            (hidden, ink)
+        };
+        let reconstruction = self.cost(&partition, hidden, &ink, train, step)?;
         let point_index = indices(length, &device).unsqueeze_dim::<2>(0);
         let internal = valid
             .bool_and(point_index.greater_elem(0.).expand([batch, length]))
             .float();
-        let mut total = cost.clone().mean();
-        let mut tokens = partition.layout.counts.iter().sum::<usize>() as f64 / batch as f64;
+        let mut total = reconstruction.cost.mean();
+        let tokens = partition.layout.counts.iter().sum::<usize>() as f64
+            / partition.layout.counts.len() as f64;
         let mean_points = points.iter().sum::<usize>() as f64 / batch as f64;
         let rate = (probabilities.clone() * internal.clone()).sum_dim(1).mean() + 1.;
         if warmup && let Some(target) = self.routing.target_rate {
@@ -676,46 +683,42 @@ impl AdaptiveVae {
             total = total + (rate.clone() / mean_points - target.max(1. / mean_points)).square();
         }
         if let (Some(first), Some(second)) = (first, second) {
-            let other = hard_partition(1 + length);
-            let other_cost = self.cost(&other, hidden, &ink, train, step)?;
-            tokens =
-                (tokens + other.layout.counts.iter().sum::<usize>() as f64 / batch as f64) * 0.5;
             let policy = paired_policy(
                 &logits,
                 &internal,
                 first,
                 second,
-                &first_cost.distortion,
-                &other_cost.distortion,
+                &reconstruction.distortion.clone().slice_dim(0, 0..batch),
+                &reconstruction.distortion.slice_dim(0, batch..batch * 2),
             );
             let p = probabilities.clamp(1e-6, 1. - 1e-6);
             let q = p.clone().neg() + 1.;
             let negative_entropy = (p.clone() * p.log() + q.clone() * q.log()) * internal;
             let exploration =
                 0.01 * (1. - (step - self.routing.warmup_steps) as f64 / 1000.).max(0.);
-            total = (cost + other_cost.cost).mean() * 0.5
-                + (policy.clone() - policy.detach())
+            total = total + (policy.clone() - policy.detach())
                 + rate_penalty(rate.clone(), mean_points, &self.routing)
                 + negative_entropy.sum_dim(1).mean() * (exploration / RATE_REFERENCE);
         }
+        let first_mean = |metric: Tensor<1>| metric.slice_dim(0, 0..batch).mean();
         let token_mean = Tensor::full([1], tokens, &device);
         let bytes_per_token = CHANNELS * 2 + usize::from(self.routing.timed_segments) * 2;
         let loss = Loss {
             total,
             metrics: vec![
-                ("coord", first_cost.coord.mean()),
-                ("tangent", first_cost.tangent.mean()),
-                ("pen", first_cost.pen.mean()),
-                ("kl", first_cost.kl.mean()),
-                ("pen_f1", first_cost.pen_f1.mean()),
-                ("pen_count_mae", first_cost.pen_count_error.mean()),
+                ("coord", first_mean(reconstruction.coord)),
+                ("tangent", first_mean(reconstruction.tangent)),
+                ("pen", first_mean(reconstruction.pen)),
+                ("kl", first_mean(reconstruction.kl)),
+                ("pen_f1", first_mean(reconstruction.pen_f1)),
+                ("pen_count_mae", first_mean(reconstruction.pen_count_error)),
                 ("points", Tensor::full([1], mean_points, &device)),
                 ("latent_tokens", token_mean.clone()),
                 ("expected_tokens", rate),
                 ("payload_bytes", token_mean * bytes_per_token as f64 + 4.),
             ],
         };
-        Ok((loss, partition.layout.counts))
+        Ok((loss, partition.layout.counts[..batch].to_vec()))
     }
 }
 
@@ -936,6 +939,40 @@ mod tests {
         assert_eq!(partition.layout.counts, [1, 3]);
         assert_eq!(partition.starts, [0, 6, 8, 10]);
         assert_eq!(partition.ends, [4, 7, 9, 10]);
+    }
+
+    #[test]
+    fn batching_two_segmentations_preserves_each_reconstruction_cost() -> Result<()> {
+        let device = Device::flex();
+        let weights = Parameters::new(None, "model", &device);
+        let model = AdaptiveVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &config(),
+            &device,
+        )?;
+        let ink = Tensor::from_data(
+            [[[0., 0., 1., 1.], [0.1, 0.5, 0., 1.], [0.3, 0.4, 1., 1.]]],
+            &device,
+        );
+        let valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
+        let hidden = model.features(ink.clone(), &valid);
+        let first = Partition::new(&[3], 3, &[1, 0, 0], None);
+        let second = Partition::new(&[3], 3, &[1, 1, 0], None);
+        let paired = Partition::new(&[3, 3], 3, &[1, 0, 0, 1, 1, 0], None);
+        let first = model.cost(&first, hidden.clone(), &ink, false, 1)?;
+        let second = model.cost(&second, hidden.clone(), &ink, false, 1)?;
+        let combined = model.cost(
+            &paired,
+            Tensor::cat(vec![hidden.clone(), hidden], 0),
+            &Tensor::cat(vec![ink.clone(), ink], 0),
+            false,
+            1,
+        )?;
+        assert_close(
+            &values(combined.distortion),
+            &values(Tensor::cat(vec![first.distortion, second.distortion], 0)),
+        );
+        Ok(())
     }
 
     #[test]
