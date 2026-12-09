@@ -320,8 +320,8 @@ fn crohme(path: &Path, importer: &mut Importer<'_>) -> Result<()> {
     for index in 0..archive.len() {
         let id = {
             let entry = archive.by_index_raw(index)?;
-            if !entry.is_file() || !entry.name().to_ascii_lowercase().ends_with(".inkml") { continue; }
-            entry.name().to_owned()
+            if !entry.is_file() || !entry.name()?.to_ascii_lowercase().ends_with(".inkml") { continue; }
+            entry.name()?.into_owned()
         };
         if synthetic(&id) { importer.skip_synthetic(); continue; }
         let mut entry = archive.by_index(index)?;
