@@ -20,7 +20,7 @@ use super::super::{
 
 struct Block {
     self_attention: Attention,
-    cross_attention: Option<Attention>,
+    cross_attention: Attention,
     feed_forward: FeedForward,
     modulation: Linear,
 }
@@ -31,7 +31,6 @@ impl Block {
         path: &str,
         width: usize,
         heads: usize,
-        cross_attention: bool,
         device: &Device,
     ) -> Result<Self> {
         Ok(Self {
@@ -43,18 +42,14 @@ impl Block {
                 true,
                 device,
             )?,
-            cross_attention: cross_attention
-                .then(|| {
-                    Attention::load(
-                        archive,
-                        &format!("{path}.cross_attn"),
-                        width,
-                        heads,
-                        false,
-                        device,
-                    )
-                })
-                .transpose()?,
+            cross_attention: Attention::load(
+                archive,
+                &format!("{path}.cross_attn"),
+                width,
+                heads,
+                false,
+                device,
+            )?,
             feed_forward: FeedForward::load(
                 archive,
                 &format!("{path}.ff"),
@@ -66,7 +61,7 @@ impl Block {
                 archive,
                 &format!("{path}.modulation"),
                 width,
-                width * if cross_attention { 9 } else { 6 },
+                width * 9,
                 true,
                 device,
             )?,
@@ -79,32 +74,8 @@ impl Block {
                 .forward(context.condition.clone())
                 .unsqueeze_dim::<3>(1)
         });
-        let (shift, scale, gate, cross_modulation, ff_shift, ff_scale, ff_gate) =
-            if self.cross_attention.is_some() {
-                let [
-                    shift,
-                    scale,
-                    gate,
-                    cross_shift,
-                    cross_scale,
-                    cross_gate,
-                    ff_shift,
-                    ff_scale,
-                    ff_gate,
-                ] = chunks(modulation, 2);
-                (
-                    shift,
-                    scale,
-                    gate,
-                    Some((cross_shift, cross_scale, cross_gate)),
-                    ff_shift,
-                    ff_scale,
-                    ff_gate,
-                )
-            } else {
-                let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = chunks(modulation, 2);
-                (shift, scale, gate, None, ff_shift, ff_scale, ff_gate)
-            };
+        let [shift, scale, gate, cross_shift, cross_scale, cross_gate, ff_shift, ff_scale, ff_gate] =
+            chunks(modulation, 2);
         let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
         let x = timing::measure("self_attention", || {
             x + gate
@@ -112,19 +83,15 @@ impl Block {
                     .self_attention
                     .self_attend(y, context.self_mask, context.rotary)
         });
-        let x = match (&self.cross_attention, cross_modulation, context.graph) {
-            (Some(attention), Some((shift, scale, gate)), Some((graph, mask))) => {
-                let y = timing::measure("affine_norm", || affine_norm(x.clone(), shift, scale));
-                timing::measure("cross_attention", || {
-                    let value = match cached {
-                        Some(kv) => attention.attend_projected(y, kv, mask),
-                        None => attention.forward(y, graph.clone(), mask),
-                    };
-                    x + gate * value
-                })
-            }
-            _ => x,
-        };
+        let (graph, mask) = context.graph;
+        let y = timing::measure("affine_norm", || affine_norm(x.clone(), cross_shift, cross_scale));
+        let x = timing::measure("cross_attention", || {
+            let value = match cached {
+                Some(kv) => self.cross_attention.attend_projected(y, kv, mask),
+                None => self.cross_attention.forward(y, graph.clone(), mask),
+            };
+            x + cross_gate * value
+        });
         let y = timing::measure("affine_norm", || affine_norm(x.clone(), ff_shift, ff_scale));
         timing::measure("feed_forward", || {
             x + ff_gate * self.feed_forward.forward(y, activation::gelu_approximate)
@@ -138,7 +105,7 @@ fn affine_norm(x: Tensor<3>, shift: Tensor<3>, scale: Tensor<3>) -> Tensor<3> {
 }
 
 struct BlockContext<'a> {
-    graph: Option<(&'a Tensor<3>, &'a AttentionMask)>,
+    graph: (&'a Tensor<3>, &'a AttentionMask),
     self_mask: &'a AttentionMask,
     condition: &'a Tensor<2>,
     rotary: Option<&'a Rotary>,
@@ -157,8 +124,8 @@ pub struct PreparedSampling {
     aligned: Tensor<3>,
     valid: Tensor<3>,
     self_mask: AttentionMask,
-    graph: Option<(Tensor<3>, AttentionMask)>,
-    block_kv: Vec<Option<CrossKv>>,
+    graph: (Tensor<3>, AttentionMask),
+    block_kv: Vec<CrossKv>,
 }
 
 pub struct DenoiserInput {
@@ -177,7 +144,6 @@ pub struct Denoiser {
     positional_convolution: Option<Convolution>,
     count_scale: Tensor<1>,
     blocks: Vec<Block>,
-    cross_attention: bool,
     width: usize,
     heads: usize,
     steps: usize,
@@ -233,12 +199,10 @@ impl Denoiser {
                         &format!("model.blocks.{i}"),
                         width,
                         heads,
-                        !config.paper_dit,
                         device,
                     )
                 })
                 .collect::<Result<_>>()?,
-            cross_attention: !config.paper_dit,
             width,
             heads,
             steps: diffusion_timesteps,
@@ -283,11 +247,11 @@ impl Denoiser {
         let aligned = align_content(
             graph.clone(), graph_valid.clone().float(), valid_float.clone(), positions.alignment.clone(),
         ).cast(dtype);
-        let graph = self.cross_attention.then(|| (graph.clone().cast(dtype), AttentionMask::new(graph_valid.clone(), dtype)));
-        let block_kv = graph.as_ref().map_or_else(Vec::new, |(values, _)| {
-            self.blocks.iter().map(|block| block.cross_attention.as_ref()
-                .map(|attention| attention.project_cross_context(values.clone()))).collect()
-        });
+        let values = graph.clone().cast(dtype);
+        let block_kv = self.blocks.iter()
+            .map(|block| block.cross_attention.project_cross_context(values.clone()))
+            .collect();
+        let graph = (values, AttentionMask::new(graph_valid.clone(), dtype));
         PreparedSampling {
             dtype, aligned, graph, block_kv,
             valid: valid_float.unsqueeze_dim::<3>(2).cast(dtype),
@@ -337,22 +301,23 @@ impl Denoiser {
         let owned_self_mask;
         let owned_graph;
         let (self_mask, graph, block_kv) = if let Some(cache) = prepared {
-            (&cache.self_mask, cache.graph.as_ref(), cache.block_kv.as_slice())
+            (&cache.self_mask, &cache.graph, cache.block_kv.as_slice())
         } else {
             owned_self_mask = AttentionMask::new(input.valid.clone(), dtype);
-            owned_graph = self.cross_attention.then(|| {
-                (input.graph.clone().cast(dtype), AttentionMask::new(input.graph_valid.clone(), dtype))
-            });
-            (&owned_self_mask, owned_graph.as_ref(), &[][..])
+            owned_graph = (
+                input.graph.clone().cast(dtype),
+                AttentionMask::new(input.graph_valid.clone(), dtype),
+            );
+            (&owned_self_mask, &owned_graph, &[][..])
         };
         let context = BlockContext {
-            graph: graph.map(|(graph, mask)| (graph, mask)),
+            graph: (&graph.0, &graph.1),
             self_mask,
             condition: &condition,
             rotary: positions.rope.as_ref(),
         };
         for (idx, block) in self.blocks.iter().enumerate() {
-            x = block.forward(x, &context, block_kv.get(idx).and_then(Option::as_ref));
+            x = block.forward(x, &context, block_kv.get(idx));
         }
         self.output.forward(fixed_norm(x)).cast(FloatDType::F32)
             * input.valid.clone().float().unsqueeze_dim::<3>(2)

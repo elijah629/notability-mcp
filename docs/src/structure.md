@@ -37,7 +37,6 @@ library/
     ├── parakeet/              # ASR and CTC Core ML models
     └── diffmath/
         ├── math.safetensors   # Deployable native inference bundle
-        ├── diffmath.toml
         ├── cubecl.toml
         ├── vocab.json
         ├── data/              # Original dataset archives

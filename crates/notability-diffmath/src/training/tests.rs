@@ -66,10 +66,14 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     cfg.dit.cache_latents = false;
     cfg.dit.prefetch_batches = 0;
     cfg.dit.sampling.every = 0;
-    cfg.data.archive = temp.path().join("ink.tgz");
-    cfg.data.database = temp.path().join("ink.sqlite");
+    cfg.data.dataset_dir = temp.path().join("data");
+    let folder = cfg.data.dataset_dir.join("mathwriting");
+    fs::create_dir_all(&folder)?;
+    cfg.data.max_points = 32;
+    cfg.data.max_tokens = 8;
+    cfg.data.point_spacing = 0.1;
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-        File::create(&cfg.data.archive)?,
+        File::create(folder.join("mathwriting-2024.tgz"))?,
         flate2::Compression::fast(),
     ));
     for (split, symbol) in [("train", "x"), ("valid", "y")] {
@@ -82,18 +86,10 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
         tar.append_data(&mut header, format!("{split}/ink.inkml"), xml.as_bytes())?;
     }
     tar.into_inner()?.finish()?;
-    let corpus = corpus::prepare(
-        &cfg.data.archive,
-        &cfg.data.database,
-        &cfg.data.prepare_splits,
-        None,
-        32,
-        8,
-        0.1,
-    )?;
+    cfg.data.database = corpus::prepare_selected(&cfg.data, &["mathwriting".into()])?;
+    let corpus = corpus::metadata(&cfg.data.database)?;
     let tokens = ["<pad>", "<unk>", "y", "x"].map(str::to_owned).to_vec();
     let model = ModelConfig {
-        paper_dit: true,
         width: 32,
         latent: 8,
         heads: 2,
@@ -196,7 +192,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
         })
         .unwrap_err()
         .to_string()
-        .contains("finetune_dit --resume")
+        .contains("checkpoint fine-tuning provenance")
     );
     Ok(())
 }
@@ -213,7 +209,6 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     };
     let tokens = ["<pad>", "<unk>", "x", "-", "2"].map(str::to_owned).to_vec();
     let model = ModelConfig {
-        paper_dit: true,
         width: 32,
         latent: 8,
         heads: 2,
@@ -377,6 +372,8 @@ fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<(
     assert_eq!(original_manifest.step, 1);
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["old".into(), "new".into()])?;
     cfg.adaptive_vae.training.steps = Some(2);
+    let error = train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("must reject before device"));
+    assert!(error.unwrap_err().to_string().contains("corpus changed"));
     // Independent migration must preserve every non-manifest tensor byte.
     migrate(&cfg, Stage::AdaptiveVae, &run, &["old".into(), "new".into()])?;
     let migrated = Archive::open(&run)?;
@@ -394,12 +391,6 @@ fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<(
     }
     // Repeating the command is idempotent.
     migrate(&cfg, Stage::AdaptiveVae, &run, &["new".into(), "old".into()])?;
-    // Restore the base for the existing legacy combined-migration regression.
-    fs::remove_file(run.join(LATEST))?;
-    fs::hard_link(run.join("before-data-migration-1-1.safetensors"), run.join(LATEST))?;
-    let error = train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("must reject before device"));
-    assert!(error.unwrap_err().to_string().contains("--migrate-data"));
-    cfg.data.migrate_data = true;
     train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| Ok(Gpu::test_cpu()))?;
     let after = Archive::open(&run)?;
     let after_tensors = after.tensors()?;
@@ -412,7 +403,6 @@ fn adaptive_vae_migration_preserves_step_and_checkpoint_vocabulary() -> Result<(
     assert_eq!(manifest.migrations[0].previous, original_manifest.corpus);
     assert_eq!(manifest.migrations[0].next, manifest.corpus);
     assert_eq!(fs::read(run.join("before-data-migration-1-1.safetensors"))?, before_bytes);
-    cfg.data.migrate_data = false;
     train_on(&cfg, Stage::AdaptiveVae, true, None, &mut log, |_| bail!("completed run should not request GPU"))?;
     Ok(())
 }

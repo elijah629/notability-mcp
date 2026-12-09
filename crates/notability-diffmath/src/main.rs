@@ -28,8 +28,6 @@ Usage: nix run .#notability-train -- [--config PATH] <action>
   datasets   List available dataset archives
   import --sets a,b   Import archives directly to binary SQLite (CPU only)
   status RUN Show saved step and checkpoint provenance (no GPU)
-  prepare    Build the MathWriting database
-  inspect    Show database statistics
   model vae <operation>        Train, resume, evaluate, or inspect the adaptive VAE
   model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
@@ -38,15 +36,14 @@ Usage: nix run .#notability-train -- [--config PATH] <action>
   vocab --sets a,b [--vocab PATH]     Export observed training tokens as a JSON array
   export-inference RUN  Package trained DiT and VAE weights
 
-Config selection: --config PATH, then DIFFMATH_CONFIG, then library/ml/diffmath/diffmath.toml.
-Relative paths are based at the training configuration directory.";
+Rust defaults are used unless --config PATH or DIFFMATH_CONFIG is supplied.
+Relative paths are based at library/ml/diffmath or the explicit config directory.";
 
 const MODEL_USAGE: &str = "\
-Usage: notability-train model vae <operation>
+Usage: notability-train model <vae|dit> <operation>
 
 Use model vae --help for training and evaluation.
 Existing DiT checkpoints support status and migrate.";
-
 
 const ADAPTIVE_USAGE: &str = "\
 Usage: notability-train model vae <operation>
@@ -55,8 +52,9 @@ Usage: notability-train model vae <operation>
   resume RUN [--steps N] [--cpu]
   evaluate CHECKPOINT [--split valid|test] [--max-batches N] [--cpu]
   status RUN
+  migrate RUN --sets NAME[,NAME...] [--vocab PATH]
 
-Steps are total optimizer updates. The default is 25000.";
+Steps are total optimizer updates. Training is uncapped by default.";
 
 enum AdaptiveOperation {
     Train { sets: Vec<String>, steps: Option<usize> },
@@ -101,8 +99,6 @@ enum Action {
     Status(PathBuf),
     ModelStatus(Stage, PathBuf),
     Migrate(Stage, PathBuf, Vec<String>, Option<PathBuf>),
-    Prepare,
-    Inspect,
     Adaptive(AdaptiveOperation, bool),
     SelectedCorpus(String, Vec<String>, Option<PathBuf>),
     ExportInference(PathBuf),
@@ -134,22 +130,11 @@ impl Action {
             "datasets" => Self::Datasets,
             "status" => Self::Status(args.next().context("status requires a run directory or checkpoint")?.into()),
             "import" | "prepare" | "inspect" | "inspect_json" | "vocab" => {
-                match args.next() {
-                    None => match name {
-                        "prepare" => Self::Prepare,
-                        "inspect" => Self::Inspect,
-                        _ => bail!("{name} requires --sets NAME[,NAME...]"),
-                    },
-                    Some(first) => {
-                        let (sets, vocab) = parse_corpus_flags(std::iter::once(first).chain(args))?;
-                        ensure!(name != "import" || vocab.is_none(), "import is unfiltered; use prepare or inspect with --vocab");
-                        return Ok(Self::SelectedCorpus(name.into(), sets, vocab));
-                    }
-                }
+                let (sets, vocab) = parse_corpus_flags(args)?;
+                ensure!(name != "import" || vocab.is_none(), "import is unfiltered; use prepare or inspect with --vocab");
+                return Ok(Self::SelectedCorpus(name.into(), sets, vocab));
             }
             "model" => return Self::parse_model(args),
-            "train" | "train_vae" => bail!("Use model vae train or model vae resume"),
-            "train_dit" | "finetune_dit" | "finetune-dit" | "evaluate" => bail!(training::DIT_PAUSED),
             "export-inference" => Self::ExportInference(
                 args.next().context("export-inference requires a run or checkpoint")?.into(),
             ),
@@ -169,7 +154,7 @@ impl Action {
         }
         let path = match operation {
             "train" => None,
-            "resume" | "evaluate" | "status" => {
+            "resume" | "evaluate" | "status" | "migrate" => {
                 ensure!(!rest.is_empty() && !rest[0].is_empty() && !rest[0].as_encoded_bytes().starts_with(b"--"),
                     "expected a run/checkpoint path");
                 Some(PathBuf::from(rest.remove(0)))
@@ -185,6 +170,10 @@ impl Action {
         if operation == "status" {
             ensure!(rest.len() == 0, "unexpected status argument");
             return Ok(Self::ModelStatus(Stage::AdaptiveVae, path.unwrap()));
+        }
+        if operation == "migrate" {
+            let (sets, vocab) = parse_corpus_flags(rest)?;
+            return Ok(Self::Migrate(Stage::AdaptiveVae, path.unwrap(), sets, vocab));
         }
         while let Some(arg) = rest.next() {
             let option = arg.to_str().context("option must be UTF-8")?;
@@ -225,7 +214,7 @@ impl Action {
 
     fn parse_model(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
         let stage = match args.next().as_deref().and_then(|s| s.to_str()) {
-            Some("vae" | "adaptive-vae") => return Self::parse_adaptive(args),
+            Some("vae") => return Self::parse_adaptive(args),
             Some("dit") => Stage::Dit,
             Some("--help" | "-h") => return Ok(Self::Help(MODEL_USAGE)),
             _ => bail!("{MODEL_USAGE}"),
@@ -280,21 +269,20 @@ fn run() -> Result<()> {
         _ => {}
     }
     let explicit_config = config_path.or_else(|| std::env::var_os("DIFFMATH_CONFIG").map(PathBuf::from));
-    let mut settings = if explicit_config.is_none() && matches!(action, Action::Adaptive(_, _) | Action::ModelStatus(Stage::AdaptiveVae, _)) {
+    let mut settings = if let Some(config_path) = explicit_config {
+        let config_path = config_path.canonicalize()
+            .with_context(|| format!("Open training config {}", config_path.display()))?;
+        let training_dir = config_path.parent().context("Training config needs a parent")?;
+        let settings = Config::read(&config_path)?;
+        std::env::set_current_dir(training_dir)?;
+        settings
+    } else {
         let training_dir = std::path::Path::new(config::TRAINING_DIR);
         if training_dir.is_dir() {
             std::env::set_current_dir(training_dir)?;
         }
         let mut settings = Config::default();
         settings.data.prepared_dir = Some("prepared".into());
-        settings
-    } else {
-        let config_path = explicit_config.unwrap_or_else(|| PathBuf::from(config::CONFIG_PATH));
-        let config_path = config_path.canonicalize()
-            .with_context(|| format!("Open training config {}", config_path.display()))?;
-        let training_dir = config_path.parent().context("Training config needs a parent")?;
-        let settings = Config::read(&config_path)?;
-        std::env::set_current_dir(training_dir)?;
         settings
     };
 
@@ -329,25 +317,6 @@ fn run() -> Result<()> {
                 names.sort();
                 for name in names { crate::term_out!("  {name}"); }
             } else { crate::term_out!("  none; place the native dataset archives under data/ first"); }
-        }
-        Action::Prepare => {
-            let data = &settings.data;
-            ensure!(data.vocab_file.is_none(), "vocabulary filtering requires prepare --sets NAME[,NAME...]");
-            data.validate_prepare()?;
-            let metadata = corpus::prepare(
-                &data.archive,
-                &data.database,
-                &data.prepare_splits,
-                data.prepare_limit_per_split,
-                data.max_points,
-                data.max_tokens,
-                data.point_spacing,
-            )?;
-            print_metadata(&metadata)?;
-        }
-        Action::Inspect => {
-            let meta = corpus::inspection_metadata(&settings.data.database)?;
-            for line in meta.detailed_report_lines() { crate::term_out!("{line}"); }
         }
         Action::Device => {
             let gpu = runtime::rocm(&settings.runtime)?;
@@ -432,21 +401,6 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn print_metadata(metadata: &corpus::Metadata) -> Result<()> {
-    let mut value = serde_json::to_value(metadata)?;
-    if let Some(frequencies) = value
-        .get_mut("frequencies")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        for counts in frequencies.values_mut() {
-            let count = counts.as_object().map_or(0, serde_json::Map::len);
-            *counts = serde_json::json!(count);
-        }
-    }
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
-}
-
 fn main() {
     if let Err(error) = run() {
         crate::term_err!("diffmath: {error:#}");
@@ -482,6 +436,7 @@ mod tests {
         assert!(parse(&["dit", "resume", "runs/dit-old"]).is_err());
         assert!(parse(&["vae", "fine_tune", "runs/vae-old"]).is_err());
         assert!(Action::parse("train_vae", std::iter::empty()).is_err());
+        assert!(parse(&["adaptive-vae", "train", "--sets", "mathwriting"]).is_err());
         Ok(())
     }
 
@@ -489,22 +444,22 @@ mod tests {
     fn adaptive_commands_allow_defaults_and_reject_weight_import() -> Result<()> {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(
-            parse(&["adaptive-vae", "train", "--sets=crohme23", "--steps", "4", "--cpu"])?,
+            parse(&["vae", "train", "--sets=crohme23", "--steps", "4", "--cpu"])?,
             Action::Adaptive(AdaptiveOperation::Train { steps: Some(4), .. }, true)
         ));
         assert!(matches!(
-            parse(&["adaptive-vae", "evaluate", "runs/adaptive-vae-test", "--split=test", "--max-batches=2"])?,
+            parse(&["vae", "evaluate", "runs/adaptive-vae-test", "--split=test", "--max-batches=2"])?,
             Action::Adaptive(AdaptiveOperation::Evaluate { max_batches: Some(2), .. }, false)
         ));
         assert!(matches!(parse(&["vae", "train", "--sets", "crohme23"])?,
             Action::Adaptive(AdaptiveOperation::Train { steps: None, .. }, false)));
         let mut training = Config::default().adaptive_vae.training;
-        assert_eq!(training.step_limit(Stage::AdaptiveVae), None);
+        assert_eq!(training.step_limit(), None);
         training.steps = Some(4);
-        assert_eq!(training.step_limit(Stage::AdaptiveVae), Some(4));
-        assert!(parse(&["adaptive-vae", "resume", "runs/adaptive-vae-test", "--steps", "0"]).is_err());
-        assert!(parse(&["adaptive-vae", "train", "--sets", "crohme23", "--steps", "4", "--vae-checkpoint", "old"]).is_err());
-        assert!(parse(&["adaptive-vae", "fine_tune", "old"]).is_err());
+        assert_eq!(training.step_limit(), Some(4));
+        assert!(parse(&["vae", "resume", "runs/adaptive-vae-test", "--steps", "0"]).is_err());
+        assert!(parse(&["vae", "train", "--sets", "crohme23", "--steps", "4", "--vae-checkpoint", "old"]).is_err());
+        assert!(parse(&["vae", "fine_tune", "old"]).is_err());
         Ok(())
     }
 

@@ -41,11 +41,6 @@ impl Gpu {
         }
     }
 
-    pub fn legacy_cache_description(&self, fast: bool) -> String {
-        let precision = if self.bf16 { "BF16 autocast" } else { "FP32" };
-        format!("{}:Cuda({}):{fast}", self.describe(precision), self.index)
-    }
-
     pub fn description(&self) -> String {
         let precision = if self.bf16 {
             "BF16 mixed precision"

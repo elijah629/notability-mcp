@@ -159,7 +159,6 @@ impl<'a> FrozenVae<'a> {
         archive: &'a SafeTensors<'a>,
         manifest: &Manifest,
         device: &Device,
-        statistics: Option<(&mut BatchSource, usize, f64)>,
     ) -> Result<Self> {
         let metadata = manifest
             .vae
@@ -170,8 +169,7 @@ impl<'a> FrozenVae<'a> {
             metadata.model.latent == manifest.model.latent,
             "VAE and DiT latent dimensions differ"
         );
-        let prefix = if statistics.is_some() { "model" } else { "vae" };
-        let weights = Parameters::new(Some(archive), prefix, device);
+        let weights = Parameters::new(Some(archive), "vae", device);
         let model = MathVae::load(
             &ModelWeights::new(&weights, false, false),
             &metadata.model,
@@ -179,14 +177,8 @@ impl<'a> FrozenVae<'a> {
             device,
         )?;
         let channels = metadata.model.latent as usize;
-        let (mean, std) = if let Some((source, limit, floor)) = statistics {
-            latent_stats(&model, source, channels, device, limit, floor)?
-        } else {
-            (
-                checkpoint::float(archive, "latent.mean", [channels], device)?,
-                checkpoint::float(archive, "latent.std", [channels], device)?,
-            )
-        };
+        let mean = checkpoint::float(archive, "latent.mean", [channels], device)?;
+        let std = checkpoint::float(archive, "latent.std", [channels], device)?;
         Ok(Self {
             model,
             weights,
@@ -219,33 +211,6 @@ impl<'a> FrozenVae<'a> {
     }
 }
 
-fn latent_stats(
-    model: &MathVae,
-    source: &mut BatchSource,
-    channels: usize,
-    device: &Device,
-    limit: usize,
-    floor: f64,
-) -> Result<(Tensor<1>, Tensor<1>)> {
-    let batches = source.batches().min(limit);
-    ensure!(batches > 0, "no batches available for latent statistics");
-    let mut total = Tensor::zeros([channels], device);
-    let mut square = Tensor::zeros([channels], device);
-    let mut count = Tensor::zeros([1], device);
-    for i in 0..batches {
-        let (ink, _, _) = source.batch(i * source.batches() / batches, device, false)?;
-        let (mean, _, valid) = model.encode(ink);
-        total = total + mean.clone().sum_dim(0).sum_dim(1).reshape([channels]);
-        square = square + mean.square().sum_dim(0).sum_dim(1).reshape([channels]);
-        count = count + valid.float().sum();
-    }
-    let mean = total / count.clone();
-    let std = (square / count - mean.clone().square())
-        .clamp_min(floor * floor)
-        .sqrt();
-    Ok((mean, std))
-}
-
 enum Net {
     Adaptive(Box<crate::model::adaptive::AdaptiveVae>),
     Dit(Box<MathDit>),
@@ -260,7 +225,7 @@ impl Net {
     fn load(weights: &ModelWeights<'_, '_>, manifest: &Manifest, device: &Device) -> Result<Self> {
         let (cfg, vocab) = (&manifest.model, manifest.tokens.len());
         Ok(match manifest.stage {
-            Stage::Vae => bail!("legacy VAE execution is retired"),
+            Stage::FixedRateVae => bail!("legacy VAE execution is retired"),
             Stage::AdaptiveVae => Self::Adaptive(Box::new(crate::model::adaptive::AdaptiveVae::load(weights, cfg, device)?)),
             Stage::Dit => Self::Dit(Box::new(MathDit::load(weights, cfg, vocab, device)?)),
         })
@@ -529,9 +494,7 @@ fn save(
 fn cache_keys(
     manifest: &Manifest,
     archive: &SafeTensors<'_>,
-    gpu: &Gpu,
     cfg: &Config,
-    resume: bool,
     frozen: &FrozenVae<'_>,
 ) -> Result<Vec<String>> {
     let mut digest = Sha256::new();
@@ -568,10 +531,6 @@ fn cache_keys(
     // Earlier versions hashed embedded normalization as named tensors.
     if archive.tensor("latent.mean").is_ok() {
         keys.push(hash_cache_tensors(current, archive, true, read_stats)?);
-    }
-    if resume {
-        digest.update(gpu.legacy_cache_description(cfg.runtime.fast_fp32_matmul));
-        keys.push(hash_cache_tensors(digest, archive, true, read_stats)?);
     }
     Ok(keys)
 }
@@ -679,7 +638,7 @@ fn log_aliases(meta: &corpus::Metadata, splits: &[String], tokens: &[String], lo
 /// is the only tensor changed; model weights and optimizer state remain byte-exact.
 pub fn migrate(cfg: &Config, stage: Stage, run: &Path, sets: &[String]) -> Result<()> {
     ensure!(run.is_dir(), "migration requires an existing run directory");
-    ensure!(stage != Stage::Vae, "legacy VAE migration is retired");
+    ensure!(stage != Stage::FixedRateVae, "legacy VAE migration is retired");
     ensure!(!sets.is_empty(), "migration requires --sets");
     let _lock = run_lock(run)?;
     let latest = run.join(LATEST);
@@ -815,10 +774,10 @@ fn train_on(
     let dit = &cfg.dit;
     let run = training.run(stage);
     let latest = run.join(LATEST);
-    let limit = training.step_limit(stage);
+    let limit = training.step_limit();
     let (accumulation_steps, depth) = match stage {
         Stage::Dit => (dit.accumulation_steps, dit.prefetch_batches),
-        Stage::Vae => unreachable!(),
+        Stage::FixedRateVae => unreachable!(),
         Stage::AdaptiveVae => (cfg.adaptive_vae.accumulation_steps, cfg.adaptive_vae.prefetch_batches),
     };
     ensure!(
@@ -872,7 +831,7 @@ fn train_on(
     if let Some(saved) = &saved {
         ensure!(
             saved.finetune.is_some() == finetune.is_some(),
-            "use finetune_dit --resume for a personal run and train_dit --resume for a base DiT run"
+            "checkpoint fine-tuning provenance does not match the requested run"
         );
     }
     let base_path = finetune
@@ -917,7 +876,7 @@ fn train_on(
                 for (symbol, count) in &unknown { log.line(format_args!("    {symbol:?}: {count}"))?; }
             }
         }
-        if stage == Stage::Dit && (finetune.is_some() || data.migrate_data) {
+        if stage == Stage::Dit && finetune.is_some() {
             ensure!(unknown.is_empty(), "DiT cannot learn new symbol IDs without changing checkpoint shapes; start a fresh DiT to expand vocabulary");
         } else if !unknown.is_empty() {
             log.line(format_args!("WARNING: new symbols map to <unk>; trajectories are retained, not discarded. Checkpoint vocabulary and tensor shapes are unchanged."))?;
@@ -985,7 +944,6 @@ fn train_on(
         accumulation_steps,
         migrations: Vec::new(),
     };
-    let mut migration_pending = false;
     if let Some(saved) = saved {
         if stage == Stage::AdaptiveVae {
             ensure!(
@@ -993,34 +951,20 @@ fn train_on(
                 "this checkpoint predates the timed compression format; start a fresh adaptive VAE run"
             );
         }
-        let changed = saved.corpus != manifest.corpus;
-        ensure!(!changed || data.migrate_data, "corpus changed; use model <vae|dit> migrate RUN --sets NAME[,NAME...] (legacy --migrate-data is also supported)");
-        ensure!(!data.migrate_data || changed || saved.selection == manifest.selection, "data selection changed without a new corpus");
+        ensure!(
+            saved.corpus == manifest.corpus,
+            "corpus changed; use model <vae|dit> migrate RUN --sets NAME[,NAME...]"
+        );
         ensure!(saved.max_points == manifest.max_points && saved.max_tokens == manifest.max_tokens, "checkpoint point/token limits changed");
-        let same_selection = saved.selection == manifest.selection;
-        let compatible_selection = saved.selection.seed == manifest.selection.seed
-            && saved.selection.fraction == manifest.selection.fraction
-            && saved.selection.max_examples == manifest.selection.max_examples;
-        manifest.migrations = saved.migrations.clone();
-        if changed {
-            ensure!(saved.finetune.is_none(), "dataset migration is only allowed for base runs; create a new fine-tune branch instead");
-            ensure!(compatible_selection, "migration requires the original seed, fraction, and example limit");
-            manifest.migrations.push(CorpusMigration {
-                step: saved.step, previous: saved.corpus.clone(), next: manifest.corpus.clone(), datasets: corpus.archive.clone(),
-            });
-            migration_pending = true;
-            log.line(format_args!("DATA MIGRATION at step {}: {} -> {} ({})", saved.step, saved.corpus, manifest.corpus, corpus.archive))?;
-            log.line(format_args!("Preserving model weights, optimizer tensors, token IDs, step counter and LR schedule; batches will be drawn from the new corpus."))?;
-        }
+        manifest.migrations = saved.migrations;
         if let Some(vae) = saved.vae {
             manifest.model.latent = vae.model.latent;
             manifest.vae = Some(vae);
         }
         ensure!(
             saved.stage == stage
-                && (!changed || data.migrate_data)
                 && saved.tokens == manifest.tokens
-                && (same_selection || (changed && compatible_selection))
+                && saved.selection == manifest.selection
                 && saved.model == manifest.model
                 && saved.batch_size == manifest.batch_size
                 && saved.accumulation_steps == accumulation_steps
@@ -1047,49 +991,13 @@ fn train_on(
         limit.map_or_else(|| "unlimited".into(), |n| n.to_string()),
         limit.map_or_else(|| "unlimited".into(), |n| n.saturating_sub(manifest.step).to_string())))?;
     if limit.is_some_and(|limit| manifest.step >= limit) {
-        ensure!(!migration_pending, "migration requires a target above the saved step");
         return log.line(format_args!("Run already reached step {}.", manifest.step));
     }
-    if migration_pending {
-        // latest is replaced atomically when training saves. Keep the previous checkpoint
-        // reachable, even if the new dataset causes a regression.
-        let backup = run.join(format!("before-data-migration-{}-{}.safetensors", manifest.step, manifest.migrations.len()));
-        match fs::hard_link(&latest, &backup) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Repeated attempt after an interrupted migration: verify identical data.
-                ensure!(fs::read(&latest)? == fs::read(&backup)?, "migration backup exists with different contents");
-            }
-            Err(error) => return Err(error).context("preserve pre-migration checkpoint"),
-        }
-        log.line(format_args!("Original checkpoint preserved: {}", backup.display()))?;
-    }
-    let pretrained = if stage == Stage::Dit && previous.is_none() && base.is_none() {
-        let path = dit
-            .vae_checkpoint
-            .as_deref()
-            .context("missing frozen VAE checkpoint")?;
-        let archive = Archive::open(path)?;
-        let vae = decode(&archive.tensors()?)?;
-        ensure!(
-            vae.stage == Stage::Vae && vae.step > 0,
-            "dit.vae_checkpoint must be a trained VAE"
-        );
-        manifest.model.latent = vae.model.latent;
-        log.line(format_args!(
-            "Using VAE {} ({} latent channels)",
-            path.display(),
-            vae.model.latent
-        ))?;
-        manifest.vae = Some(VaeMetadata {
-            model: vae.model,
-            tokens: vae.tokens,
-        });
-        Some(archive)
+    let frozen_archive = if stage == Stage::Dit {
+        Some(previous.as_ref().or(base.as_ref()).context("DiT requires a checkpoint with an embedded VAE")?)
     } else {
         None
     };
-    let pretrained = pretrained.as_ref().map(Archive::tensors).transpose()?;
     let make_source = || {
         BatchSource::new(
             &data.database,
@@ -1135,7 +1043,7 @@ fn train_on(
         training.log_every, training.save_every, training.validate_every, training.profile_every, training.profile_detail_every))?;
     let mut runtime_config = cfg.runtime.clone();
     runtime_config.precision = match stage {
-        Stage::Vae => unreachable!(),
+        Stage::FixedRateVae => unreachable!(),
         Stage::AdaptiveVae => cfg.adaptive_vae.training_precision,
         Stage::Dit => runtime_config.precision,
     };
@@ -1155,24 +1063,9 @@ fn train_on(
         manifest.dit_adamw,
         previous.as_ref(),
     )?;
-    let frozen_archive = if stage == Stage::Dit {
-        previous.as_ref().or(base.as_ref()).or(pretrained.as_ref())
-    } else {
-        None
-    };
-    let frozen = if let Some(archive) = frozen_archive {
-        let stats = pretrained
-            .as_ref()
-            .map(|_| (&mut source, dit.latent_stats_batches, dit.latent_std_floor));
-        if stats.is_some() {
-            log.line(format_args!(
-                "Measuring latent normalization on selected training data."
-            ))?;
-        }
-        Some(FrozenVae::load(archive, &manifest, &device, stats)?)
-    } else {
-        None
-    };
+    let frozen = frozen_archive
+        .map(|archive| FrozenVae::load(archive, &manifest, &device))
+        .transpose()?;
     log.line(format_args!(
         "{}  {}  {} expressions  batch {} × {}  step {}  {}",
         stage.name(),
@@ -1195,7 +1088,7 @@ fn train_on(
     if dit.cache_latents
         && let (Some(frozen), Some(archive)) = (&frozen, frozen_archive)
     {
-        let keys = cache_keys(&manifest, archive, &gpu, cfg, resume, frozen)?;
+        let keys = cache_keys(&manifest, archive, cfg, frozen)?;
         let channels = manifest.model.latent as usize;
         let mut prepare = |source: &mut BatchSource| -> Result<LatentCache> {
             let key = keys

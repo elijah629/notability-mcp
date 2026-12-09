@@ -1,5 +1,3 @@
-mod paper;
-
 use anyhow::Result;
 use burn::{
     nn,
@@ -53,12 +51,10 @@ impl Stage {
 pub struct MathVae {
     input: Linear,
     encoder: Vec<Stage>,
-    encoder_projection: Option<Linear>,
     posterior: Linear,
     decode_input: Linear,
     decoder: Vec<Stage>,
     trajectory: Linear,
-    paper_decoder: Option<paper::PaperDecoder>,
 }
 
 impl MathVae {
@@ -70,44 +66,25 @@ impl MathVae {
     ) -> Result<Self> {
         let w = cfg.width as usize;
         let z = cfg.latent as usize;
-        let first_width = if cfg.paper_vae { w / 2 } else { w };
         Ok(Self {
-            input: Linear::load(p, "input", 4, first_width, true, device)?,
+            input: Linear::load(p, "input", 4, w, true, device)?,
             encoder: vec![
-                Stage::load(p, "encoder.0", first_width, false, device)?,
+                Stage::load(p, "encoder.0", w, false, device)?,
                 Stage::load(p, "encoder.1", w, false, device)?,
             ],
-            encoder_projection: cfg
-                .paper_vae
-                .then(|| Linear::load(p, "encoder_projection", first_width, w, true, device))
-                .transpose()?,
             posterior: Linear::load(p, "posterior", w, z * 2, true, device)?,
             decode_input: Linear::load(p, "decode_input", z, w, true, device)?,
             decoder: (0..2)
                 .map(|i| Stage::load(p, &format!("decoder.{i}"), w, true, device))
                 .collect::<Result<Vec<_>>>()?,
-            trajectory: Linear::load(
-                p,
-                "trajectory",
-                w,
-                if cfg.paper_vae { paper::OUTPUTS } else { 3 },
-                true,
-                device,
-            )?,
-            paper_decoder: cfg
-                .paper_vae
-                .then(|| paper::PaperDecoder::load(p, cfg, device))
-                .transpose()?,
+            trajectory: Linear::load(p, "trajectory", w, 3, true, device)?,
         })
     }
 
     pub fn encode(&self, ink: Tensor<3>) -> (Tensor<3>, Tensor<3>, Tensor<2, Bool>) {
         let mut valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
         let mut x = mask(self.input.forward(ink), &valid);
-        for (index, stage) in self.encoder.iter().enumerate() {
-            if let (1, Some(project)) = (index, &self.encoder_projection) {
-                x = mask(project.forward(x), &valid);
-            }
+        for stage in &self.encoder {
             let [b, l] = valid.dims();
             valid = valid.reshape([b, l / 2, 2]).any_dim(2).squeeze_dim(2);
             x = stage.forward(x, &valid);
@@ -123,16 +100,7 @@ impl MathVae {
         (mean, logvar, valid)
     }
 
-    pub fn decode(&self, latent: Tensor<3>, valid: Tensor<2, Bool>) -> Tensor<3> {
-        let output = self.decode_parameters(latent, valid);
-        if self.paper_decoder.is_some() {
-            paper::render(output)
-        } else {
-            output
-        }
-    }
-
-    fn decode_parameters(&self, latent: Tensor<3>, mut valid: Tensor<2, Bool>) -> Tensor<3> {
+    pub fn decode(&self, latent: Tensor<3>, mut valid: Tensor<2, Bool>) -> Tensor<3> {
         let mut x = mask(self.decode_input.forward(latent), &valid);
         for stage in &self.decoder {
             let [batch, length] = valid.dims();
@@ -141,9 +109,6 @@ impl MathVae {
                 .expand([batch, length, 2])
                 .reshape([batch, length * 2]);
             x = stage.forward(x, &valid);
-        }
-        if let Some(heads) = &self.paper_decoder {
-            x = heads.trajectory(x, &valid);
         }
         self.trajectory.forward(x).cast(FloatDType::F32)
     }

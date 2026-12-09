@@ -13,12 +13,12 @@ use crate::{
 };
 
 pub const TRAINING_DIR: &str = "library/ml/diffmath";
-pub const CONFIG_PATH: &str = "library/ml/diffmath/diffmath.toml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
-    Vae,
+    #[serde(rename = "vae")]
+    FixedRateVae,
     AdaptiveVae,
     Dit,
 }
@@ -26,7 +26,7 @@ pub enum Stage {
 impl Stage {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Vae => "vae",
+            Self::FixedRateVae => "vae",
             Self::AdaptiveVae => "adaptive-vae",
             Self::Dit => "dit",
         }
@@ -49,8 +49,6 @@ pub struct Runtime {
     pub vram_limit_gib: Option<u32>,
     pub require_hard_vram_limit: bool,
     pub precision: Precision,
-    pub fast_fp32_matmul: bool,
-    pub memory_efficient_attention: bool,
 }
 
 impl Default for Runtime {
@@ -60,8 +58,6 @@ impl Default for Runtime {
             vram_limit_gib: None,
             require_hard_vram_limit: false,
             precision: Precision::Auto,
-            fast_fp32_matmul: true,
-            memory_efficient_attention: false,
         }
     }
 }
@@ -73,14 +69,10 @@ pub struct Config {
     pub runtime: Runtime,
     #[serde(default)]
     pub data: Data,
-    #[serde(default, rename = "vae")]
-    _retired_vae: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub adaptive_vae: AdaptiveVae,
     #[serde(default)]
     pub dit: Dit,
-    #[serde(default, rename = "finetune")]
-    _retired_finetune: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub evaluation: Evaluation,
     #[serde(default)]
@@ -108,7 +100,7 @@ impl Config {
 
     pub fn stage(&self, stage: Stage) -> &Training {
         match stage {
-            Stage::Vae => unreachable!("legacy VAE cannot train"),
+            Stage::FixedRateVae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => &self.adaptive_vae.training,
             Stage::Dit => &self.dit.training,
         }
@@ -116,7 +108,7 @@ impl Config {
 
     pub fn model(&self, stage: Stage) -> ModelConfig {
         match stage {
-            Stage::Vae => unreachable!("legacy VAE cannot train"),
+            Stage::FixedRateVae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => ModelConfig {
                 width: 128, latent: 192, heads: 4, layers: 3,
                 adaptive: Some(self.adaptive_vae.routing.clone()),
@@ -128,7 +120,7 @@ impl Config {
 
     pub fn optimizer(&self, stage: Stage) -> &OptimizerConfig {
         match stage {
-            Stage::Vae => unreachable!("legacy VAE cannot train"),
+            Stage::FixedRateVae => unreachable!("legacy VAE cannot train"),
             Stage::AdaptiveVae => &self.adaptive_vae.optimizer,
             Stage::Dit => &self.dit.optimizer,
         }
@@ -225,14 +217,11 @@ impl Finetune {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Data {
-    pub archive: PathBuf,
     pub database: PathBuf,
     pub dataset_dir: PathBuf,
     /// Optional separate root for processed dataset databases and unions.
     pub prepared_dir: Option<PathBuf>,
     pub vocab_file: Option<PathBuf>,
-    #[serde(skip)]
-    pub migrate_data: bool,
     pub prepare_splits: Vec<String>,
     pub prepare_limit_per_split: Option<usize>,
     pub train_splits: Vec<String>,
@@ -246,12 +235,10 @@ pub struct Data {
 impl Default for Data {
     fn default() -> Self {
         Self {
-            archive: "data/mathwriting/mathwriting-2024.tgz".into(),
             database: "data/mathwriting/mathwriting.sqlite".into(),
             dataset_dir: "data".into(),
             prepared_dir: None,
             vocab_file: None,
-            migrate_data: false,
             prepare_splits: ["train", "valid", "test"].map(str::to_owned).to_vec(),
             prepare_limit_per_split: None,
             train_splits: vec!["train".into()],
@@ -323,15 +310,12 @@ pub struct Dit {
     pub sampling: DitSampling,
     pub model: ModelConfig,
     pub optimizer: OptimizerConfig,
-    pub vae_checkpoint: Option<PathBuf>,
     pub accumulation_steps: usize,
     pub microbatch_pack: usize,
     pub hip_graph: bool,
     pub cache_latents: bool,
     pub prefetch_batches: usize,
     pub pin_prefetched_batches: bool,
-    pub latent_stats_batches: usize,
-    pub latent_std_floor: f64,
 }
 
 impl Default for Dit {
@@ -341,15 +325,12 @@ impl Default for Dit {
             sampling: DitSampling::default(),
             model: ModelConfig::default(),
             optimizer: OptimizerConfig::default(),
-            vae_checkpoint: None,
             accumulation_steps: 1,
             microbatch_pack: 1,
             hip_graph: false,
             cache_latents: false,
             prefetch_batches: 2,
             pin_prefetched_batches: false,
-            latent_stats_batches: 64,
-            latent_std_floor: 0.05,
         }
     }
 }
@@ -380,14 +361,6 @@ impl Dit {
                     .checked_mul(self.accumulation_steps)
                     .is_some(),
             "dit.accumulation_steps must be positive and fit with dit.training.batch_size"
-        );
-        ensure!(
-            self.latent_stats_batches > 0,
-            "dit.latent_stats_batches must be positive"
-        );
-        ensure!(
-            self.latent_std_floor.is_finite() && self.latent_std_floor > 0.0,
-            "dit.latent_std_floor must be finite and positive"
         );
         self.sampling.validate()?;
         Ok(())
@@ -480,7 +453,7 @@ impl Default for Training {
 impl Training {
     pub fn run(&self, stage: Stage) -> &Path {
         self.run.as_deref().unwrap_or_else(|| match stage {
-            Stage::Vae => Path::new("runs/vae-default"),
+            Stage::FixedRateVae => unreachable!("fixed-rate VAE cannot train"),
             Stage::AdaptiveVae => Path::new("runs/adaptive-vae-default"),
             Stage::Dit => Path::new("runs/dit-default"),
         })
@@ -504,12 +477,8 @@ impl Training {
         Ok(())
     }
 
-    pub fn step_limit(&self, stage: Stage) -> Option<usize> {
-        let limit = self.steps.unwrap_or(match stage {
-            Stage::Vae => 25_000,
-            Stage::AdaptiveVae | Stage::Dit => 0,
-        });
-        (limit != 0).then_some(limit)
+    pub fn step_limit(&self) -> Option<usize> {
+        self.steps.filter(|&limit| limit != 0)
     }
 
     pub fn validate(&self) -> Result<()> {

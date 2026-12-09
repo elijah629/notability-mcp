@@ -182,7 +182,7 @@ impl MathDit {
         vocabulary: usize,
         device: &Device,
     ) -> Result<Self> {
-        let graph_width = if config.paper_dit { 512 } else { config.width as usize };
+        let graph_width = config.width as usize;
         Ok(Self {
             denoiser: Denoiser::load(archive, config, graph_width, device)?,
             graph: GraphEncoder::load(archive, config, graph_width, vocabulary, device)?,
