@@ -265,6 +265,7 @@ impl Net {
         frozen: Option<&FrozenVae<'_>>,
         step: usize,
         train: bool,
+        device_packing: bool,
         device: &Device,
         tables: &mut TableCache,
     ) -> Result<(Loss, usize)> {
@@ -272,7 +273,12 @@ impl Net {
             Self::Adaptive(net) => {
                 let Batch::Strokes(ink) = batch else { unreachable!() };
                 let rows = ink.dims()[0];
-                return Ok((net.loss(ink, train, step)?, rows));
+                let loss = if train && device_packing {
+                    net.loss_with_device_packing(ink, step)?
+                } else {
+                    net.loss(ink, train, step)?
+                };
+                return Ok((loss, rows));
             }
             Self::Dit(net) => net,
         };
@@ -613,6 +619,7 @@ fn validation(
             batch,
             frozen,
             step,
+            false,
             false,
             device,
             &mut tables,
@@ -1174,6 +1181,9 @@ fn train_on(
     let mut tables = TableCache::default();
     let mut graph = PackedReplay::default();
     log.line(format_args!("Training execution: microbatch pack {pack}, HIP graph enabled {hip_graph}"))?;
+    if stage == Stage::AdaptiveVae && cfg.adaptive_vae.device_packing {
+        log.line(format_args!("VAE routing: device packing"))?;
+    }
     log.line(format_args!("=== TRAINING | periodic metrics only ==="))?;
     let mut start = Instant::now();
     let mut examples = 0;
@@ -1244,6 +1254,7 @@ fn train_on(
                     frozen.as_ref(),
                     step,
                     true,
+                    cfg.adaptive_vae.device_packing,
                     &device,
                     &mut tables,
                 )?;

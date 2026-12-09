@@ -48,8 +48,8 @@ Existing DiT checkpoints support status and migrate.";
 const ADAPTIVE_USAGE: &str = "\
 Usage: notability-train model vae <operation>
 
-  train --sets NAME[,NAME...] [--batch-size N] [--steps N] [--cpu]
-  resume RUN [--steps N] [--cpu]
+  train --sets NAME[,NAME...] [--batch-size N] [--steps N] [--device-packing] [--cpu]
+  resume RUN [--steps N] [--device-packing] [--cpu]
   evaluate CHECKPOINT [--split valid|test] [--max-batches N] [--cpu]
   status RUN
   migrate RUN --sets NAME[,NAME...] [--vocab PATH]
@@ -99,7 +99,7 @@ enum Action {
     Status(PathBuf),
     ModelStatus(Stage, PathBuf),
     Migrate(Stage, PathBuf, Vec<String>, Option<PathBuf>),
-    Adaptive(AdaptiveOperation, bool),
+    Adaptive(AdaptiveOperation, bool, bool),
     SelectedCorpus(String, Vec<String>, Option<PathBuf>),
     ExportInference(PathBuf),
     Help(&'static str),
@@ -165,6 +165,7 @@ impl Action {
         let mut sets = None;
         let mut steps = None;
         let mut batch_size = None;
+        let mut device_packing = false;
         let mut split = None;
         let mut max_batches = None;
         let mut rest = rest.into_iter();
@@ -181,6 +182,11 @@ impl Action {
             if option == "--cpu" {
                 ensure!(!cpu, "repeated --cpu");
                 cpu = true;
+                continue;
+            }
+            if option == "--device-packing" {
+                ensure!(operation != "evaluate" && !device_packing, "unexpected or repeated --device-packing");
+                device_packing = true;
                 continue;
             }
             let (flag, inline) = option.split_once('=').map_or((option, None), |(flag, value)| (flag, Some(value)));
@@ -215,7 +221,7 @@ impl Action {
             "evaluate" => AdaptiveOperation::Evaluate { checkpoint: path.unwrap(), split, max_batches },
             _ => unreachable!(),
         };
-        Ok(Self::Adaptive(request, cpu))
+        Ok(Self::Adaptive(request, cpu, device_packing))
     }
 
     fn parse_model(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
@@ -343,8 +349,9 @@ fn run() -> Result<()> {
                 _ => unreachable!(),
             }
         }
-        Action::Adaptive(request, cpu) => {
+        Action::Adaptive(request, cpu, device_packing) => {
             let stage = Stage::AdaptiveVae;
+            settings.adaptive_vae.device_packing = device_packing;
             match request {
                 AdaptiveOperation::Train { sets, steps, batch_size } => {
                     settings.data.validate_prepare()?;
@@ -426,15 +433,15 @@ mod tests {
     fn adaptive_commands_allow_defaults_and_reject_weight_import() -> Result<()> {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(
-            parse(&["vae", "train", "--sets=crohme23", "--steps", "4", "--batch-size", "8", "--cpu"])?,
-            Action::Adaptive(AdaptiveOperation::Train { steps: Some(4), batch_size: Some(8), .. }, true)
+            parse(&["vae", "train", "--sets=crohme23", "--steps", "4", "--batch-size", "8", "--device-packing", "--cpu"])?,
+            Action::Adaptive(AdaptiveOperation::Train { steps: Some(4), batch_size: Some(8), .. }, true, true)
         ));
         assert!(matches!(
             parse(&["vae", "evaluate", "runs/adaptive-vae-test", "--split=test", "--max-batches=2"])?,
-            Action::Adaptive(AdaptiveOperation::Evaluate { max_batches: Some(2), .. }, false)
+            Action::Adaptive(AdaptiveOperation::Evaluate { max_batches: Some(2), .. }, false, false)
         ));
         assert!(matches!(parse(&["vae", "train", "--sets", "crohme23"])?,
-            Action::Adaptive(AdaptiveOperation::Train { steps: None, .. }, false)));
+            Action::Adaptive(AdaptiveOperation::Train { steps: None, .. }, false, false)));
         let mut training = Config::default().adaptive_vae.training;
         assert_eq!(training.step_limit(), None);
         training.steps = Some(4);

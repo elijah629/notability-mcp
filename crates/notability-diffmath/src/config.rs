@@ -97,6 +97,7 @@ impl Config {
 
 #[derive(Debug)]
 pub struct AdaptiveVae {
+    pub device_packing: bool,
     pub routing: crate::model::adaptive::Routing,
     pub training: Training,
     pub optimizer: OptimizerConfig,
@@ -108,6 +109,7 @@ pub struct AdaptiveVae {
 impl Default for AdaptiveVae {
     fn default() -> Self {
         Self {
+            device_packing: false,
             routing: Default::default(),
             training: Training { batch_size: 4, ..Default::default() },
             optimizer: Default::default(),
