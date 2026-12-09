@@ -506,8 +506,8 @@ impl Training {
 
     pub fn step_limit(&self, stage: Stage) -> Option<usize> {
         let limit = self.steps.unwrap_or(match stage {
-            Stage::Vae | Stage::AdaptiveVae => 25_000,
-            Stage::Dit => 0,
+            Stage::Vae => 25_000,
+            Stage::AdaptiveVae | Stage::Dit => 0,
         });
         (limit != 0).then_some(limit)
     }

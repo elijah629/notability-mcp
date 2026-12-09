@@ -498,6 +498,10 @@ mod tests {
         ));
         assert!(matches!(parse(&["vae", "train", "--sets", "crohme23"])?,
             Action::Adaptive(AdaptiveOperation::Train { steps: None, .. }, false)));
+        let mut training = Config::default().adaptive_vae.training;
+        assert_eq!(training.step_limit(Stage::AdaptiveVae), None);
+        training.steps = Some(4);
+        assert_eq!(training.step_limit(Stage::AdaptiveVae), Some(4));
         assert!(parse(&["adaptive-vae", "resume", "runs/adaptive-vae-test", "--steps", "0"]).is_err());
         assert!(parse(&["adaptive-vae", "train", "--sets", "crohme23", "--steps", "4", "--vae-checkpoint", "old"]).is_err());
         assert!(parse(&["adaptive-vae", "fine_tune", "old"]).is_err());

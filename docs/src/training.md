@@ -12,7 +12,7 @@ nix run .#notability-train -- model vae resume runs/YOUR-ADAPTIVE-VAE-RUN
 nix run .#notability-train -- model vae evaluate runs/YOUR-ADAPTIVE-VAE-RUN --split test
 ```
 
-The default target is 25,000 optimizer updates. Pass `--steps N` to set the total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations. An explicit `--config PATH` is available for settings overrides, with paths relative to that file.
+Training runs until stopped by default. Press Ctrl+C once to stop after the current update and save the checkpoint. Pass `--steps N` to set a total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations. An explicit `--config PATH` is available for settings overrides, with paths relative to that file.
 
 The router trains against a default budget of 16 latent tokens per 100 input points across a batch. Each expression gets its own count and segment boundaries from learned scores, with a minimum of one token. The packed record includes two bytes per token for its duration in points, which the decoder uses to place the token along the trajectory. Evaluation reports packed bytes and compares held-out token counts on inputs with exactly the same point count and different pen-lift counts or amounts of turning. Earlier adaptive checkpoints still support evaluation. Start a fresh run to train with timed compression.
 
