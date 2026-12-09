@@ -24,6 +24,8 @@ pub struct Routing {
     // Absent in the original threshold-routed checkpoints.
     #[serde(default)]
     pub target_rate: Option<f64>,
+    #[serde(default)]
+    pub timed_segments: bool,
 }
 
 impl Default for Routing {
@@ -33,6 +35,7 @@ impl Default for Routing {
             rate_weight: 0.05,
             threshold: 0.5,
             target_rate: Some(0.16),
+            timed_segments: true,
         }
     }
 }
@@ -62,6 +65,7 @@ const RATE_OVERSHOOT_WEIGHT: f64 = 4.;
 struct Layout {
     points: Vec<usize>,
     counts: Vec<usize>,
+    durations: Vec<usize>,
 }
 
 impl Layout {
@@ -92,6 +96,7 @@ impl Partition {
             layout: Layout {
                 points: points.to_vec(),
                 counts: Vec::new(),
+                durations: Vec::new(),
             },
             starts: Vec::new(),
             ends: Vec::new(),
@@ -114,6 +119,7 @@ impl Partition {
                     partition.starts.push((offset + start) as i64);
                     partition.ends.push((offset + end - 1) as i64);
                     partition.sizes.push((end - start) as f32);
+                    partition.layout.durations.push(end - start);
                     partition
                         .samples
                         .extend((offset + start..offset + end).map(|i| i as i64));
@@ -204,10 +210,11 @@ impl Partition {
 struct Record {
     points: usize,
     values: Vec<f32>,
+    durations: Vec<usize>,
 }
 
 impl Record {
-    fn encode(points: usize, values: &[f32]) -> Result<Vec<u8>> {
+    fn encode(points: usize, values: &[f32], durations: &[usize]) -> Result<Vec<u8>> {
         ensure!(
             values.len().is_multiple_of(CHANNELS),
             "incomplete latent token"
@@ -217,13 +224,17 @@ impl Record {
             count > 0 && count <= points && points <= u16::MAX as usize,
             "invalid ink counts"
         );
-        let mut bytes = Vec::with_capacity(4 + values.len() * 2);
+        Self::validate_durations(durations, count, points)?;
+        let mut bytes = Vec::with_capacity(4 + values.len() * 2 + durations.len() * 2);
         bytes.extend((count as u16).to_le_bytes());
         bytes.extend((points as u16).to_le_bytes());
         for &value in values {
             let value = f16::from_f32(value);
             ensure!(value.is_finite(), "nonfinite latent value");
             bytes.extend(value.to_bits().to_le_bytes());
+        }
+        for &duration in durations {
+            bytes.extend((duration as u16).to_le_bytes());
         }
         Ok(bytes)
     }
@@ -232,11 +243,14 @@ impl Record {
         ensure!(bytes.len() >= 4, "missing ink record header");
         let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
         let points = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        let latent_end = 4 + count * CHANNELS * 2;
         ensure!(
-            count > 0 && count <= points && bytes.len() == 4 + count * CHANNELS * 2,
+            count > 0
+                && count <= points
+                && (bytes.len() == latent_end || bytes.len() == latent_end + count * 2),
             "invalid ink record size"
         );
-        let values: Vec<_> = bytes[4..]
+        let values: Vec<_> = bytes[4..latent_end]
             .chunks_exact(2)
             .map(|pair| f16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32())
             .collect();
@@ -244,7 +258,29 @@ impl Record {
             values.iter().all(|value| value.is_finite()),
             "nonfinite latent value"
         );
-        Ok(Self { points, values })
+        let durations = bytes[latent_end..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]) as usize)
+            .collect::<Vec<_>>();
+        Self::validate_durations(&durations, count, points)?;
+        Ok(Self {
+            points,
+            values,
+            durations,
+        })
+    }
+
+    fn validate_durations(durations: &[usize], count: usize, points: usize) -> Result<()> {
+        ensure!(
+            durations.is_empty()
+                || (durations.len() == count
+                    && durations
+                        .iter()
+                        .all(|&duration| duration > 0 && duration <= points)
+                    && durations.iter().sum::<usize>() == points),
+            "invalid ink segment durations"
+        );
+        Ok(())
     }
 }
 
@@ -364,18 +400,43 @@ impl AdaptiveVae {
             )
             .reshape([batch, token_width, CHANNELS]);
         let width = self.config.width as usize;
-        let memory = self.memory.forward(memory).cast(FloatDType::F32)
-            + positions(&layout.counts, token_width, width, &device);
+        let projected = self.memory.forward(memory).cast(FloatDType::F32);
+        let local_memory = self.routing.timed_segments.then(|| {
+            let mut indices = vec![0_i64; batch * point_width];
+            let mut phases = vec![0_f32; batch * point_width];
+            let mut durations = layout.durations.iter().copied();
+            for (row, &count) in layout.counts.iter().enumerate() {
+                let mut point = row * point_width;
+                for (token, duration) in durations.by_ref().take(count).enumerate() {
+                    indices[point..point + duration].fill((row * token_width + token) as i64);
+                    let scale = 8. / duration.saturating_sub(1).max(1) as f32;
+                    for (offset, phase) in phases[point..point + duration].iter_mut().enumerate() {
+                        *phase = offset as f32 * scale;
+                    }
+                    point += duration;
+                }
+            }
+            let within_segment =
+                Tensor::<1>::from_data(phases.as_slice(), &device).reshape([batch, point_width]);
+            projected
+                .clone()
+                .reshape([batch * token_width, width])
+                .select(0, Tensor::from_data(indices.as_slice(), &device))
+                .reshape([batch, point_width, width])
+                + position_encoding(within_segment, width, &device)
+        });
+        let memory = projected + positions(&layout.counts, token_width, width, &device);
         let queries = positions(&layout.points, point_width, width, &device);
         let attention_mask = AttentionMask::new(token_valid, self.memory.dtype());
-        let hidden = mask(
-            queries.clone()
-                + self
-                    .cross
-                    .forward(queries, memory, &attention_mask)
-                    .cast(FloatDType::F32),
-            &point_valid,
-        );
+        let mut hidden = queries.clone()
+            + self
+                .cross
+                .forward(queries, memory, &attention_mask)
+                .cast(FloatDType::F32);
+        if let Some(local_memory) = local_memory {
+            hidden = hidden + local_memory;
+        }
+        let hidden = mask(hidden, &point_valid);
         let local = activation::silu(self.local.forward(hidden.clone()).cast(FloatDType::F32));
         mask(
             self.output.forward(hidden + local).cast(FloatDType::F32),
@@ -387,12 +448,18 @@ impl AdaptiveVae {
         let mut layout = Layout {
             points: Vec::new(),
             counts: Vec::new(),
+            durations: Vec::new(),
         };
         let mut values = Vec::new();
         for bytes in records {
             let record = Record::decode(bytes)?;
+            ensure!(
+                self.routing.timed_segments != record.durations.is_empty(),
+                "ink record timing does not match the checkpoint"
+            );
             layout.points.push(record.points);
             layout.counts.push(record.values.len() / CHANNELS);
+            layout.durations.extend(record.durations);
             values.extend(record.values);
         }
         ensure!(!layout.points.is_empty(), "no ink records");
@@ -401,13 +468,21 @@ impl AdaptiveVae {
         Ok(self.decode(packed, &layout))
     }
 
-    fn records(mean: Tensor<2>, layout: &Layout) -> Result<Vec<Vec<u8>>> {
+    fn records(&self, mean: Tensor<2>, layout: &Layout) -> Result<Vec<Vec<u8>>> {
         let data = mean.try_into_data_as::<f32>()?;
         let mut remaining = data.as_slice::<f32>()?;
+        let mut durations = layout.durations.as_slice();
         let mut records = Vec::with_capacity(layout.points.len());
         for (&points, &count) in layout.points.iter().zip(&layout.counts) {
             let (row, rest) = remaining.split_at(count * CHANNELS);
-            records.push(Record::encode(points, row)?);
+            let lengths = if self.routing.timed_segments {
+                let (lengths, rest) = durations.split_at(count);
+                durations = rest;
+                lengths
+            } else {
+                &[]
+            };
+            records.push(Record::encode(points, row, lengths)?);
             remaining = rest;
         }
         Ok(records)
@@ -442,7 +517,7 @@ impl AdaptiveVae {
             let packed = sampled.clone() + (rounded - sampled).detach();
             self.decode(packed, &partition.layout)
         } else {
-            self.decode_records(&Self::records(mean, &partition.layout)?, &device)?
+            self.decode_records(&self.records(mean, &partition.layout)?, &device)?
         };
         let [_, points, _] = output.dims();
         let valid = prefix_mask(&partition.layout.points, points, &device);
@@ -500,12 +575,13 @@ impl AdaptiveVae {
             &valid,
         );
         let kl_scale = (step + 1) as f64 / self.config.kl_warmup.max(1) as f64;
-        let cost = coord.clone()
+        let distortion = coord.clone()
             + tangent.clone() * self.config.tangent_weight
-            + pen.clone() * self.config.pen_weight
-            + kl.clone() * self.config.kl_weight * kl_scale.min(1.);
+            + pen.clone() * self.config.pen_weight;
+        let cost = distortion.clone() + kl.clone() * self.config.kl_weight * kl_scale.min(1.);
         Ok(Reconstruction {
             cost,
+            distortion,
             coord,
             tangent,
             pen,
@@ -601,21 +677,29 @@ impl AdaptiveVae {
         }
         if let (Some(first), Some(second)) = (first, second) {
             let other = hard_partition(1 + length);
-            let other_cost = self.cost(&other, hidden, &ink, train, step)?.cost;
+            let other_cost = self.cost(&other, hidden, &ink, train, step)?;
             tokens =
                 (tokens + other.layout.counts.iter().sum::<usize>() as f64 / batch as f64) * 0.5;
-            let policy = paired_policy(&logits, &internal, first, second, &cost, &other_cost);
+            let policy = paired_policy(
+                &logits,
+                &internal,
+                first,
+                second,
+                &first_cost.distortion,
+                &other_cost.distortion,
+            );
             let p = probabilities.clamp(1e-6, 1. - 1e-6);
             let q = p.clone().neg() + 1.;
             let negative_entropy = (p.clone() * p.log() + q.clone() * q.log()) * internal;
             let exploration =
                 0.01 * (1. - (step - self.routing.warmup_steps) as f64 / 1000.).max(0.);
-            total = (cost + other_cost).mean() * 0.5
+            total = (cost + other_cost.cost).mean() * 0.5
                 + (policy.clone() - policy.detach())
                 + rate_penalty(rate.clone(), mean_points, &self.routing)
                 + negative_entropy.sum_dim(1).mean() * (exploration / RATE_REFERENCE);
         }
         let token_mean = Tensor::full([1], tokens, &device);
+        let bytes_per_token = CHANNELS * 2 + usize::from(self.routing.timed_segments) * 2;
         let loss = Loss {
             total,
             metrics: vec![
@@ -628,7 +712,7 @@ impl AdaptiveVae {
                 ("points", Tensor::full([1], mean_points, &device)),
                 ("latent_tokens", token_mean.clone()),
                 ("expected_tokens", rate),
-                ("payload_bytes", token_mean * (CHANNELS * 2) as f64 + 4.),
+                ("payload_bytes", token_mean * bytes_per_token as f64 + 4.),
             ],
         };
         Ok((loss, partition.layout.counts))
@@ -648,6 +732,7 @@ fn rate_penalty(tokens: Tensor<1>, points: f64, routing: &Routing) -> Tensor<1> 
 
 struct Reconstruction {
     cost: Tensor<1>,
+    distortion: Tensor<1>,
     coord: Tensor<1>,
     tangent: Tensor<1>,
     pen: Tensor<1>,
@@ -685,6 +770,10 @@ fn positions(counts: &[usize], length: usize, width: usize, device: &Device) -> 
         .collect();
     let points = Tensor::<1>::from_data(scale.as_slice(), device).unsqueeze_dim::<2>(1)
         * indices(length, device).unsqueeze_dim::<2>(0);
+    position_encoding(points, width, device)
+}
+
+fn position_encoding(points: Tensor<2>, width: usize, device: &Device) -> Tensor<3> {
     let phase = points.unsqueeze_dim::<3>(2)
         * frequencies(width / 2, width / 2, device).reshape([1, 1, width / 2]);
     Tensor::cat(vec![phase.clone().sin(), phase.cos()], 2)
@@ -758,18 +847,24 @@ mod tests {
     #[test]
     fn record_checks_counts_size_and_finiteness() -> Result<()> {
         let values = vec![0.5; CHANNELS * 3];
-        let bytes = Record::encode(11, &values)?;
+        let bytes = Record::encode(11, &values, &[])?;
         assert_eq!(&bytes[..4], &[3, 0, 11, 0]);
         assert_eq!(bytes.len(), 4 + 3 * 384);
         let decoded = Record::decode(&bytes)?;
         assert_eq!(decoded.points, 11);
         assert_eq!(decoded.values, values);
         assert!(Record::decode(&bytes[..bytes.len() - 1]).is_err());
-        assert!(Record::encode(2, &values).is_err());
-        assert!(Record::encode(3, &[f32::INFINITY; CHANNELS]).is_err());
+        assert!(Record::encode(2, &values, &[]).is_err());
+        assert!(Record::encode(3, &[f32::INFINITY; CHANNELS], &[]).is_err());
         let mut invalid = bytes;
         invalid[4..6].copy_from_slice(&0x7c00_u16.to_le_bytes());
         assert!(Record::decode(&invalid).is_err());
+        let mut timed = Record::encode(11, &values, &[3, 5, 3])?;
+        assert_eq!(timed.len(), 4 + 3 * 386);
+        assert_eq!(Record::decode(&timed)?.durations, [3, 5, 3]);
+        assert!(Record::encode(11, &values, &[0, 8, 3]).is_err());
+        *timed.last_mut().unwrap() = 1;
+        assert!(Record::decode(&timed).is_err());
         Ok(())
     }
 
@@ -801,13 +896,13 @@ mod tests {
                 .posterior
                 .forward(partition.pool(hidden))
                 .slice_dim(1, 0..CHANNELS);
-            AdaptiveVae::records(mean, &partition.layout)
+            model.records(mean, &partition.layout)
         };
         let alone = encode(&short[..4], 1, 1, &[1])?;
         let padded = encode(&wider, 1, 3, &[2])?;
         let batched = encode(&[wider.as_slice(), &other].concat(), 2, 3, &[2, 3])?;
         assert_eq!(padded[0], batched[0]);
-        assert_eq!(alone[0].len(), 4 + 384);
+        assert_eq!(alone[0].len(), 4 + 386);
         let unpadded = encode(&short[..8], 1, 2, &[2])?;
         assert_eq!(unpadded, padded);
         let single = values(model.decode_records(&unpadded, &device)?);

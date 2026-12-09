@@ -835,8 +835,8 @@ fn train_on(
     if stage == Stage::AdaptiveVae {
         cfg.adaptive_vae.routing.validate()?;
         ensure!(
-            cfg.adaptive_vae.routing.target_rate.is_some(),
-            "adaptive VAE training requires a target token rate"
+            cfg.adaptive_vae.routing.target_rate.is_some() && cfg.adaptive_vae.routing.timed_segments,
+            "adaptive VAE training requires a target token rate and timed segments"
         );
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
@@ -989,8 +989,8 @@ fn train_on(
     if let Some(saved) = saved {
         if stage == Stage::AdaptiveVae {
             ensure!(
-                saved.model.adaptive.as_ref().is_some_and(|routing| routing.target_rate.is_some()),
-                "this checkpoint predates the compression budget; start a fresh adaptive VAE run"
+                saved.model.adaptive.as_ref().is_some_and(|routing| routing.target_rate.is_some() && routing.timed_segments),
+                "this checkpoint predates the timed compression format; start a fresh adaptive VAE run"
             );
         }
         let changed = saved.corpus != manifest.corpus;
