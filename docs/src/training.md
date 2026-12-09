@@ -14,6 +14,8 @@ nix run .#notability-train -- model vae evaluate runs/YOUR-ADAPTIVE-VAE-RUN --sp
 
 The default target is 25,000 optimizer updates. Pass `--steps N` to set the total update target. Resume and evaluate find the original prepared corpus by fingerprint. Keep the run directory and prepared data for both operations. An explicit `--config PATH` is available for settings overrides, with paths relative to that file.
 
+The router trains against a default budget of 16 latent tokens per 100 input points across a batch. Each expression gets its own count and segment boundaries from learned scores, with a minimum of one token. Evaluation reports packed bytes and compares held-out token counts on inputs with exactly the same point count and different pen-lift counts or amounts of turning. Checkpoints from the original threshold router still support evaluation. Start a fresh run to train with the budget.
+
 Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `bc0a573`. DiT training is paused until it supports the adaptive VAE's packed tokens. Existing DiT checkpoints can still be exported for the deployed runtime.
 
 ## Deploy to a Mac

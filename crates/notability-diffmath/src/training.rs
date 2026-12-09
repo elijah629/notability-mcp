@@ -834,6 +834,10 @@ fn train_on(
     }
     if stage == Stage::AdaptiveVae {
         cfg.adaptive_vae.routing.validate()?;
+        ensure!(
+            cfg.adaptive_vae.routing.target_rate.is_some(),
+            "adaptive VAE training requires a target token rate"
+        );
     }
     let hip_graph = stage == Stage::Dit && dit.hip_graph;
     let pack = if stage == Stage::Dit {
@@ -983,6 +987,12 @@ fn train_on(
     };
     let mut migration_pending = false;
     if let Some(saved) = saved {
+        if stage == Stage::AdaptiveVae {
+            ensure!(
+                saved.model.adaptive.as_ref().is_some_and(|routing| routing.target_rate.is_some()),
+                "this checkpoint predates the compression budget; start a fresh adaptive VAE run"
+            );
+        }
         let changed = saved.corpus != manifest.corpus;
         ensure!(!changed || data.migrate_data, "corpus changed; use model <vae|dit> migrate RUN --sets NAME[,NAME...] (legacy --migrate-data is also supported)");
         ensure!(!data.migrate_data || changed || saved.selection == manifest.selection, "data selection changed without a new corpus");
@@ -1586,7 +1596,9 @@ pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
     gpu.apply_vram_limit(&runtime)?;
     let weights = Parameters::new(Some(&archive), "model", &gpu.device);
     let compute = ModelWeights::new(&weights, false, gpu.bf16);
-    let net = Net::load(&compute, &manifest, &gpu.device)?;
+    let Net::Adaptive(net) = Net::load(&compute, &manifest, &gpu.device)? else {
+        unreachable!("adaptive checkpoint already checked");
+    };
     let mut source = BatchSource::new(
         &cfg.data.database,
         std::slice::from_ref(&eval.split),
@@ -1596,20 +1608,80 @@ pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
         1.,
         None,
     )?;
-    let batches = eval.max_batches.unwrap_or_else(|| source.batches());
-    let metrics = validation(
-        &net,
-        None,
-        &mut source,
-        batches,
-        manifest.step,
-        eval.seed,
-        None,
-        &gpu.device,
-    )?;
+    let available = source.batches();
+    let batches = eval.max_batches.unwrap_or(available).min(available);
+    let mut metrics = Metrics::default();
+    let mut allocation = BTreeMap::<usize, Vec<Allocation>>::new();
+    let mut examples = 0;
+    for i in 0..batches {
+        let (ink, _, _) = source.batch(i * available / batches, &gpu.device, false)?;
+        let [rows, width, _] = ink.dims();
+        let (loss, counts) = net.evaluate(ink.clone(), manifest.step)?;
+        metrics.add(&loss, rows as f64);
+        examples += rows;
+        let input = ink.try_into_data_as::<f32>()?;
+        for (row, tokens) in input.as_slice::<f32>()?.chunks_exact(width * 4).zip(counts) {
+            let (points, _) = row.as_chunks::<4>();
+            let length = points.partition_point(|point| point[3] != 0.);
+            let sample = Allocation::new(&points[..length], tokens);
+            allocation.entry(length).or_default().push(sample);
+        }
+    }
+    let metrics = metrics.text(examples as f64)?;
     crate::term_out!("{}  step {}  {metrics}", eval.split, manifest.step);
+    report_allocation(&mut allocation, "pen lifts", |row| row.pen_lifts as f32);
+    report_allocation(&mut allocation, "within-stroke turning", |row| row.turning);
     Ok(())
 }
+
+struct Allocation {
+    tokens: usize,
+    pen_lifts: usize,
+    turning: f32,
+}
+
+impl Allocation {
+    fn new(points: &[[f32; 4]], tokens: usize) -> Self {
+        let pen_lifts = points.iter().skip(1).filter(|point| point[2] != 0.).count();
+        let turning = points
+            .windows(3)
+            .filter(|triple| triple[1][2] == 0. && triple[2][2] == 0.)
+            .map(|triple| {
+                let [a, b, c] = triple else { unreachable!() };
+                let (ux, uy) = (b[0] - a[0], b[1] - a[1]);
+                let (vx, vy) = (c[0] - b[0], c[1] - b[1]);
+                (ux * vy - uy * vx).abs().atan2(ux * vx + uy * vy)
+            })
+            .sum();
+        Self { tokens, pen_lifts, turning }
+    }
+}
+
+fn report_allocation(
+    by_points: &mut BTreeMap<usize, Vec<Allocation>>,
+    label: &str,
+    score: impl Fn(&Allocation) -> f32,
+) {
+    let (mut pairs, mut low_tokens, mut high_tokens) = (0, 0, 0);
+    for rows in by_points.values_mut().filter(|rows| rows.len() >= 6) {
+        rows.sort_by(|a, b| score(a).total_cmp(&score(b)));
+        let size = rows.len() / 3;
+        let (low, high) = (&rows[..size], &rows[rows.len() - size..]);
+        if score(&low[size - 1]) >= score(&high[0]) {
+            continue;
+        }
+        pairs += size;
+        low_tokens += low.iter().map(|row| row.tokens).sum::<usize>();
+        high_tokens += high.iter().map(|row| row.tokens).sum::<usize>();
+    }
+    if pairs > 0 {
+        crate::term_out!(
+            "Matched point counts, {label}: {pairs} examples per group | low {:.2} tokens | high {:.2} tokens",
+            low_tokens as f64 / pairs as f64, high_tokens as f64 / pairs as f64,
+        );
+    }
+}
+
 pub fn export_inference(source: &Path, output: &Path) -> Result<()> {
     let archive = Archive::open(source)?;
     let tensors = archive.tensors()?;

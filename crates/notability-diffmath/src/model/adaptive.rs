@@ -21,14 +21,18 @@ pub struct Routing {
     pub warmup_steps: usize,
     pub rate_weight: f64,
     pub threshold: f64,
+    // Absent in the original threshold-routed checkpoints.
+    #[serde(default)]
+    pub target_rate: Option<f64>,
 }
 
 impl Default for Routing {
     fn default() -> Self {
         Self {
             warmup_steps: 1000,
-            rate_weight: 0.03,
+            rate_weight: 0.05,
             threshold: 0.5,
+            target_rate: Some(0.16),
         }
     }
 }
@@ -43,12 +47,17 @@ impl Routing {
             self.threshold > 0. && self.threshold < 1.,
             "boundary threshold must be in (0, 1)"
         );
+        ensure!(
+            self.target_rate.is_none_or(|rate| rate > 0. && rate < 1.),
+            "target token rate must be in (0, 1)"
+        );
         Ok(())
     }
 }
 
 const CHANNELS: usize = 192;
 const RATE_REFERENCE: f64 = 128.;
+const RATE_OVERSHOOT_WEIGHT: f64 = 4.;
 
 struct Layout {
     points: Vec<usize>,
@@ -78,7 +87,7 @@ struct Partition {
 }
 
 impl Partition {
-    fn new(points: &[usize], stride: usize, boundaries: &[i64], budget: Option<i64>) -> Self {
+    fn new(points: &[usize], stride: usize, boundaries: &[i64], spacing: Option<usize>) -> Self {
         let mut partition = Self {
             layout: Layout {
                 points: points.to_vec(),
@@ -93,7 +102,6 @@ impl Partition {
         for (row, &length) in points.iter().enumerate() {
             let offset = row * stride;
             let previous = partition.starts.len();
-            let spacing = budget.map(|value| [2, 4, 8][value as usize]);
             let mut start = 0;
             for end in 1..=length {
                 let split = end == length
@@ -121,6 +129,37 @@ impl Partition {
                 .push(partition.starts.len() - previous);
         }
         partition
+    }
+
+    fn from_probabilities(
+        points: &[usize],
+        stride: usize,
+        probabilities: &[f32],
+        routing: &Routing,
+    ) -> Self {
+        let mut boundaries = vec![0; probabilities.len()];
+        for (length, (scores, boundaries)) in points.iter().copied().zip(
+            probabilities
+                .chunks_exact(stride)
+                .zip(boundaries.chunks_exact_mut(stride)),
+        ) {
+            // Round the total boundary mass and place cuts at its successive
+            // crossings. The first point always starts a segment.
+            let mut mass = 0.5_f64;
+            for i in 1..length {
+                let score = f64::from(scores[i]);
+                if routing.target_rate.is_some() {
+                    mass += score;
+                    if mass >= 1. {
+                        boundaries[i] = 1;
+                        mass -= 1.;
+                    }
+                } else {
+                    boundaries[i] = i64::from(score >= routing.threshold);
+                }
+            }
+        }
+        Self::new(points, stride, &boundaries, None)
     }
 
     fn pool(&self, features: Tensor<3>) -> Tensor<2> {
@@ -477,6 +516,14 @@ impl AdaptiveVae {
     }
 
     pub fn loss(&self, ink: Tensor<3>, train: bool, step: usize) -> Result<Loss> {
+        Ok(self.reconstruct(ink, train, step)?.0)
+    }
+
+    pub fn evaluate(&self, ink: Tensor<3>, step: usize) -> Result<(Loss, Vec<usize>)> {
+        self.reconstruct(ink, false, step)
+    }
+
+    fn reconstruct(&self, ink: Tensor<3>, train: bool, step: usize) -> Result<(Loss, Vec<usize>)> {
         let [batch, length, _] = ink.dims();
         let device = ink.device();
         let valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
@@ -489,28 +536,24 @@ impl AdaptiveVae {
             let random = Tensor::random([batch, length], Distribution::Uniform(0., 1.), &device);
             probabilities.clone().greater(random).int()
         };
-        let first = if learn {
-            decide()
-        } else {
-            probabilities
-                .clone()
-                .greater_equal_elem(self.routing.threshold)
-                .int()
-        };
+        let first = learn.then(decide);
         let second = learn.then(decide);
-        let lengths = valid.clone().int().sum_dim(1);
+        let lengths = valid.clone().float().sum_dim(1);
         let mut payloads = vec![lengths];
         if warmup {
-            payloads.push(
-                Tensor::<2>::random([batch, 1], Distribution::Uniform(0., 3.), &device).int(),
-            );
+            payloads.push(Tensor::<2>::random(
+                [batch, 1],
+                Distribution::Uniform(0., 3.),
+                &device,
+            ));
+        } else if let (Some(first), Some(second)) = (&first, &second) {
+            payloads.extend([first.clone().float(), second.clone().float()]);
         } else {
-            payloads.push(first.clone());
-            payloads.extend(second.clone());
+            payloads.push(probabilities.clone());
         }
-        // Read the hard decisions once. Keep every feature and gradient on the device.
-        let readback = Tensor::cat(payloads, 1).try_into_data_as::<i64>()?;
-        let payload = readback.as_slice::<i64>()?;
+        // Read routing decisions once. Features and gradients stay on the device.
+        let readback = Tensor::cat(payloads, 1).try_into_data_as::<f32>()?;
+        let payload = readback.as_slice::<f32>()?;
         let rows: Vec<_> = payload.chunks_exact(payload.len() / batch).collect();
         let points: Vec<_> = rows.iter().map(|row| row[0] as usize).collect();
         ensure!(
@@ -522,15 +565,25 @@ impl AdaptiveVae {
         let hard_partition = |offset| {
             let decisions: Vec<_> = rows
                 .iter()
-                .flat_map(|row| row[offset..offset + length].iter().copied())
+                .flat_map(|row| {
+                    row[offset..offset + length]
+                        .iter()
+                        .map(|&value| value as i64)
+                })
                 .collect();
             Partition::new(&points, length, &decisions, None)
         };
         let partition = if warmup {
-            // One sampled budget per microbatch keeps warmup execution shapes tight.
-            Partition::new(&points, length, &[], Some(rows[0][1]))
-        } else {
+            // Pretrain the decoder on a range of compact latent sequences.
+            Partition::new(&points, length, &[], Some([4, 6, 8][rows[0][1] as usize]))
+        } else if learn {
             hard_partition(1)
+        } else {
+            let scores: Vec<_> = rows
+                .iter()
+                .flat_map(|row| row[1..].iter().copied())
+                .collect();
+            Partition::from_probabilities(&points, length, &scores, &self.routing)
         };
         let first_cost = self.cost(&partition, hidden.clone(), &ink, train, step)?;
         let cost = first_cost.cost.clone();
@@ -540,25 +593,30 @@ impl AdaptiveVae {
             .float();
         let mut total = cost.clone().mean();
         let mut tokens = partition.layout.counts.iter().sum::<usize>() as f64 / batch as f64;
-        if let Some(second) = second {
+        let mean_points = points.iter().sum::<usize>() as f64 / batch as f64;
+        let rate = (probabilities.clone() * internal.clone()).sum_dim(1).mean() + 1.;
+        if warmup && let Some(target) = self.routing.target_rate {
+            // Start policy training near the decoder's warm-up rates.
+            total = total + (rate.clone() / mean_points - target.max(1. / mean_points)).square();
+        }
+        if let (Some(first), Some(second)) = (first, second) {
             let other = hard_partition(1 + length);
             let other_cost = self.cost(&other, hidden, &ink, train, step)?.cost;
             tokens =
                 (tokens + other.layout.counts.iter().sum::<usize>() as f64 / batch as f64) * 0.5;
             let policy = paired_policy(&logits, &internal, first, second, &cost, &other_cost);
-            let rate = (probabilities.clone() * internal.clone()).sum_dim(1).mean() + 1.;
             let p = probabilities.clamp(1e-6, 1. - 1e-6);
             let q = p.clone().neg() + 1.;
             let negative_entropy = (p.clone() * p.log() + q.clone() * q.log()) * internal;
             let exploration =
                 0.01 * (1. - (step - self.routing.warmup_steps) as f64 / 1000.).max(0.);
             total = (cost + other_cost).mean() * 0.5
-                + policy
-                + rate * (self.routing.rate_weight / RATE_REFERENCE)
+                + (policy.clone() - policy.detach())
+                + rate_penalty(rate.clone(), mean_points, &self.routing)
                 + negative_entropy.sum_dim(1).mean() * (exploration / RATE_REFERENCE);
         }
         let token_mean = Tensor::full([1], tokens, &device);
-        Ok(Loss {
+        let loss = Loss {
             total,
             metrics: vec![
                 ("coord", first_cost.coord.mean()),
@@ -567,19 +625,25 @@ impl AdaptiveVae {
                 ("kl", first_cost.kl.mean()),
                 ("pen_f1", first_cost.pen_f1.mean()),
                 ("pen_count_mae", first_cost.pen_count_error.mean()),
-                (
-                    "points",
-                    Tensor::full(
-                        [1],
-                        points.iter().sum::<usize>() as f64 / batch as f64,
-                        &device,
-                    ),
-                ),
+                ("points", Tensor::full([1], mean_points, &device)),
                 ("latent_tokens", token_mean.clone()),
+                ("expected_tokens", rate),
                 ("payload_bytes", token_mean * (CHANNELS * 2) as f64 + 4.),
             ],
-        })
+        };
+        Ok((loss, partition.layout.counts))
     }
+}
+
+fn rate_penalty(tokens: Tensor<1>, points: f64, routing: &Routing) -> Tensor<1> {
+    let Some(target) = routing.target_rate else {
+        return tokens * (routing.rate_weight / RATE_REFERENCE);
+    };
+    // The budget applies to the batch total. Expressions can trade capacity.
+    // One mandatory token per row still applies when all expressions are short.
+    let rate = tokens / points;
+    let excess = (rate.clone() - target.max(1. / points)).clamp_min(0.);
+    rate * routing.rate_weight + excess.square() * RATE_OVERSHOOT_WEIGHT
 }
 
 struct Reconstruction {
@@ -725,12 +789,14 @@ mod tests {
             let data = Tensor::<1>::from_data(data, &device).reshape([batch, width, 4]);
             let valid = data.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
             let hidden = model.features(data, &valid);
-            let decisions = model
-                .logits(hidden.clone(), &valid)
-                .greater_equal_elem(-1.1)
-                .int()
-                .try_into_data_as::<i64>()?;
-            let partition = Partition::new(lengths, width, decisions.as_slice()?, None);
+            let decisions = activation::sigmoid(model.logits(hidden.clone(), &valid))
+                .try_into_data_as::<f32>()?;
+            let partition = Partition::from_probabilities(
+                lengths,
+                width,
+                decisions.as_slice()?,
+                &model.routing,
+            );
             let mean = model
                 .posterior
                 .forward(partition.pool(hidden))
@@ -750,6 +816,50 @@ mod tests {
         let swapped = [batched[1].clone(), batched[0].clone()];
         let swapped = values(model.decode_records(&swapped, &device)?);
         assert_close(&single, &swapped[9..15]);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_routing_uses_learned_mass_and_ignores_padding() {
+        let scores = [1., 0.05, 0.1, 0.2, 0.1, 1., 1., 0.05, 0.55, 0.2, 0.9, 1.];
+        let routing = Routing::default();
+        let partition = Partition::from_probabilities(&[5, 5], 6, &scores, &routing);
+        assert_eq!(partition.layout.counts, [1, 3]);
+        assert_eq!(partition.starts, [0, 6, 8, 10]);
+        assert_eq!(partition.ends, [4, 7, 9, 10]);
+    }
+
+    #[test]
+    fn rate_budget_pushes_back_on_an_every_point_policy() {
+        let device = Device::flex().autodiff();
+        let routing = Routing::default();
+        let one_budget = |point_rates: [f32; 2]| {
+            rate_penalty(
+                Tensor::<1>::from_data(point_rates, &device).mean() * 100.,
+                100.,
+                &routing,
+            )
+        };
+        assert_close(
+            &values(one_budget([0.16, 0.16])),
+            &values(one_budget([0.08, 0.24])),
+        );
+
+        let rates = Tensor::from_data([0.16, 0.98], &device).require_grad();
+        let penalty = rate_penalty(rates.clone() * 100., 100., &routing).sum();
+        let gradient = values(rates.grad(&penalty.backward()).unwrap());
+        assert!(gradient[0] > 0.);
+        assert!(gradient[1] > 50. * gradient[0]);
+    }
+
+    #[test]
+    fn original_checkpoint_keeps_threshold_routing() -> Result<()> {
+        let routing: Routing =
+            serde_json::from_str(r#"{"warmup_steps":1000,"rate_weight":0.03,"threshold":0.5}"#)?;
+        assert_eq!(routing.target_rate, None);
+        let scores = [0., 0.49, 0.51, 0.1];
+        let old = Partition::from_probabilities(&[4], 4, &scores, &routing);
+        assert_eq!(old.starts, [0, 2]);
         Ok(())
     }
 
