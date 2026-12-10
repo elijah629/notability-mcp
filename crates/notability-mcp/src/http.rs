@@ -180,7 +180,8 @@ async fn send_file(config: &Config, id: &str, format: &str) -> Response {
 
 #[derive(Default, Deserialize)]
 struct TranscriptionQuery {
-    backend: Option<audio::Backend>,
+    #[serde(flatten)]
+    options: audio::Options,
 }
 
 async fn transcribe_audio(
@@ -207,7 +208,7 @@ async fn transcribe_audio(
     let result = async {
         let tmp = tempfile::NamedTempFile::new()?;
         tokio::fs::write(tmp.path(), bytes).await?;
-        engine.transcribe(tmp.path(), query.backend).await
+        engine.transcribe(tmp.path(), query.options).await
     }.await;
     match result {
         Ok(transcript) => ([(header::CACHE_CONTROL, "private, no-store")], axum::Json(transcript)).into_response(),
@@ -313,7 +314,7 @@ mod transcription_tests {
             StatusCode::FORBIDDEN);
         assert_eq!(transcribe_audio(State(server.clone()), Query(TranscriptionQuery::default()), request(true, Body::empty())).await.status(),
             StatusCode::BAD_REQUEST);
-        let response = transcribe_audio(State(server), Query(TranscriptionQuery { backend: Some(audio::Backend::Whisper) }), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
+        let response = transcribe_audio(State(server), Query(TranscriptionQuery { options: audio::Options { backend: Some(audio::Backend::Whisper), ..Default::default() } }), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
@@ -321,5 +322,20 @@ mod transcription_tests {
         assert_eq!(result["language"], "en");
         assert!(result["text"].as_str().unwrap().to_lowercase().contains("cascade pivot"), "{result}");
         assert!(result["segments"][0]["end_ms"].as_u64().unwrap() > 0);
+        if let Ok(path) = std::env::var("NOTABILITY_TEST_LONG_AUDIO") {
+            let long = Server::new(Arc::new(Config::read(&config_file).unwrap()), true, Arc::new(Downloads::default()));
+            let options = audio::Options {
+                backend: Some(audio::Backend::Whisper), language: Some("en".into()),
+                condition_on_previous_text: Some(false), diarize: Some(true),
+            };
+            let response = transcribe_audio(State(long), Query(TranscriptionQuery { options }), request(true, Body::from(std::fs::read(path).unwrap()))).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await.unwrap()).unwrap();
+            assert!(result["duration_ms"].as_u64().unwrap() > 3_600_000);
+            let segments = result["segments"].as_array().unwrap();
+            assert!(segments.iter().any(|segment| segment["start_ms"].as_u64().unwrap() > 3_600_000 &&
+                segment["text"].as_str().unwrap().to_lowercase().contains("cascade pivot")
+                && segment["speaker"] == "right_channel"), "{result}");
+        }
     }
 }
