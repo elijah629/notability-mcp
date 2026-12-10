@@ -23,7 +23,7 @@ sha2.workspace = true
 rusqlite.workspace = true
 notability-render = { path = "../notability-render" }
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 toml.workspace = true
 notability-note = { path = "../notability-note" }
 rmcp = { version = "2.1", features = ["transport-io", "transport-streamable-http-server"] }

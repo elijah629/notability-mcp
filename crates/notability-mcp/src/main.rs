@@ -3,6 +3,7 @@ mod http;
 mod library;
 mod index;
 mod upload;
+mod audio;
 mod jobs;
 mod warmup;
 mod native;
@@ -50,6 +51,7 @@ struct Server {
     http: bool,
     work: Arc<Semaphore>,
     authoring: Arc<Semaphore>,
+    transcription: Arc<Semaphore>,
     downloads: Arc<http::Downloads>,
     boot: String,
     warmup: warmup::Warmup,
@@ -95,6 +97,14 @@ struct File {
     /// Byte offset for a download chunk.
     #[serde(default)]
     offset: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TranscribeAudio {
+    /// Select whisper or parakeet. If omitted, use the server default.
+    backend: Option<audio::Backend>,
+    /// One uploaded audio or video file; only the first audio track is transcribed.
+    file: upload::Attachment,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -182,18 +192,19 @@ impl Server {
             }
         });
         let mut tool_router = Self::tool_router();
-        for name in ["compose_document", "inspect_document"] {
+        for name in ["compose_document", "inspect_document", "transcribe_audio"] {
             if let Some(route) = tool_router.map.get_mut(name) {
                 let mut meta = rmcp::model::Meta::new();
                 meta.insert("openai/fileParams".into(), serde_json::json!(["file"]));
                 route.attr.meta = Some(meta);
             }
         }
+        if config.audio.is_none() { tool_router.map.remove("transcribe_audio"); }
         let boot = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
         let authoring = Arc::new(Semaphore::new(1));
         let warmup = warmup::Warmup::start(config.clone(), authoring.clone());
         Self { config, http, boot, work: Arc::new(Semaphore::new(8)),
-            authoring, downloads, warmup, tool_router }
+            authoring, transcription: Arc::new(Semaphore::new(1)), downloads, warmup, tool_router }
     }
 
     fn authoring_busy(&self) -> ErrorData {
@@ -227,6 +238,16 @@ impl Server {
             .and_then(|parts| parts.extensions.get::<http::Access>())
             .is_some_and(|access| access.write), "This operation requires notes:write");
         Ok(())
+    }
+
+    #[tool(description = "Transcribe an uploaded audio file locally with Whisper or Parakeet. Returns plain text and segments with millisecond timestamps. Does not create or edit any note. Accepts up to 64 MiB and 15 minutes.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    async fn transcribe_audio(&self, Parameters(input): Parameters<TranscribeAudio>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let engine = self.config.audio.as_ref().ok_or_else(|| ErrorData::internal_error("Transcription is disabled", None))?;
+        let _permit = self.transcription.try_acquire().map_err(|_| ErrorData::internal_error("Transcription is busy; retry shortly.", None))?;
+        let file = upload::fetch(&self.config, input.file).await.map_err(user_error)?;
+        let transcript = engine.transcribe(file.path(), input.backend).await.map_err(user_error)?;
+        reply(serde_json::to_value(transcript).map_err(|e| user_error(e.into()))?)
     }
 
     #[tool(description = "Find notes by title, extracted PDF text or recording transcript.", annotations(read_only_hint = true, open_world_hint = false))]
