@@ -28,6 +28,10 @@ struct AudioPaths {
     model: PathBuf,
     #[serde(default)]
     use_gpu: bool,
+    #[serde(default)]
+    default_backend: crate::audio::Backend,
+    parakeet_cli: Option<PathBuf>,
+    parakeet_models_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +106,10 @@ impl Config {
                 whisper: resolve(paths.whisper_cli.unwrap_or_else(|| "whisper-cli".into())),
                 model: base.join(paths.model),
                 use_gpu: paths.use_gpu,
+                default_backend: paths.default_backend,
+                parakeet: paths.parakeet_cli.map(resolve),
+                parakeet_models: paths.parakeet_models_dir.map(|path| base.join(path))
+                    .unwrap_or_else(|| library.models.clone()),
             }
         });
         let handwriting = Models::new(library.models, library.styles, file.handwriting)?;

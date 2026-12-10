@@ -5,17 +5,29 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub const MAX_UPLOAD: usize = 64 * 1024 * 1024;
 const MAX_PCM_BYTES: u64 = 15 * 60 * 16_000 * 2;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    #[default]
+    Whisper,
+    Parakeet,
+}
+
 pub struct Engine {
     pub ffmpeg: PathBuf,
     pub whisper: PathBuf,
     pub model: PathBuf,
     pub use_gpu: bool,
+    pub default_backend: Backend,
+    pub parakeet: Option<PathBuf>,
+    pub parakeet_models: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -57,8 +69,9 @@ struct Segment {
 }
 
 impl Transcript {
-    fn parse(bytes: &[u8]) -> Result<Self> {
-        let input: ModelOutput = serde_json::from_slice(bytes).context("Invalid Whisper output")?;
+    fn parse(bytes: &[u8], engine: &'static str) -> Result<Self> {
+        let input: ModelOutput =
+            serde_json::from_slice(bytes).context("Invalid transcription output")?;
         let mut segments = Vec::with_capacity(input.transcription.len());
         for model in input.transcription {
             ensure!(
@@ -80,7 +93,7 @@ impl Transcript {
             .collect::<Vec<_>>()
             .join(" ");
         Ok(Self {
-            engine: "whisper.cpp",
+            engine,
             language: input.result.and_then(|r| r.language),
             text,
             segments,
@@ -108,11 +121,8 @@ async fn run(cmd: &mut Command, name: &str, seconds: u64) -> Result<()> {
 }
 
 impl Engine {
-    pub async fn transcribe(&self, source: &Path) -> Result<Transcript> {
-        ensure!(
-            self.model.is_file(),
-            "The configured Whisper model file is not available"
-        );
+    pub async fn transcribe(&self, source: &Path, backend: Option<Backend>) -> Result<Transcript> {
+        let backend = backend.unwrap_or(self.default_backend);
         let scratch = tempfile::tempdir()?;
         let wav = scratch.path().join("input.wav");
         let prefix = scratch.path().join("transcript");
@@ -157,24 +167,61 @@ impl Engine {
         let pcm_bytes = tokio::fs::metadata(&wav).await?.len().saturating_sub(44);
         ensure!(pcm_bytes > 0, "Audio contains no samples");
         ensure!(pcm_bytes <= MAX_PCM_BYTES, "Audio exceeds 15 minutes");
-        let mut whisper = Command::new(&self.whisper);
-        whisper
-            .arg("-m")
-            .arg(&self.model)
-            .arg("-f")
-            .arg(&wav)
-            .args(["-l", "auto", "-oj", "-np", "-of"])
-            .arg(&prefix)
-            .env("TMPDIR", scratch.path());
-        if !self.use_gpu {
-            whisper.arg("-ng");
-        }
-        run(&mut whisper, "Whisper", 180).await?;
+        let engine = match backend {
+            Backend::Whisper => {
+                ensure!(
+                    self.model.is_file(),
+                    "The configured Whisper model file is not available"
+                );
+                let mut whisper = Command::new(&self.whisper);
+                whisper
+                    .arg("-m")
+                    .arg(&self.model)
+                    .arg("-f")
+                    .arg(&wav)
+                    .args(["-l", "auto", "-oj", "-np", "-of"])
+                    .arg(&prefix)
+                    .env("TMPDIR", scratch.path());
+                if !self.use_gpu {
+                    whisper.arg("-ng");
+                }
+                run(&mut whisper, "Whisper", 180).await?;
+                "whisper.cpp"
+            }
+            Backend::Parakeet => {
+                let cli = self
+                    .parakeet
+                    .as_ref()
+                    .context("Parakeet is not configured on this server")?;
+                let models = self.parakeet_models.join("parakeet");
+                ensure!(
+                    std::fs::read_dir(&models)
+                        .ok()
+                        .and_then(|mut dirs| dirs.next())
+                        .is_some(),
+                    "Parakeet models are not prepared on this server; use Whisper for now"
+                );
+                run(
+                    Command::new(cli)
+                        .arg(&wav)
+                        .arg(&output)
+                        .env("NOTABILITY_MODELS_DIR", &self.parakeet_models)
+                        .env_remove("NOTABILITY_VOCABULARY_FILE")
+                        .env_remove("NOTABILITY_VOCABULARY_CONTEXTS")
+                        .env_remove("NOTABILITY_VOCABULARY_CONTEXT")
+                        .env("TMPDIR", scratch.path()),
+                    "Parakeet TDT v3",
+                    180,
+                )
+                .await?;
+                "parakeet-tdt-v3"
+            }
+        };
         ensure!(
             tokio::fs::metadata(&output).await?.len() <= 4 * 1024 * 1024,
             "Transcript output is too large"
         );
-        Transcript::parse(&tokio::fs::read(output).await?)
+        Transcript::parse(&tokio::fs::read(output).await?, engine)
     }
 }
 
@@ -184,7 +231,7 @@ mod tests {
 
     #[test]
     fn combines_timestamped_text_and_ignores_empty_segments() {
-        let t = Transcript::parse(br#"{"transcription":[{"offsets":{"from":200,"to":900},"text":"Hello."},{"offsets":{"from":901,"to":920},"text":" "},{"offsets":{"from":1000,"to":1100},"text":"Hola."}]}"#).unwrap();
+        let t = Transcript::parse(br#"{"transcription":[{"offsets":{"from":200,"to":900},"text":"Hello."},{"offsets":{"from":901,"to":920},"text":" "},{"offsets":{"from":1000,"to":1100},"text":"Hola."}]}"#, "whisper.cpp").unwrap();
         assert_eq!(t.text, "Hello. Hola.");
         assert_eq!(t.segments.len(), 2);
         assert_eq!(t.segments[1].start_ms, 1000);
@@ -195,7 +242,8 @@ mod tests {
     fn rejects_backwards_timestamps() {
         assert!(
             Transcript::parse(
-                br#"{"transcription":[{"offsets":{"from":2,"to":1},"text":"test"}]}"#
+                br#"{"transcription":[{"offsets":{"from":2,"to":1},"text":"test"}]}"#,
+                "parakeet-tdt-v3"
             )
             .is_err()
         );

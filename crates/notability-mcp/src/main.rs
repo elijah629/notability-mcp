@@ -101,6 +101,8 @@ struct File {
 
 #[derive(Deserialize, JsonSchema)]
 struct TranscribeAudio {
+    /// Select whisper or parakeet. If omitted, use the server default.
+    backend: Option<audio::Backend>,
     /// One uploaded audio or video file; only the first audio track is transcribed.
     file: upload::Attachment,
 }
@@ -238,13 +240,13 @@ impl Server {
         Ok(())
     }
 
-    #[tool(description = "Transcribe one uploaded audio file locally with Whisper. Returns plain text and segments with millisecond timestamps. Does not create or edit any note. Accepts up to 64 MiB and 15 minutes.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Transcribe an uploaded audio file locally with Whisper or Parakeet. Returns plain text and segments with millisecond timestamps. Does not create or edit any note. Accepts up to 64 MiB and 15 minutes.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     async fn transcribe_audio(&self, Parameters(input): Parameters<TranscribeAudio>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
         let engine = self.config.audio.as_ref().ok_or_else(|| ErrorData::internal_error("Transcription is disabled", None))?;
         let _permit = self.transcription.try_acquire().map_err(|_| ErrorData::internal_error("Transcription is busy; retry shortly.", None))?;
         let file = upload::fetch(&self.config, input.file).await.map_err(user_error)?;
-        let transcript = engine.transcribe(file.path()).await.map_err(user_error)?;
+        let transcript = engine.transcribe(file.path(), input.backend).await.map_err(user_error)?;
         reply(serde_json::to_value(transcript).map_err(|e| user_error(e.into()))?)
     }
 

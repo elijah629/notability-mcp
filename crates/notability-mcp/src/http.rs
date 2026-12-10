@@ -2,7 +2,7 @@ use std::{collections::HashMap, env, sync::{Arc, Mutex}, time::{Duration, Instan
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router, body::{Body, Bytes}, extract::{DefaultBodyLimit, Path, Request, State}, http::{HeaderValue, StatusCode, header},
+    Router, body::{Body, Bytes}, extract::{DefaultBodyLimit, Path, Query, Request, State}, http::{HeaderValue, StatusCode, header},
     middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -178,8 +178,14 @@ async fn send_file(config: &Config, id: &str, format: &str) -> Response {
     ], Body::from_stream(ReaderStream::new(file))).into_response()
 }
 
+#[derive(Default, Deserialize)]
+struct TranscriptionQuery {
+    backend: Option<audio::Backend>,
+}
+
 async fn transcribe_audio(
     State(server): State<Server>,
+    Query(query): Query<TranscriptionQuery>,
     req: Request,
 ) -> Response {
     if !req.extensions().get::<Access>().is_some_and(|access| access.write) {
@@ -201,7 +207,7 @@ async fn transcribe_audio(
     let result = async {
         let tmp = tempfile::NamedTempFile::new()?;
         tokio::fs::write(tmp.path(), bytes).await?;
-        engine.transcribe(tmp.path()).await
+        engine.transcribe(tmp.path(), query.backend).await
     }.await;
     match result {
         Ok(transcript) => ([(header::CACHE_CONTROL, "private, no-store")], axum::Json(transcript)).into_response(),
@@ -303,11 +309,11 @@ mod transcription_tests {
         let server = Server::new(config, true, Arc::new(Downloads::default()));
         let request = |write: bool, body: Body| Request::builder()
             .extension(Access { write }).body(body).unwrap();
-        assert_eq!(transcribe_audio(State(server.clone()), request(false, Body::empty())).await.status(),
+        assert_eq!(transcribe_audio(State(server.clone()), Query(TranscriptionQuery::default()), request(false, Body::empty())).await.status(),
             StatusCode::FORBIDDEN);
-        assert_eq!(transcribe_audio(State(server.clone()), request(true, Body::empty())).await.status(),
+        assert_eq!(transcribe_audio(State(server.clone()), Query(TranscriptionQuery::default()), request(true, Body::empty())).await.status(),
             StatusCode::BAD_REQUEST);
-        let response = transcribe_audio(State(server), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
+        let response = transcribe_audio(State(server), Query(TranscriptionQuery { backend: Some(audio::Backend::Whisper) }), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();

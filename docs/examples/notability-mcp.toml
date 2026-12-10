@@ -28,6 +28,9 @@ pdftotext = "pdftotext"
 # [mcp.transcription]
 # model = "ml/whisper/ggml-small.bin"  # Existing multilingual ggml model, relative to this config.
 # whisper_cli = "whisper-cli"
+# default_backend = "whisper"  # or "parakeet"
+# parakeet_cli = "state/bin/notability-parakeet"
+# parakeet_models_dir = "ml"  # defaults to this library's ml directory
 # use_gpu = false  # Enable only on a host with working Whisper GPU support.
 # ffmpeg = "ffmpeg"
 
