@@ -28,7 +28,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         && !(a == 203 && b == 0 && c == 113)
 }
 
-pub async fn pdf(config: &Config, file: Attachment) -> Result<tempfile::NamedTempFile> {
+pub async fn fetch(config: &Config, file: Attachment) -> Result<tempfile::NamedTempFile> {
     let url = reqwest::Url::parse(&file.download_url).context("Invalid attachment URL")?;
     let host = url.domain().context("Attachment must use a DNS hostname")?.to_owned();
     ensure!(url.scheme() == "https" && url.port_or_known_default() == Some(443)
@@ -58,6 +58,11 @@ pub async fn pdf(config: &Config, file: Attachment) -> Result<tempfile::NamedTem
         tmp.write_all(&chunk)?;
     }
     tmp.flush()?;
+    Ok(tmp)
+}
+
+pub async fn pdf(config: &Config, file: Attachment) -> Result<tempfile::NamedTempFile> {
+    let mut tmp = fetch(config, file).await?;
     use std::io::{Read, Seek};
     let mut magic = [0;5];
     tmp.as_file_mut().rewind()?;

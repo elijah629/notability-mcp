@@ -2,8 +2,8 @@ use std::{collections::HashMap, env, sync::{Arc, Mutex}, time::{Duration, Instan
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router, body::Body, extract::{Path, Request, State}, http::{HeaderValue, StatusCode, header},
-    middleware::{self, Next}, response::{IntoResponse, Response}, routing::get,
+    Router, body::{Body, Bytes}, extract::{DefaultBodyLimit, Path, Request, State}, http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url};
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_util::io::ReaderStream;
 
-use crate::{Server, config::Config, library};
+use crate::{Server, audio, config::Config, library};
 
 #[derive(Clone)]
 pub struct Access {
@@ -178,6 +178,40 @@ async fn send_file(config: &Config, id: &str, format: &str) -> Response {
     ], Body::from_stream(ReaderStream::new(file))).into_response()
 }
 
+async fn transcribe_audio(
+    State(server): State<Server>,
+    req: Request,
+) -> Response {
+    if !req.extensions().get::<Access>().is_some_and(|access| access.write) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(engine) = &server.config.audio else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(_permit) = server.transcription.try_acquire() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Transcription is busy; retry shortly.").into_response();
+    };
+    use axum::extract::FromRequest;
+    let bytes = match tokio::time::timeout(Duration::from_secs(60), Bytes::from_request(req, &server)).await {
+        Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
+        Ok(Ok(_)) => return (StatusCode::BAD_REQUEST, "Upload one audio file in the request body.").into_response(),
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let result = async {
+        let tmp = tempfile::NamedTempFile::new()?;
+        tokio::fs::write(tmp.path(), bytes).await?;
+        engine.transcribe(tmp.path()).await
+    }.await;
+    match result {
+        Ok(transcript) => ([(header::CACHE_CONTROL, "private, no-store")], axum::Json(transcript)).into_response(),
+        Err(error) => {
+            eprintln!("Audio transcription failed: {error:#}");
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response()
+        }
+    }
+}
+
 fn https_url(input: &str) -> Result<Url> {
     let url = Url::parse(input)?;
     ensure!(url.scheme() == "https" && url.host_str().is_some()
@@ -210,8 +244,9 @@ pub async fn serve(config: Config) -> Result<()> {
     let config = Arc::new(config);
     let downloads = Arc::new(Downloads::default());
     let handler = Server::new(config.clone(), true, downloads.clone());
+    let mcp_handler = handler.clone();
     let service = StreamableHttpService::new(
-        move || Ok(handler.clone()),
+        move || Ok(mcp_handler.clone()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_stateful_mode(false).with_json_response(true)
@@ -221,8 +256,14 @@ pub async fn serve(config: Config) -> Result<()> {
         .route_service("/mcp", service)
         .route("/files/{id}/{format}", get(download))
         .with_state(config.clone())
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024))
-        .route_layer(middleware::from_fn_with_state(auth, authorized));
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024));
+    let protected = if config.audio.is_some() {
+        protected.merge(Router::new()
+            .route("/transcribe", post(transcribe_audio))
+            .layer(DefaultBodyLimit::max(audio::MAX_UPLOAD))
+            .with_state(handler))
+    } else { protected };
+    let protected = protected.route_layer(middleware::from_fn_with_state(auth, authorized));
     let key = json!({
         "resource": resource,
         "authorization_servers": [issuer],
@@ -240,4 +281,39 @@ pub async fn serve(config: Config) -> Result<()> {
     axum::serve(listener, router)
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod transcription_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg, whisper-cli, a local model, and a synthetic spoken fixture"]
+    async fn direct_api_transcribes_real_audio() {
+        let fixture = std::env::var("NOTABILITY_TEST_AUDIO").unwrap();
+        let model = std::env::var("NOTABILITY_TEST_MODEL").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let config_file = scratch.path().join("notability-mcp.toml");
+        std::fs::write(&config_file, format!(
+            "[mcp.transcription]\nmodel = {}\n",
+            serde_json::to_string(&model).unwrap()
+        )).unwrap();
+        let config = Arc::new(Config::read(&config_file).unwrap());
+        let server = Server::new(config, true, Arc::new(Downloads::default()));
+        let request = |write: bool, body: Body| Request::builder()
+            .extension(Access { write }).body(body).unwrap();
+        assert_eq!(transcribe_audio(State(server.clone()), request(false, Body::empty())).await.status(),
+            StatusCode::FORBIDDEN);
+        assert_eq!(transcribe_audio(State(server.clone()), request(true, Body::empty())).await.status(),
+            StatusCode::BAD_REQUEST);
+        let response = transcribe_audio(State(server), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["language"], "en");
+        assert!(result["text"].as_str().unwrap().to_lowercase().contains("cascade pivot"), "{result}");
+        assert!(result["segments"][0]["end_ms"].as_u64().unwrap() > 0);
+    }
 }
