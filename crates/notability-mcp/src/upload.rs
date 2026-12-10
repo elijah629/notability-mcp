@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 64 * 1024 * 1024;
+pub const LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct Attachment {

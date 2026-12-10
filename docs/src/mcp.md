@@ -18,9 +18,14 @@ Set `mcp.warm_models = true` on an always-on generation server to exercise the d
 
 ## Standalone audio transcription
 
-Enable `[mcp.transcription]` and attach audio or video to `transcribe_audio`. The first audio track streams through bounded, overlapping model windows without a fixed duration cutoff. The attachment transport still accepts up to 64 MiB; the ChatGPT client can impose a lower upload limit. The tool returns a job ID immediately. Poll `get_transcription` after `poll_after_seconds`, then follow `result.next_offset` for every timestamped segment. The normal export retention policy applies to completed results; temporary audio is deleted after processing.
+Enable the shared `[transcription]` table and attach audio or video to `transcribe_audio`. The first audio track streams through bounded model windows with no recording-duration cap. Attachment transport still accepts up to 64 MiB; ChatGPT can impose a smaller client limit. Poll `get_transcription` after `poll_after_seconds`, then follow `result.next_offset` for every timestamped segment. The normal export retention policy applies. Temporary audio is deleted after processing.
 
-Use the server default or choose `backend: "parakeet"` or `"whisper"`. The default `language: "auto"` uses automatic recognition; Whisper reports languages detected across chunks, while Parakeet TDT v3 does not report a language tag. A language override such as `"es"` or `condition_on_previous_text: false` selects Whisper if no backend was specified. Previous-text conditioning applies within Whisper model windows, not across independent external chunks. `diarize: true` can label dominant left/right channels where speakers were recorded on separate stereo channels. It does not identify people or split mono/overlapping speech.
+Cohere Transcribe 2.0 BF16 is the default; set `backend: "qwen"` for Qwen3-ASR-1.7B. `language: "auto"` lets either recognize audio without a specified language. A code like `"es"` specifies the spoken language. Qwen reports detected languages and window-level timings. Cohere supplies word timing where alignment is available, but does not identify its auto-detected language in the result. `diarize: true` labels dominant left/right channels only where speakers were separately recorded.
+
+Use `transcribe_note_recording` with a synced native note ID and a one-based `recording` number
+(default: 1). It accepts the same model and language options and returns a fresh job without changing
+either the note or its existing indexed transcript. New or changed backups automatically use this
+same engine when processed by ingestion.
 
 The direct authenticated `POST /transcribe` endpoint returns the transcript in its HTTP response and accepts the same options as query parameters. It is separate from the ChatGPT tool and remains synchronous.
 

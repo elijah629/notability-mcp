@@ -3,9 +3,7 @@ root = "."
 
 [ingest]
 listen = "127.0.0.1:18765"
-ffmpeg = "ffmpeg"
 pdftotext = "pdftotext"
-# The macOS transcription helper defaults to state/bin/notability-parakeet.
 # ocr_cli = "state/bin/notability-ocr"
 
 [mcp]
@@ -25,13 +23,13 @@ pdftotext = "pdftotext"
 # secret_env = "NOTABILITY_INTROSPECTION_SECRET"
 # subjects = ["your-oauth-subject"]
 
-# [mcp.transcription]
-# model = "ml/whisper/ggml-small.bin"  # Existing multilingual ggml model, relative to this config.
-# whisper_cli = "whisper-cli"
-# default_backend = "whisper"  # or "parakeet"
-# parakeet_cli = "state/bin/notability-parakeet"
-# parakeet_models_dir = "ml"  # defaults to this library's ml directory
-# use_gpu = false  # Enable only on a host with working Whisper GPU support.
+# Shared by standalone uploads and note recording ingestion.
+# [transcription]
+# default_backend = "cohere"  # Or "qwen".
+# python = "ml/transcription/venv/bin/python"
+# worker = "ml/transcription/mlx_worker.py"
+# cohere_model = "ml/transcription/cohere-transcribe-2.0-bf16"
+# qwen_model = "ml/transcription/Qwen3-ASR-1.7B-8bit"
 # ffmpeg = "ffmpeg"
 
 ## Weight paths are relative to library/ml; references to library/ml/scrawler/styles.

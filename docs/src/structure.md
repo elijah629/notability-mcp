@@ -10,9 +10,10 @@ One Cargo workspace and one Nix flake live at the root of the `notability-mcp` c
 | `notability-library` | Managed folders and safe relative file resolution |
 | `notability-note` | Native `.note` serialization and editable objects, including ink |
 | `notability-render` | Native note rendering, PDF output, and extraction |
+| `notability-transcription` | Shared local decoding, windowing and MLX inference for uploads and note recordings |
 | `notability-ingest` | WebDAV or local folder ingestion, rotation of processing state, and transcription orchestration |
 
-MCP loads the handwriting library in-process. The handwriting library loads the required style on first use and caches the model and style conditioning for later requests. The Swift helpers in `tools/parakeet/` supply Core ML transcription and optional Vision OCR.
+MCP loads the handwriting library in-process. The handwriting library loads the required style on first use and caches the model and style conditioning for later requests. The local MLX worker supplies transcription; the optional Swift helper supplies Vision OCR.
 
 ## Managed library
 
@@ -34,7 +35,7 @@ library/
     │   ├── vocab.json
     │   ├── manifest.json
     │   └── styles/            # Personal handwriting references
-    ├── parakeet/              # ASR and CTC Core ML models
+    ├── transcription/         # Optional local MLX runtime and checkpoints
     └── diffmath/
         ├── math.safetensors   # Deployable native inference bundle
         ├── diffmath.toml

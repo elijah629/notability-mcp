@@ -4792,6 +4792,7 @@ dependencies = [
  "libc",
  "notability-library",
  "notability-render",
+ "notability-transcription",
  "notify",
  "percent-encoding",
  "plist",
@@ -4827,6 +4828,7 @@ dependencies = [
  "notability-library",
  "notability-note",
  "notability-render",
+ "notability-transcription",
  "reqwest",
  "rmcp",
  "rusqlite",
@@ -4871,6 +4873,19 @@ dependencies = [
  "serde",
  "serde_json",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "notability-transcription"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

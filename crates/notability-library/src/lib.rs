@@ -52,7 +52,6 @@ impl Library {
         let exports = folder("authoring/exports")?;
         folder("ml/scrawler")?;
         folder("ml/diffmath")?;
-        folder("ml/parakeet")?;
         ensure!(!root.join("ml/models").exists() && !root.join("ml/downloads").exists(), "Run tools/migrate-library.sh to consolidate the ML directories");
         let (raw, processed) = match legacy {
             Some(legacy) => {

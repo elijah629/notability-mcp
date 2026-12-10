@@ -16,22 +16,9 @@ struct FileConfig {
     library: Settings,
     #[serde(default)]
     mcp: ServerConfig,
+    transcription: Option<notability_transcription::Settings>,
     #[serde(default)]
     handwriting: BTreeMap<String, Style>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AudioPaths {
-    ffmpeg: Option<PathBuf>,
-    whisper_cli: Option<PathBuf>,
-    model: PathBuf,
-    #[serde(default)]
-    use_gpu: bool,
-    #[serde(default)]
-    default_backend: crate::audio::Backend,
-    parakeet_cli: Option<PathBuf>,
-    parakeet_models_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +31,6 @@ struct ServerConfig {
     browser_downloads: bool,
     #[serde(default)]
     warm_models: bool,
-    transcription: Option<AudioPaths>,
     #[serde(default = "default_retention")]
     export_retention_seconds: u64,
     #[serde(default)]
@@ -53,7 +39,7 @@ struct ServerConfig {
 
 fn default_retention() -> u64 { 86_400 }
 impl Default for ServerConfig {
-    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, warm_models: false, transcription: None, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
+    fn default() -> Self { Self { listen: None, public_url: None, oauth: None, browser_downloads: false, warm_models: false, export_retention_seconds: default_retention(), upload_hosts: Vec::new() } }
 }
 
 #[derive(Deserialize)]
@@ -97,21 +83,7 @@ impl Config {
             file.library.legacy_note_root.as_deref(),
         )?;
         anyhow::ensure!((3600..=604800).contains(&file.mcp.export_retention_seconds), "Export retention must be 1 hour to 7 days");
-        let audio = file.mcp.transcription.map(|paths| {
-            let resolve = |path: PathBuf| {
-                if path.components().count() == 1 { path } else { base.join(path) }
-            };
-            crate::audio::Engine {
-                ffmpeg: resolve(paths.ffmpeg.unwrap_or_else(|| "ffmpeg".into())),
-                whisper: resolve(paths.whisper_cli.unwrap_or_else(|| "whisper-cli".into())),
-                model: base.join(paths.model),
-                use_gpu: paths.use_gpu,
-                default_backend: paths.default_backend,
-                parakeet: paths.parakeet_cli.map(resolve),
-                parakeet_models: paths.parakeet_models_dir.map(|path| base.join(path))
-                    .unwrap_or_else(|| library.models.clone()),
-            }
-        });
+        let audio = file.transcription.map(|paths| paths.resolve(base, &library.state));
         let handwriting = Models::new(library.models, library.styles, file.handwriting)?;
         Ok(Self {
             root: library.root,

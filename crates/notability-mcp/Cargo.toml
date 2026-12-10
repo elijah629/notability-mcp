@@ -11,6 +11,7 @@ metal = ["notability-handwriting/metal"]
 rocm = ["notability-handwriting/rocm"]
 
 [dependencies]
+notability-transcription = { path = "../notability-transcription" }
 notability-handwriting = { path = "../notability-handwriting", default-features = false }
 notability-library = { path = "../notability-library" }
 anyhow.workspace = true
