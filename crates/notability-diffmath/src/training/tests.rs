@@ -2,6 +2,19 @@ use super::*;
 use crate::config::Precision;
 
 #[test]
+fn latent_normalization_fits_real_tokens_and_keeps_constant_channels_invertible() -> Result<()> {
+    let mut stats = LatentStats::new(3);
+    stats.add(&[2., -4., 8., f32::NAN, 999., 999.], &[1, 0])?;
+    stats.add(&[6., 2., 8.], &[1])?;
+    let (mean, std) = stats.finish()?;
+    assert_eq!(stats.tokens, 2);
+    assert_eq!(mean, [4., -1., 8.]);
+    assert_eq!(std, [2., 3., 0.01]);
+    assert!(stats.add(&[f32::NAN, 0., 0.], &[1]).is_err());
+    Ok(())
+}
+
+#[test]
 fn latent_cache_key_survives_embedding_frozen_vae_in_dit_checkpoint() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let standalone = temp.path().join("vae.safetensors");
@@ -65,7 +78,7 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     cfg.dit.training.batch_size = 1;
     cfg.dit.training.seed = 42;
     cfg.dit.training.save_every = 100;
-    cfg.dit.training.validate_every = 100;
+    cfg.dit.training.validate_every = 1;
     cfg.dit.cache_latents = false;
     cfg.dit.prefetch_batches = 0;
     cfg.dit.sampling.every = 0;
@@ -74,19 +87,20 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     fs::create_dir_all(&folder)?;
     cfg.data.max_points = 32;
     cfg.data.max_tokens = 8;
-    cfg.data.point_spacing = 0.1;
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         File::create(folder.join("mathwriting-2024.tgz"))?,
         flate2::Compression::fast(),
     ));
-    for (split, symbol) in [("train", "x"), ("valid", "y")] {
+    for i in 1..=32 {
+        let symbol = if i % 2 == 0 { "x" } else { "y" };
+        let height = f64::from(i) / 32.;
         let xml = format!(
-            r#"<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">{symbol}</annotation><trace>0 0, 1 1, 2 2</trace></ink>"#
+            r#"<ink xmlns="http://www.w3.org/2003/InkML"><annotation type="normalizedLabel">{symbol}</annotation><trace>0 0, 1 {height}, 2 0</trace></ink>"#
         );
         let mut header = tar::Header::new_gnu();
         header.set_size(xml.len() as u64);
         header.set_mode(0o644);
-        tar.append_data(&mut header, format!("{split}/ink.inkml"), xml.as_bytes())?;
+        tar.append_data(&mut header, format!("train/{i}.inkml"), xml.as_bytes())?;
     }
     tar.into_inner()?.finish()?;
     cfg.data.database = corpus::prepare_selected(&cfg.data, &["mathwriting".into()])?;
@@ -165,6 +179,8 @@ fn personal_run_loads_dit_and_vae_without_base_optimizer_state() -> Result<()> {
     train_on(&cfg, Stage::Dit, false, Some(&settings), &mut log, |_| {
         Ok(Gpu::test_cpu())
     })?;
+    let report = fs::read_to_string(run.join("train.log"))?;
+    assert!(report.contains("length_mae") && report.contains("length_bias"), "{report}");
     let personal_file = Archive::open(&run)?;
     let personal = personal_file.tensors()?;
     let saved = decode(&personal)?;
@@ -247,12 +263,12 @@ fn progress_samples_keep_the_same_prompts_at_each_step() -> Result<()> {
     let dit = MathDit::load(&ModelWeights::new(&weights, false, false), &model, tokens.len(), device)?;
     let weights = Parameters::new(None, "vae", device);
     let frozen = FrozenVae {
-        model: MathVae::load(
+        model: FrozenModel::Fixed(Box::new(MathVae::load(
             &ModelWeights::new(&weights, false, false),
             &model,
             tokens.len(),
             device,
-        )?,
+        )?)),
         weights,
         mean: Tensor::zeros([8], device),
         std: Tensor::ones([8], device),
@@ -308,7 +324,7 @@ fn migration_metadata_only_preserves_checkpoint_bytes() -> Result<()> {
     legacy_manifest["stage"] = serde_json::json!("vae");
     legacy_manifest["model"].as_object_mut().unwrap().remove("adaptive");
     checkpoint::save(&legacy, vec![("manifest".into(), Entry::bytes(serde_json::to_vec(&legacy_manifest)?))])?;
-    let error = adaptive_corpus(&cfg, &legacy).unwrap_err();
+    let error = checkpoint_corpus(&cfg, &legacy, Stage::AdaptiveVae).unwrap_err();
     assert!(error.to_string().contains("legacy VAE execution is retired"));
     let run = tmp.path().join("vae-fixture");
     fs::create_dir(&run)?;

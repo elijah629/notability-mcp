@@ -107,7 +107,7 @@ macro_rules! input_fields {
             valid,
             tree,
             counts,
-            point_counts,
+            length_targets,
             condition_drop,
             time,
             noise

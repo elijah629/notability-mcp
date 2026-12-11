@@ -29,6 +29,7 @@ Usage: nix run .#notability-train -- <action>
   import --sets a,b   Import archives directly to binary SQLite (CPU only)
   status RUN Show saved step and checkpoint provenance (no GPU)
   model vae <operation>        Train, resume, evaluate, or inspect the adaptive VAE
+  model dit <operation>        Train or resume DiT with a timed adaptive VAE
   model --help                 Model command reference
   prepare --sets a,b   Build the selected combined corpus
   inspect --sets a,b [--vocab PATH]   Show full combined corpus statistics
@@ -42,8 +43,18 @@ Relative paths are based at library/ml/diffmath when that directory exists.";
 const MODEL_USAGE: &str = "\
 Usage: notability-train model <vae|dit> <operation>
 
-Use model vae --help for training and evaluation.
-Existing DiT checkpoints support status and migrate.";
+Use model vae --help or model dit --help.";
+
+const DIT_USAGE: &str = "\
+Usage: notability-train model dit <operation>
+
+  train --vae CHECKPOINT [--size compact|diffmath] [--batch-size N] [--accumulation-steps N]\n    [--steps N] [--raw-latents] [--train-length-features] [--sample-every N] [--no-cache] [--cpu]
+  resume RUN [--steps N] [--sample-every N] [--no-cache] [--cpu]
+  status RUN
+  migrate RUN --sets NAME[,NAME...] [--vocab PATH]
+
+The VAE checkpoint selects the training corpus. Batch size is per microbatch.
+Steps are total optimizer updates; training is uncapped by default.";
 
 const ADAPTIVE_USAGE: &str = "\
 Usage: notability-train model vae <operation>
@@ -55,6 +66,18 @@ Usage: notability-train model vae <operation>
   migrate RUN --sets NAME[,NAME...] [--vocab PATH]
 
 Steps are total optimizer updates. Training is uncapped by default.";
+
+enum DitOperation {
+    Train {
+        vae: PathBuf,
+        batch_size: Option<usize>,
+        accumulation: Option<usize>,
+        size: config::DitSize,
+        raw_latents: bool,
+        train_length_features: bool,
+    },
+    Resume(PathBuf),
+}
 
 enum AdaptiveOperation {
     Train { sets: Vec<String>, steps: Option<usize>, batch_size: Option<usize> },
@@ -100,6 +123,7 @@ enum Action {
     ModelStatus(Stage, PathBuf),
     Migrate(Stage, PathBuf, Vec<String>, Option<PathBuf>),
     Adaptive(AdaptiveOperation, bool, bool),
+    Dit(DitOperation, Option<usize>, bool, bool, Option<usize>),
     SelectedCorpus(String, Vec<String>, Option<PathBuf>),
     ExportInference(PathBuf),
     Help(&'static str),
@@ -231,12 +255,12 @@ impl Action {
             Some("--help" | "-h") => return Ok(Self::Help(MODEL_USAGE)),
             _ => bail!("{MODEL_USAGE}"),
         };
-        let operation = args.next().context(MODEL_USAGE)?;
+        let operation = args.next().context(DIT_USAGE)?;
         let operation = operation.to_str().context("operation must be UTF-8")?;
-        if matches!(operation, "--help" | "-h") { return Ok(Self::Help(MODEL_USAGE)); }
+        if matches!(operation, "--help" | "-h") { return Ok(Self::Help(DIT_USAGE)); }
         let mut rest: Vec<OsString> = args.collect();
         if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
-            return Ok(Self::Help(MODEL_USAGE));
+            return Ok(Self::Help(DIT_USAGE));
         }
         let take_path = |rest: &mut Vec<OsString>| -> Result<PathBuf> {
             ensure!(!rest.is_empty() && !rest[0].is_empty() && !rest[0].as_encoded_bytes().starts_with(b"--"), "expected a run/checkpoint path");
@@ -252,10 +276,72 @@ impl Action {
             let (sets, vocab) = parse_corpus_flags(rest.into_iter())?;
             return Ok(Self::Migrate(stage, run, sets, vocab));
         }
-        match operation {
-            "train" | "resume" | "fine_tune" | "fine-tune" | "finetune" | "evaluate" => bail!(training::DIT_PAUSED),
-            _ => bail!("unknown model operation {operation:?}"),
+        ensure!(matches!(operation, "train" | "resume"), "unknown model operation {operation:?}");
+        let run = if operation == "resume" { Some(take_path(&mut rest)?) } else { None };
+        let mut vae = None;
+        let mut steps = None;
+        let mut batch_size = None;
+        let mut cpu = false;
+        let mut no_cache = false;
+        let mut train_length_features = false;
+        let mut size = None;
+        let mut raw_latents = false;
+        let mut accumulation = None;
+        let mut sample_every = None;
+        let mut rest = rest.into_iter();
+        while let Some(arg) = rest.next() {
+            let option = arg.to_str().context("option must be UTF-8")?;
+            match option {
+                "--cpu" if !cpu => { cpu = true; continue; }
+                "--no-cache" if !no_cache => { no_cache = true; continue; }
+                "--raw-latents" if run.is_none() && !raw_latents => { raw_latents = true; continue; }
+                "--train-length-features" if run.is_none() && !train_length_features => {
+                    train_length_features = true;
+                    continue;
+                }
+                _ => {}
+            }
+            let (flag, inline) = option.split_once('=').map_or((option, None), |(flag, value)| (flag, Some(value)));
+            let value = inline.map(OsString::from).or_else(|| rest.next())
+                .filter(|value| !value.is_empty() && !value.as_encoded_bytes().starts_with(b"--"))
+                .with_context(|| format!("{flag} requires a value"))?;
+            let positive = || -> Result<usize> {
+                let value = value.to_str().context("limit must be UTF-8")?.parse()?;
+                ensure!(value > 0, "{flag} must be positive");
+                Ok(value)
+            };
+            match flag {
+                "--vae" if run.is_none() && vae.is_none() => vae = Some(value.into()),
+                "--size" if run.is_none() && size.is_none() => {
+                    size = Some(match value.to_str() {
+                        Some("compact") => config::DitSize::Compact,
+                        Some("diffmath") => config::DitSize::DiffMath,
+                        _ => bail!("--size must be compact or diffmath"),
+                    });
+                }
+                "--accumulation-steps" if run.is_none() && accumulation.is_none() => accumulation = Some(positive()?),
+                "--sample-every" if sample_every.is_none() => sample_every = Some(positive()?),
+                "--steps" if steps.is_none() => steps = Some(positive()?),
+                "--batch-size" if run.is_none() && batch_size.is_none() => {
+                    let size = positive()?;
+                    ensure!(size <= 32766, "--batch-size must be at most 32766");
+                    batch_size = Some(size);
+                }
+                _ => bail!("unknown or repeated option {flag} for {operation}"),
+            }
         }
+        let request = match run {
+            Some(run) => DitOperation::Resume(run),
+            None => DitOperation::Train {
+                vae: vae.context("--vae is required")?,
+                batch_size,
+                accumulation,
+                size: size.unwrap_or_default(),
+                raw_latents,
+                train_length_features,
+            },
+        };
+        Ok(Self::Dit(request, steps, cpu, no_cache, sample_every))
     }
 }
 
@@ -366,7 +452,7 @@ fn run() -> Result<()> {
                     training::train_adaptive(&settings, false, cpu)?;
                 }
                 AdaptiveOperation::Resume { run, steps } => {
-                    if let Some(path) = training::adaptive_corpus(&settings, &run)? {
+                    if let Some(path) = training::checkpoint_corpus(&settings, &run, stage)? {
                         settings.data.database = path;
                     }
                     settings.data.train_splits = vec!["train".into()];
@@ -375,7 +461,7 @@ fn run() -> Result<()> {
                     training::train_adaptive(&settings, true, cpu)?;
                 }
                 AdaptiveOperation::Evaluate { checkpoint, split, max_batches } => {
-                    if let Some(path) = training::adaptive_corpus(&settings, &checkpoint)? {
+                    if let Some(path) = training::checkpoint_corpus(&settings, &checkpoint, stage)? {
                         settings.data.database = path;
                     }
                     settings.evaluation.checkpoint = Some(checkpoint);
@@ -384,6 +470,40 @@ fn run() -> Result<()> {
                     training::evaluate_adaptive(&settings, cpu)?;
                 }
             }
+        }
+        Action::Dit(request, steps, cpu, no_cache, sample_every) => {
+            let (checkpoint, stage) = match &request {
+                DitOperation::Train { vae, .. } => (vae, Stage::AdaptiveVae),
+                DitOperation::Resume(run) => (run, Stage::Dit),
+            };
+            if let Some(path) = training::checkpoint_corpus(&settings, checkpoint, stage)? {
+                settings.data.database = path;
+            }
+            settings.data.train_splits = vec!["train".into()];
+            settings.dit.cache_latents = !no_cache;
+            settings.dit.training.steps = steps;
+            let resume = match request {
+                DitOperation::Train { vae, batch_size, accumulation, size, raw_latents, train_length_features } => {
+                    settings.dit.apply_size(size);
+                    settings.dit.standardize_latents = !raw_latents;
+                    if let Some(steps) = accumulation { settings.dit.accumulation_steps = steps; }
+                    settings.dit.model.train_length_features = train_length_features;
+                    let meta = corpus::metadata(&settings.data.database)?;
+                    let sets: Vec<_> = meta.datasets.into_keys().collect();
+                    let run = generated_run(Stage::Dit, &sets)?;
+                    crate::term_out!("Run: {}", run.display());
+                    settings.dit.training.run = Some(run);
+                    settings.dit.vae_checkpoint = Some(vae);
+                    if let Some(size) = batch_size { settings.dit.training.batch_size = size; }
+                    false
+                }
+                DitOperation::Resume(run) => {
+                    settings.dit.training.run = Some(run);
+                    true
+                }
+            };
+            if let Some(every) = sample_every { settings.dit.sampling.enable_fixed_probes(every); }
+            training::train_dit(&settings, resume, cpu)?;
         }
         Action::Help(_) => unreachable!(),
     }
@@ -422,10 +542,47 @@ mod tests {
         let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
         assert!(matches!(parse(&["dit", "status", "runs/dit-old"])?, Action::ModelStatus(Stage::Dit, _)));
         assert!(parse(&["dit", "train", "--sets", "mathwriting"]).is_err());
-        assert!(parse(&["dit", "resume", "runs/dit-old"]).is_err());
+        assert!(matches!(parse(&["dit", "resume", "runs/dit-test", "--steps=2"])?, Action::Dit(DitOperation::Resume(_), Some(2), false, false, None)));
+        assert!(matches!(
+            parse(&["dit", "train", "--vae=runs/adaptive-vae-test", "--batch-size=4", "--steps", "1", "--cpu", "--no-cache"])?,
+            Action::Dit(DitOperation::Train { batch_size: Some(4), .. }, Some(1), true, true, None)
+        ));
         assert!(parse(&["vae", "fine_tune", "runs/vae-old"]).is_err());
         assert!(Action::parse("train_vae", std::iter::empty()).is_err());
         assert!(parse(&["adaptive-vae", "train", "--sets", "mathwriting"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dit_training_can_opt_into_shared_length_gradients() -> Result<()> {
+        let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
+        assert!(matches!(
+            parse(&["dit", "train", "--vae", "runs/vae", "--train-length-features"])?,
+            Action::Dit(DitOperation::Train { train_length_features: true, .. }, None, false, false, None)
+        ));
+        assert!(parse(&["dit", "resume", "runs/dit", "--train-length-features"]).is_err());
+        assert!(parse(&["dit", "train", "--vae", "runs/vae", "--train-length-features", "--train-length-features"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn full_dit_preserves_shape_and_cli_overrides() -> Result<()> {
+        let parse = |args: &[&str]| Action::parse("model", args.iter().copied().map(OsString::from));
+        assert!(matches!(
+            parse(&["dit", "train", "--vae", "runs/vae", "--size=diffmath", "--batch-size=2", "--accumulation-steps=4", "--raw-latents", "--sample-every=1000"])?,
+            Action::Dit(DitOperation::Train {
+                size: config::DitSize::DiffMath, batch_size: Some(2), accumulation: Some(4), raw_latents: true, ..
+            }, None, false, false, Some(1000))
+        ));
+        for option in ["--size=diffmath", "--accumulation-steps=4", "--raw-latents"] {
+            assert!(parse(&["dit", "resume", "runs/dit", option]).is_err());
+        }
+        let mut dit = config::Dit::default();
+        dit.apply_size(config::DitSize::DiffMath);
+        dit.validate()?;
+        dit.model.validate()?;
+        assert_eq!((dit.model.width, dit.model.layers, dit.model.heads), (768, 16, 12));
+        assert!(dit.model.dit_rope);
         Ok(())
     }
 

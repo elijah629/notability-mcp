@@ -20,7 +20,29 @@ Pass `--device-packing` on `train` or `resume` to try GPU-side boundary indexing
 
 The router trains against a default budget of 16 latent tokens per 100 input points across a batch. Each expression gets its own count and segment boundaries from learned scores, with a minimum of one token. The packed record includes two bytes per token for its duration in points, which the decoder uses to place the token along the trajectory. Evaluation reports packed bytes and compares held-out token counts on inputs with exactly the same point count and different pen-lift counts or amounts of turning. Earlier adaptive checkpoints still support evaluation. Start a fresh run to train with timed compression.
 
-Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `bc0a573`. DiT training is paused until it supports the adaptive VAE's packed tokens. Existing DiT checkpoints can still be exported for the deployed runtime.
+Existing fixed-rate checkpoints can be benchmarked using the trainer at commit `bc0a573`. The adaptive VAE evaluator also reports reconstruction metrics for the longest point-count batches separately.
+
+## Train the DiT
+
+Choose a trained timed adaptive VAE checkpoint and start a fresh DiT run. The trainer fits per-channel centering and scaling on selected training ink, using real latent tokens including their log duration features. It caches standardized latents for training and validation, embeds the statistics with the frozen VAE, and reverses the transform before decoding generated ink. Resuming uses the checkpoint's statistics, so start a fresh run to apply standardization to a DiT previously trained with identity statistics.
+
+```sh
+nix run .#notability-train -- model dit train --vae runs/YOUR-ADAPTIVE-VAE-RUN --batch-size 32
+nix run .#notability-train -- model dit resume runs/YOUR-DIT-RUN
+```
+
+The `diffmath` size preset uses a 768-wide, 16-block DiT with rotary attention and 12 heads. It matches the published MathDiT backbone scale, but still uses this repository's conditioning and frozen adaptive VAE. It starts with microbatches of 8 and eight accumulation passes (64 examples per optimizer update); override either independently for your GPU. The original compact size remains the default.
+
+```sh
+nix run .#notability-train -- model dit train --vae runs/YOUR-ADAPTIVE-VAE-RUN \
+  --size diffmath --batch-size 8 --accumulation-steps 8 --raw-latents \
+  --steps 1000 --sample-every 500
+nix run .#notability-train -- model dit resume runs/YOUR-DIT-RUN --steps 5000 --sample-every 1000
+```
+
+`--raw-latents` keeps the older compact run's identity normalization as a control; omit it to fit statistics. This choice is baked into each checkpoint. Resume automatically uses that checkpoint's model shape, microbatch, accumulation, and normalization. Changing shapes or normalization requires a fresh run.
+
+DiT validation reports denoising loss at high noise and length prediction error in latent tokens. Positive length bias means the predicted median length runs long. `--sample-every` stores fixed-seed SVG probes next to the checkpoints so notation quality can be judged directly. Compare loss only between runs using the same latent scaling.
 
 ## Deploy to a Mac
 

@@ -25,6 +25,7 @@ use crate::{
     hip_graph::{self, PackedReplay},
     model::{
         Loss, ModelConfig,
+        adaptive::AdaptiveVae,
         dit::{Inputs, MathDit, TableCache},
         vae::MathVae,
     },
@@ -147,8 +148,13 @@ fn decode(archive: &SafeTensors<'_>) -> Result<Manifest> {
     Ok(manifest)
 }
 
+enum FrozenModel {
+    Adaptive(Box<AdaptiveVae>),
+    Fixed(Box<MathVae>),
+}
+
 struct FrozenVae<'a> {
-    model: MathVae,
+    model: FrozenModel,
     weights: Parameters<'a>,
     mean: Tensor<1>,
     std: Tensor<1>,
@@ -165,49 +171,141 @@ impl<'a> FrozenVae<'a> {
             .as_ref()
             .context("DiT checkpoint is missing VAE metadata")?;
         metadata.model.validate()?;
-        ensure!(
-            metadata.model.latent == manifest.model.latent,
-            "VAE and DiT latent dimensions differ"
-        );
-        let weights = Parameters::new(Some(archive), "vae", device);
-        let model = MathVae::load(
-            &ModelWeights::new(&weights, false, false),
-            &metadata.model,
-            metadata.tokens.len(),
-            device,
-        )?;
-        let channels = metadata.model.latent as usize;
-        let mean = checkpoint::float(archive, "latent.mean", [channels], device)?;
-        let std = checkpoint::float(archive, "latent.std", [channels], device)?;
-        Ok(Self {
-            model,
-            weights,
-            mean,
-            std,
-        })
+        let embedded = archive.tensor("latent.mean").is_ok();
+        let weights = Parameters::new(Some(archive), if embedded { "vae" } else { "model" }, device);
+        let model = Self::load_model(&weights, metadata, device)?;
+        let channels = manifest.model.latent as usize;
+        let expected = match &model {
+            FrozenModel::Adaptive(_) => AdaptiveVae::diffusion_channels(),
+            FrozenModel::Fixed(_) => metadata.model.latent as usize,
+        };
+        ensure!(expected == channels, "VAE and DiT latent dimensions differ");
+        let (mean, std) = if embedded {
+            (checkpoint::float(archive, "latent.mean", [channels], device)?,
+             checkpoint::float(archive, "latent.std", [channels], device)?)
+        } else {
+            (Tensor::zeros([channels], device), Tensor::ones([channels], device))
+        };
+        Ok(Self { model, weights, mean, std })
     }
 
-    fn encode(&self, ink: Tensor<3>) -> (Tensor<3>, Tensor<2, Bool>) {
-        let (mean, _, valid) = self.model.encode(ink);
+    fn load_model(weights: &Parameters<'_>, metadata: &VaeMetadata, device: &Device) -> Result<FrozenModel> {
+        let compute = ModelWeights::new(weights, false, false);
+        if metadata.model.adaptive.is_some() {
+            Ok(FrozenModel::Adaptive(Box::new(AdaptiveVae::load(&compute, &metadata.model, device)?)))
+        } else {
+            Ok(FrozenModel::Fixed(Box::new(MathVae::load(&compute, &metadata.model, metadata.tokens.len(), device)?)))
+        }
+    }
+
+    fn adaptive(&self) -> bool {
+        matches!(&self.model, FrozenModel::Adaptive(_))
+    }
+
+    fn encode(&self, ink: Tensor<3>) -> Result<(Tensor<3>, Tensor<2, Bool>)> {
+        let (mean, valid) = self.encode_raw(ink)?;
         let clean = (mean - self.mean.clone().unsqueeze::<3>()) / self.std.clone().unsqueeze::<3>();
-        (clean * valid.clone().float().unsqueeze_dim::<3>(2), valid)
+        Ok((clean * valid.clone().float().unsqueeze_dim::<3>(2), valid))
+    }
+
+    fn encode_raw(&self, ink: Tensor<3>) -> Result<(Tensor<3>, Tensor<2, Bool>)> {
+        let (mean, valid) = match &self.model {
+            FrozenModel::Adaptive(model) => model.encode_diffusion(ink)?,
+            FrozenModel::Fixed(model) => {
+                let (mean, _, valid) = model.encode(ink);
+                (mean, valid)
+            }
+        };
+        Ok((mean, valid))
+    }
+
+    fn fit_stats(&mut self, source: &mut BatchSource, device: &Device, log: &mut RunLog) -> Result<()> {
+        let channels = self.mean.dims()[0];
+        let mut stats = LatentStats::new(channels);
+        let available = source.batches();
+        let batches = available.min(64);
+        log.line(format_args!("Fitting DiT normalization on {batches} training batches spanning the point-count range"))?;
+        for i in 0..batches {
+            ensure!(!STOP.load(Ordering::Relaxed), "latent statistics fitting interrupted");
+            let index = (2 * i + 1) * available / (2 * batches);
+            let ink = source.stroke_batch(index, device, false)?;
+            let (latent, valid) = self.encode_raw(ink)?;
+            let [latent, valid]: [TensorData; 2] = Transaction::default()
+                .register(latent)
+                .register(valid.int())
+                .try_execute()?
+                .try_into()
+                .ok()
+                .context("incomplete latent statistics readback")?;
+            stats.add(latent.as_slice::<f32>()?, valid.convert::<i64>().as_slice::<i64>()?)?;
+        }
+        let (mean, std) = stats.finish()?;
+        let min = std.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = std.iter().copied().fold(0., f32::max);
+        log.line(format_args!("DiT normalization: {} real tokens, channel std {min:.4}..{max:.4}", stats.tokens))?;
+        self.mean = Tensor::from_data(TensorData::new(mean, [channels]), device);
+        self.std = Tensor::from_data(TensorData::new(std, [channels]), device);
+        Ok(())
     }
 
     fn inference(&self, manifest: &Manifest, device: &Device) -> Result<FrozenVae<'static>> {
         let weights = self.weights.inference();
         let metadata = manifest.vae.as_ref().context("missing VAE metadata")?;
-        let model = MathVae::load(
-            &ModelWeights::new(&weights, false, false),
-            &metadata.model,
-            metadata.tokens.len(),
-            device,
-        )?;
+        let model = Self::load_model(&weights, metadata, device)?;
         Ok(FrozenVae {
             model,
             weights,
             mean: self.mean.clone().without_autodiff(),
             std: self.std.clone().without_autodiff(),
         })
+    }
+
+    fn decoder(&self) -> Decoder<'_> {
+        let vae = match &self.model {
+            FrozenModel::Adaptive(vae) => sampling::DecodeModel::Adaptive(vae),
+            FrozenModel::Fixed(vae) => sampling::DecodeModel::Fixed(vae),
+        };
+        Decoder { vae, mean: &self.mean, std: &self.std }
+    }
+}
+
+struct LatentStats {
+    tokens: usize,
+    sum: Vec<f64>,
+    squared: Vec<f64>,
+}
+
+impl LatentStats {
+    fn new(channels: usize) -> Self {
+        Self { tokens: 0, sum: vec![0.; channels], squared: vec![0.; channels] }
+    }
+
+    fn add(&mut self, latents: &[f32], valid: &[i64]) -> Result<()> {
+        ensure!(latents.len() == valid.len() * self.sum.len(), "invalid latent statistics shape");
+        for (row, &valid) in latents.chunks_exact(self.sum.len()).zip(valid) {
+            if valid == 0 {
+                continue;
+            }
+            for ((sum, squared), &value) in self.sum.iter_mut().zip(&mut self.squared).zip(row) {
+                ensure!(value.is_finite(), "non-finite encoder latent");
+                let value = f64::from(value);
+                *sum += value;
+                *squared += value * value;
+            }
+            self.tokens += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(self.tokens > 0, "no real training latents for normalization");
+        let tokens = self.tokens as f64;
+        Ok(self.sum.iter().zip(&self.squared).map(|(&sum, &squared)| {
+            let mean = sum / tokens;
+            // Keep the transform invertible for constant or nearly constant channels.
+            let std = (squared / tokens - mean * mean).max(0.).sqrt().max(0.01);
+            (mean as f32, std as f32)
+        }).unzip())
     }
 }
 
@@ -268,7 +366,7 @@ impl Net {
         device_packing: bool,
         device: &Device,
         tables: &mut TableCache,
-    ) -> Result<(Loss, usize)> {
+    ) -> Result<(Loss, usize, Option<Tensor<1>>)> {
         let net = match self {
             Self::Adaptive(net) => {
                 let Batch::Strokes(ink) = batch else { unreachable!() };
@@ -278,7 +376,7 @@ impl Net {
                 } else {
                     net.loss(ink, train, step)?
                 };
-                return Ok((loss, rows));
+                return Ok((loss, rows, None));
             }
             Self::Dit(net) => net,
         };
@@ -286,7 +384,7 @@ impl Net {
         let (clean, valid, tree, counts, point_counts) = match batch {
             Batch::Ink((ink, tree, counts)) => {
                 let points = ink.clone().select_dim::<2>(2, 3).sum_dim(1).squeeze_dim(1);
-                let (clean, valid) = vae.encode(ink);
+                let (clean, valid) = vae.encode(ink)?;
                 (clean, valid, tree, counts, points)
             }
             Batch::Latent(batch) => (
@@ -311,15 +409,16 @@ impl Net {
             device,
             net.diffusion_steps(),
             net.condition_dropout(),
+            vae.adaptive(),
         );
         let inputs = if train { inputs.bucketed() } else { inputs };
         let table = tables.get(&inputs, || Ok(net)).expect("loaded DiT model");
-        let out = net.forward(&inputs, &table);
+        let out = net.forward(&inputs, &table, !train);
         let loss = Loss {
             total: out.total,
             metrics: vec![("diffusion", out.diffusion), ("length_nll", out.length_nll)],
         };
-        Ok((loss, rows))
+        Ok((loss, rows, out.validation_totals))
     }
 }
 
@@ -329,6 +428,7 @@ fn dit_inputs(
     device: &Device,
     diffusion_steps: usize,
     condition_dropout: f64,
+    adaptive: bool,
 ) -> Inputs {
     let rows = batch.clean.dims()[0];
     let steps = diffusion_steps as f64;
@@ -341,12 +441,17 @@ fn dit_inputs(
     } else {
         Tensor::<1, Bool>::full([rows], false, device)
     };
+    let output_lengths = if adaptive {
+        batch.valid.clone().float().sum_dim(1).squeeze_dim(1)
+    } else {
+        batch.points
+    };
     Inputs {
         clean: batch.clean,
         valid: batch.valid,
         tree: batch.tree,
         counts: batch.count,
-        point_counts: batch.points,
+        length_targets: output_lengths,
         condition_drop,
         time,
         noise,
@@ -521,11 +626,14 @@ fn cache_keys(
     frozen: &FrozenVae<'_>,
 ) -> Result<Vec<String>> {
     let mut digest = Sha256::new();
+    // Gradient routing does not change the cached ink latents or prompt graphs.
+    let mut cache_model = manifest.model.clone();
+    cache_model.train_length_features = false;
     digest.update(serde_json::to_vec(&(
         &manifest.corpus,
         &manifest.tokens,
         &manifest.vae,
-        &manifest.model,
+        &cache_model,
     ))?);
     // Cached graphs contain vocabulary IDs, so invalidate them only when alias
     // resolution changes a symbol in this corpus. Unaffected runs keep their caches.
@@ -545,6 +653,9 @@ fn cache_keys(
     };
     let mut current = digest.clone();
     current.update(b"burn-0.22.1-rocm-fp32");
+    if frozen.adaptive() {
+        current.update(b"adaptive-timed-log-duration-v1");
+    }
     let mut keys = vec![hash_cache_tensors(
         current.clone(),
         archive,
@@ -605,6 +716,7 @@ fn validation(
     device: &Device,
 ) -> Result<String> {
     let mut metrics = Metrics::default();
+    let mut validation_totals: Option<Tensor<1>> = None;
     let mut tables = TableCache::default();
     let batches = max_batches.min(source.batches());
     for i in 0..batches {
@@ -615,7 +727,7 @@ fn validation(
         } else {
             load_ink_batch(source, index, device, false, false, matches!(net, Net::Adaptive(_)))?
         };
-        let (loss, _) = net.loss(
+        let (loss, _, totals) = net.loss(
             batch,
             frozen,
             step,
@@ -625,18 +737,38 @@ fn validation(
             &mut tables,
         )?;
         metrics.add(&loss, 1.);
+        if let Some(totals) = totals {
+            let totals = totals.without_autodiff();
+            validation_totals = Some(match validation_totals.take() {
+                Some(previous) => previous + totals,
+                None => totals,
+            });
+        }
     }
-    metrics.text(batches as f64)
+    let mut report = metrics.text(batches as f64)?;
+    if let Some(validation_totals) = validation_totals {
+        let data = validation_totals.try_into_data_as::<f32>()?;
+        let values = data.as_slice::<f32>()?;
+        if values[1] > 0. {
+            report.push_str(&format!("  high_noise_diffusion {:.5}", values[0] / values[1]));
+        }
+        report.push_str(&format!(
+            "  length_mae {:.3}  length_bias {:+.3}", values[2] / values[4], values[3] / values[4]
+        ));
+    }
+    Ok(report)
 }
-
-pub const DIT_PAUSED: &str = "DiT execution is paused until it supports adaptive VAE tokens";
 
 /// Recover the exact immutable union used by a run, without asking the caller
 /// to repeat the original --sets.
-pub fn adaptive_corpus(cfg: &Config, run: &Path) -> Result<Option<PathBuf>> {
+pub fn checkpoint_corpus(cfg: &Config, run: &Path, stage: Stage) -> Result<Option<PathBuf>> {
     let archive = Archive::open(run)?;
     let saved = decode(&archive.tensors()?)?;
-    ensure!(saved.stage == Stage::AdaptiveVae, "expected an adaptive VAE checkpoint; legacy VAE execution is retired");
+    ensure!(
+        saved.stage != Stage::FixedRateVae || stage != Stage::AdaptiveVae,
+        "expected an adaptive VAE checkpoint; legacy VAE execution is retired"
+    );
+    ensure!(saved.stage == stage, "expected a {} checkpoint", stage.name());
     if corpus::metadata(&cfg.data.database).is_ok_and(|meta| meta.fingerprint == saved.corpus) {
         return Ok(None);
     }
@@ -755,6 +887,10 @@ pub fn train_adaptive(cfg: &Config, resume: bool, cpu: bool) -> Result<()> {
     train_run_on(cfg, Stage::AdaptiveVae, resume, None, |runtime| adaptive_device(cpu, runtime))
 }
 
+pub fn train_dit(cfg: &Config, resume: bool, cpu: bool) -> Result<()> {
+    train_run_on(cfg, Stage::Dit, resume, None, |runtime| adaptive_device(cpu, runtime))
+}
+
 fn train_run_on(
     cfg: &Config,
     stage: Stage,
@@ -762,7 +898,7 @@ fn train_run_on(
     finetune: Option<&Finetune>,
     device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
 ) -> Result<()> {
-    ensure!(stage == Stage::AdaptiveVae, "{DIT_PAUSED}");
+    ensure!(stage != Stage::FixedRateVae, "fixed-rate VAE training is retired");
     let training = cfg.stage(stage);
     training.validate_run(stage)?;
     let run = training.run(stage);
@@ -792,7 +928,6 @@ fn train_on(
     log: &mut RunLog,
     device_for: impl FnOnce(&Runtime) -> Result<Gpu>,
 ) -> Result<()> {
-    ensure!(stage == Stage::AdaptiveVae || (cfg!(test) && stage == Stage::Dit), "{DIT_PAUSED}");
     let training = cfg.stage(stage);
     let data = &cfg.data;
     let dit = &cfg.dit;
@@ -848,9 +983,11 @@ fn train_on(
     let previous = resume.then(|| Archive::open(&latest)).transpose()?;
     let previous = previous.as_ref().map(Archive::tensors).transpose()?;
     let saved = previous.as_ref().map(decode).transpose()?;
-    let batch_size = match (&saved, stage) {
-        (Some(saved), Stage::AdaptiveVae) => saved.batch_size,
-        _ => training.batch_size,
+    let batch_size = saved.as_ref().map_or(training.batch_size, |saved| saved.batch_size);
+    let accumulation_steps = if stage == Stage::Dit {
+        saved.as_ref().map_or(accumulation_steps, |saved| saved.accumulation_steps)
+    } else {
+        accumulation_steps
     };
     ensure!(
         (1..=32766).contains(&batch_size)
@@ -863,6 +1000,22 @@ fn train_on(
             saved.finetune.is_some() == finetune.is_some(),
             "checkpoint fine-tuning provenance does not match the requested run"
         );
+    }
+    let vae_archive = dit.vae_checkpoint.as_deref().filter(|_| stage == Stage::Dit && !resume)
+        .map(Archive::open).transpose()?;
+    let vae_archive = vae_archive.as_ref().map(Archive::tensors).transpose()?;
+    let vae_manifest = vae_archive.as_ref().map(decode).transpose()?;
+    if stage == Stage::Dit && finetune.is_none() {
+        if resume {
+            ensure!(saved.as_ref().and_then(|saved| saved.vae.as_ref())
+                .is_some_and(|vae| vae.model.adaptive.is_some()), "resume requires an adaptive DiT checkpoint");
+        } else {
+            let vae = vae_manifest.as_ref().context("DiT training requires --vae CHECKPOINT")?;
+            ensure!(vae.stage == Stage::AdaptiveVae && vae.step > 0
+                && vae.model.adaptive.as_ref().is_some_and(|routing| routing.timed_segments && routing.target_rate.is_some()),
+                "DiT requires a trained timed adaptive VAE");
+            ensure!(vae.corpus == corpus.fingerprint, "DiT and VAE corpus must match");
+        }
     }
     let base_path = finetune
         .filter(|_| !resume)
@@ -917,8 +1070,20 @@ fn train_on(
         (corpus_tokens, corpus.max_points, corpus.max_tokens)
     };
     let mut model =
-        inherited.map_or_else(|| cfg.model(stage), |source| source.model.clone());
+        saved.as_ref().filter(|_| stage == Stage::Dit).or(inherited)
+            .map_or_else(|| cfg.model(stage), |source| source.model.clone());
     model.dit_rope &= stage == Stage::Dit;
+    if stage == Stage::Dit {
+        if let Some(saved) = &saved {
+            model.train_length_features = saved.model.train_length_features;
+        }
+        if model.train_length_features {
+            log.line(format_args!("Length loss trains shared prompt features"))?;
+        }
+    }
+    if vae_manifest.is_some() {
+        model.latent = AdaptiveVae::diffusion_channels() as i64;
+    }
     model.validate()?;
     ensure!(model.adaptive.is_some() == (stage == Stage::AdaptiveVae), "model family mismatch");
     if stage == Stage::AdaptiveVae {
@@ -967,7 +1132,10 @@ fn train_on(
         model,
         optimizer,
         dit_adamw: stage == Stage::Dit,
-        vae: inherited.and_then(|source| source.vae.clone()),
+        vae: vae_manifest.as_ref().map(|vae| VaeMetadata {
+            model: vae.model.clone(),
+            tokens: vae.tokens.clone(),
+        }).or_else(|| inherited.and_then(|source| source.vae.clone())),
         finetune: origin,
         selection,
         batch_size,
@@ -988,7 +1156,11 @@ fn train_on(
         ensure!(saved.max_points == manifest.max_points && saved.max_tokens == manifest.max_tokens, "checkpoint point/token limits changed");
         manifest.migrations = saved.migrations;
         if let Some(vae) = saved.vae {
-            manifest.model.latent = vae.model.latent;
+            manifest.model.latent = if vae.model.adaptive.is_some() {
+                AdaptiveVae::diffusion_channels() as i64
+            } else {
+                vae.model.latent
+            };
             manifest.vae = Some(vae);
         }
         ensure!(
@@ -1024,7 +1196,7 @@ fn train_on(
         return log.line(format_args!("Run already reached step {}.", manifest.step));
     }
     let frozen_archive = if stage == Stage::Dit {
-        Some(previous.as_ref().or(base.as_ref()).context("DiT requires a checkpoint with an embedded VAE")?)
+        Some(previous.as_ref().or(base.as_ref()).or(vae_archive.as_ref()).context("DiT requires a VAE checkpoint")?)
     } else {
         None
     };
@@ -1093,7 +1265,7 @@ fn train_on(
         manifest.dit_adamw,
         previous.as_ref(),
     )?;
-    let frozen = frozen_archive
+    let mut frozen = frozen_archive
         .map(|archive| FrozenVae::load(archive, &manifest, &device))
         .transpose()?;
     log.line(format_args!(
@@ -1113,6 +1285,24 @@ fn train_on(
         }
     ))?;
     catch_interrupts()?;
+    if vae_archive.is_some() && !dit.standardize_latents {
+        log.line(format_args!("DiT normalization: disabled (raw VAE latents)"))?;
+    }
+    if vae_archive.is_some() && dit.standardize_latents
+        && let Some(frozen) = &mut frozen
+    {
+        // Fit statistics independently of the DiT microbatch size.
+        let mut calibration = BatchSource::new(
+            &data.database,
+            &manifest.selection.splits,
+            128,
+            manifest.selection.seed,
+            &manifest.tokens,
+            manifest.selection.fraction,
+            manifest.selection.max_examples,
+        )?;
+        frozen.fit_stats(&mut calibration, &device, log)?;
+    }
     let mut train_cache = None;
     let mut valid_cache = None;
     if dit.cache_latents
@@ -1125,16 +1315,20 @@ fn train_on(
                 .iter()
                 .find(|key| LatentCache::path(run, key, source).exists())
                 .unwrap_or(&keys[0]);
-            let path = LatentCache::prepare(
-                run,
-                key,
-                source,
-                &device,
-                channels,
-                |ink| frozen.encode(ink),
-                || STOP.load(Ordering::Relaxed),
-                log,
-            )?;
+            // Cache records are keyed by example ID, not by training batch.
+            // Only the frozen, small VAE runs here; avoid thousands of tiny GPU calls.
+            let path = source.with_batch_size(batch_size.max(128), |source| {
+                LatentCache::prepare(
+                    run,
+                    key,
+                    source,
+                    &device,
+                    channels,
+                    |ink| frozen.encode(ink),
+                    || STOP.load(Ordering::Relaxed),
+                    log,
+                )
+            })?;
             LatentCache::open(&path, channels)
         };
         train_cache = Some(prepare(&mut source)?);
@@ -1249,7 +1443,7 @@ fn train_on(
                 let (index, batch) = load_batch(start)?;
                 at = profile_boundary(profile, &device, at, &mut elapsed[0])?;
                 seed(&device, training.seed, index + 1);
-                let (loss, count) = Net::for_update(&mut net, &compute, &manifest, &device)?.loss(
+                let (loss, count, _) = Net::for_update(&mut net, &compute, &manifest, &device)?.loss(
                     batch,
                     frozen.as_ref(),
                     step,
@@ -1280,6 +1474,7 @@ fn train_on(
                                 &device,
                                 manifest.model.diffusion_timesteps as usize,
                                 manifest.model.condition_dropout,
+                                frozen.as_ref().is_some_and(FrozenVae::adaptive),
                             )
                         })
                         .collect(),
@@ -1416,7 +1611,12 @@ fn train_on(
                 &net,
                 frozen.as_ref(),
                 valid,
-                training.validation_batches,
+                if stage == Stage::Dit && manifest.model.width >= 768 {
+                    // Gradient accumulation should not shrink validation to a few dozen examples.
+                    training.validation_batches.max(1024_usize.div_ceil(batch_size))
+                } else {
+                    training.validation_batches
+                },
                 update,
                 cfg.evaluation.seed,
                 valid_cache.as_ref(),
@@ -1536,13 +1736,20 @@ pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
     let available = source.batches();
     let batches = eval.max_batches.unwrap_or(available).min(available);
     let mut metrics = Metrics::default();
+    let mut long_metrics = Metrics::default();
     let mut allocation = BTreeMap::<usize, Vec<Allocation>>::new();
     let mut examples = 0;
+    let mut long_examples = 0;
     for i in 0..batches {
-        let ink = source.stroke_batch(i * available / batches, &gpu.device, false)?;
+        let index = (2 * i + 1) * available / (2 * batches);
+        let ink = source.stroke_batch(index, &gpu.device, false)?;
         let [rows, width, _] = ink.dims();
         let (loss, counts) = net.evaluate(ink.clone(), manifest.step)?;
         metrics.add(&loss, rows as f64);
+        if index >= available * 3 / 4 {
+            long_metrics.add(&loss, rows as f64);
+            long_examples += rows;
+        }
         examples += rows;
         let input = ink.try_into_data_as::<f32>()?;
         for (row, tokens) in input.as_slice::<f32>()?.chunks_exact(width * 4).zip(counts) {
@@ -1554,6 +1761,10 @@ pub fn evaluate_adaptive(cfg: &Config, cpu: bool) -> Result<()> {
     }
     let metrics = metrics.text(examples as f64)?;
     crate::term_out!("{}  step {}  {metrics}", eval.split, manifest.step);
+    if long_examples > 0 {
+        let metrics = long_metrics.text(long_examples as f64)?;
+        crate::term_out!("{}  longest point-count batches ({long_examples} examples)  {metrics}", eval.split);
+    }
     report_allocation(&mut allocation, "pen lifts", |row| row.pen_lifts as f32);
     report_allocation(&mut allocation, "within-stroke turning", |row| row.turning);
     Ok(())
@@ -1662,7 +1873,7 @@ fn sample_progress(
             };
             match render_sample(
                 &prompt, &request, &svg, manifest.max_points, dit,
-                Decoder { vae: &frozen.model, mean: &frozen.mean, std: &frozen.std }, device,
+                frozen.decoder(), device,
             ) {
                 Ok(_) => saved += 1,
                 Err(error) => log.line(format_args!(

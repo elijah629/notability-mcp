@@ -59,6 +59,7 @@ impl Routing {
 }
 
 const CHANNELS: usize = 192;
+const DURATION_REFERENCE: f32 = 8.;
 const RATE_REFERENCE: f64 = 128.;
 const RATE_OVERSHOOT_WEIGHT: f64 = 4.;
 
@@ -610,6 +611,75 @@ impl AdaptiveVae {
         let rows = values.len() / CHANNELS;
         let packed = Tensor::from_data(TensorData::new(values, [rows, CHANNELS]), device);
         Ok(self.decode(packed, &layout))
+    }
+
+    pub(crate) fn diffusion_channels() -> usize {
+        CHANNELS + 1
+    }
+
+    /// The last feature is log segment duration, centered at eight points.
+    /// Training and generation use the same learned partition representation.
+    #[cfg(feature = "training")]
+    pub(crate) fn encode_diffusion(&self, ink: Tensor<3>) -> Result<(Tensor<3>, Tensor<2, Bool>)> {
+        ensure!(self.routing.timed_segments, "DiT requires timed adaptive tokens");
+        let [batch, width, _] = ink.dims();
+        let device = ink.device();
+        let valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
+        let hidden = self.features(ink, &valid);
+        let probabilities = activation::sigmoid(self.logits(hidden.clone(), &valid));
+        let lengths = valid.float().sum_dim(1);
+        // One readback for shape and routing. Posterior features stay on the device.
+        let routing = Tensor::cat(vec![lengths, probabilities], 1).try_into_data_as::<f32>()?;
+        let rows = routing.as_slice::<f32>()?.chunks_exact(width + 1);
+        let points: Vec<_> = rows.clone().map(|row| row[0] as usize).collect();
+        ensure!(points.iter().all(|&n| n > 0), "empty ink in DiT batch");
+        let scores: Vec<_> = rows.flat_map(|row| row[1..].iter().copied()).collect();
+        let partition = Partition::from_probabilities(&points, width, &scores, &self.routing);
+        let mean = self
+            .posterior
+            .forward(partition.pool(hidden))
+            .cast(FloatDType::F32)
+            .slice_dim(1, 0..CHANNELS);
+        let durations: Vec<_> = partition
+            .layout
+            .durations
+            .iter()
+            .map(|&n| (n as f32 / DURATION_REFERENCE).ln())
+            .collect();
+        let rows = durations.len();
+        let durations = Tensor::from_data(TensorData::new(durations, [rows, 1]), &device);
+        let packed = Tensor::cat(vec![mean, durations], 1);
+        let (length, slots) = partition.layout.token_slots();
+        let channels = Self::diffusion_channels();
+        let padded = Tensor::zeros([batch * length, channels], &device)
+            .select_assign(0, Tensor::from_data(slots.as_slice(), &device), packed, IndexingUpdateOp::Add)
+            .reshape([batch, length, channels]);
+        Ok((padded, prefix_mask(&partition.layout.counts, length, &device)))
+    }
+
+    pub(crate) fn decode_diffusion(&self, latent: Tensor<3>, max_points: usize) -> Result<Tensor<3>> {
+        let [batch, count, channels] = latent.dims();
+        ensure!(self.routing.timed_segments && batch == 1 && count > 0
+            && count <= max_points && channels == Self::diffusion_channels(), "invalid adaptive DiT output shape");
+        let raw = latent.clone().select_dim::<2>(2, CHANNELS).try_into_data_as::<f32>()?;
+        let mut durations = Vec::with_capacity(count);
+        let mut capacity = max_points - count;
+        // Reserve one point for every token, then shrink excess proportionally.
+        let extras: Vec<_> = raw.as_slice::<f32>()?.iter()
+            .map(|&value| if value.is_finite() {
+                (DURATION_REFERENCE * value.clamp(-12., (max_points as f32 / DURATION_REFERENCE).ln()).exp())
+                    .round().max(1.) as usize - 1
+            } else { 0 }).collect();
+        let mut remaining: usize = extras.iter().sum();
+        for extra in extras {
+            let used = if remaining > capacity { extra * capacity / remaining } else { extra };
+            durations.push(1 + used);
+            capacity -= used;
+            remaining -= extra;
+        }
+        let points = durations.iter().sum();
+        let packed = latent.slice_dim(2, 0..CHANNELS).reshape([count, CHANNELS]);
+        Ok(self.decode(packed, &Layout { points: vec![points], counts: vec![count], durations }))
     }
 
     fn records(&self, mean: Tensor<2>, layout: &Layout) -> Result<Vec<Vec<u8>>> {
@@ -1266,6 +1336,43 @@ mod tests {
         assert_eq!(partition.layout.counts, [1, 3]);
         assert_eq!(partition.starts, [0, 6, 8, 10]);
         assert_eq!(partition.ends, [4, 7, 9, 10]);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn diffusion_tokens_round_trip_with_learned_durations() -> Result<()> {
+        let device = Device::flex();
+        let weights = Parameters::new(None, "model", &device);
+        let model = AdaptiveVae::load(
+            &ModelWeights::new(&weights, false, false),
+            &config(),
+            &device,
+        )?;
+        let ink = Tensor::from_data(
+            [[[0., 0., 1., 1.], [0.4, 1., 0., 1.], [0.8, 0., 1., 1.], [0., 0., 0., 0.]]],
+            &device,
+        );
+        let (latent, valid) = model.encode_diffusion(ink.clone())?;
+        let tokens = valid.int().sum().try_into_scalar::<i64>()? as usize;
+        assert_eq!(latent.dims(), [1, tokens, AdaptiveVae::diffusion_channels()]);
+
+        let point_valid = ink.clone().select_dim::<2>(2, 3).not_equal_elem(0.);
+        let hidden = model.features(ink, &point_valid);
+        let scores = activation::sigmoid(model.logits(hidden.clone(), &point_valid))
+            .try_into_data_as::<f32>()?;
+        let partition = Partition::from_probabilities(&[3], 4, scores.as_slice()?, &model.routing);
+        let mean = model.posterior.forward(partition.pool(hidden)).slice_dim(1, 0..CHANNELS);
+        let expected = model.decode(mean, &partition.layout);
+        let decoded = model.decode_diffusion(latent.clone(), 32)?;
+        assert_eq!(decoded.dims(), [1, 3, 3]);
+        assert_close(&values(decoded), &values(expected));
+
+        let excessive = Tensor::cat(
+            vec![latent.slice_dim(2, 0..CHANNELS), Tensor::full([1, tokens, 1], 100., &device)],
+            2,
+        );
+        assert_eq!(model.decode_diffusion(excessive, 5)?.dims(), [1, 5, 3]);
+        Ok(())
     }
 
     #[test]

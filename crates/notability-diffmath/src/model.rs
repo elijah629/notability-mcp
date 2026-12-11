@@ -25,6 +25,8 @@ pub struct ModelConfig {
     pub dit_rope: bool,
     pub condition_dropout: f64,
     pub length_weight: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub train_length_features: bool,
 }
 
 impl Default for ModelConfig {
@@ -50,6 +52,7 @@ impl Default for ModelConfig {
             dit_rope: false,
             condition_dropout: 0.1,
             length_weight: 0.05,
+            train_length_features: false,
         }
     }
 }

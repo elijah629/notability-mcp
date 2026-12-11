@@ -15,6 +15,7 @@ use crate::checkpoint::{self, Archive, ModelWeights, Parameters};
 use crate::{
     model::{
         ModelConfig,
+        adaptive::AdaptiveVae,
         dit::{MathDit, SampleOptions},
         vae::MathVae,
     },
@@ -54,8 +55,13 @@ impl InferenceManifest {
     }
 }
 
+pub(crate) enum DecodeModel<'a> {
+    Adaptive(&'a AdaptiveVae),
+    Fixed(&'a MathVae),
+}
+
 pub(crate) struct Decoder<'a> {
-    pub vae: &'a MathVae,
+    pub vae: DecodeModel<'a>,
     pub mean: &'a Tensor<1>,
     pub std: &'a Tensor<1>,
 }
@@ -89,9 +95,15 @@ impl Default for SampleRequest {
 }
 
 #[cfg(feature = "inference")]
+enum InferenceVae {
+    Adaptive(Box<AdaptiveVae>),
+    Fixed(Box<MathVae>),
+}
+
+#[cfg(feature = "inference")]
 pub struct Runner {
     dit: MathDit,
-    vae: MathVae,
+    vae: InferenceVae,
     mean: Tensor<1>,
     std: Tensor<1>,
     vocab: HashMap<String, i64>,
@@ -129,18 +141,22 @@ impl Runner {
             .vae
             .context("DiT checkpoint is missing VAE metadata")?;
         metadata.model.validate()?;
-        ensure!(
-            metadata.model.latent == saved.model.latent,
-            "VAE and DiT latent dimensions differ"
-        );
         let weights = Parameters::new(Some(&archive), "vae", device);
-        let vae = MathVae::load(
-            &ModelWeights::new(&weights, false, false),
-            &metadata.model,
-            metadata.tokens.len(),
-            device,
-        )?;
-        let channels = metadata.model.latent as usize;
+        let weights = ModelWeights::new(&weights, false, false);
+        let (vae, channels) = if metadata.model.adaptive.is_some() {
+            (
+                InferenceVae::Adaptive(Box::new(AdaptiveVae::load(&weights, &metadata.model, device)?)),
+                AdaptiveVae::diffusion_channels(),
+            )
+        } else {
+            (
+                InferenceVae::Fixed(Box::new(MathVae::load(
+                    &weights, &metadata.model, metadata.tokens.len(), device,
+                )?)),
+                metadata.model.latent as usize,
+            )
+        };
+        ensure!(channels == saved.model.latent as usize, "VAE and DiT latent dimensions differ");
         let mean = checkpoint::float(&archive, "latent.mean", [channels], device)?;
         let std = checkpoint::float(&archive, "latent.std", [channels], device)?;
         Ok(Self {
@@ -157,7 +173,10 @@ impl Runner {
 
     fn decoder(&self) -> Decoder<'_> {
         Decoder {
-            vae: &self.vae,
+            vae: match &self.vae {
+                InferenceVae::Adaptive(vae) => DecodeModel::Adaptive(vae),
+                InferenceVae::Fixed(vae) => DecodeModel::Fixed(vae),
+            },
             mean: &self.mean,
             std: &self.std,
         }
@@ -268,7 +287,10 @@ fn generate_points(
     let count = Tensor::from_data(TensorData::new(vec![prompt.count], [1]), device);
     let seed = request.seed.unwrap_or_else(rand::random);
     device.seed(seed);
+    let adaptive = matches!(&decoder.vae, DecodeModel::Adaptive(_));
+    ensure!(!adaptive || request.points.is_none(), "adaptive DiT predicts its own point count");
     let options = SampleOptions {
+        adaptive,
         max_points,
         steps: request.steps as usize,
         points: request.points.map(|points| points as usize),
@@ -291,9 +313,11 @@ fn generate_points(
     let (latent, valid, points) = generated?;
     let latent =
         latent * decoder.std.clone().unsqueeze::<3>() + decoder.mean.clone().unsqueeze::<3>();
-    let ink = crate::profile::measure("math.vae.submit", || {
-        decoder.vae.decode(latent, valid).slice([0..1, 0..points, 0..3])
-    });
+    let ink = crate::profile::measure("math.vae.submit", || match decoder.vae {
+        DecodeModel::Adaptive(vae) => vae.decode_diffusion(latent, max_points),
+        DecodeModel::Fixed(vae) => Ok(vae.decode(latent, valid).slice([0..1, 0..points, 0..3])),
+    })?;
+    let points = ink.dims()[1];
     let coords = ink.clone().slice([0..1, 0..points, 0..2]);
     let pen = activation::sigmoid(ink.slice([0..1, 0..points, 2..3]));
     let data = crate::profile::measure("math.readback", || -> Result<Vec<f32>> {

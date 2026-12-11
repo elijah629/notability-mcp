@@ -230,8 +230,16 @@ fn validate_splits(splits: &[String], allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum DitSize {
+    #[default]
+    Compact,
+    DiffMath,
+}
+
 #[derive(Debug)]
 pub struct Dit {
+    pub vae_checkpoint: Option<PathBuf>,
     pub training: Training,
     pub sampling: DitSampling,
     pub model: ModelConfig,
@@ -240,6 +248,7 @@ pub struct Dit {
     pub microbatch_pack: usize,
     pub hip_graph: bool,
     pub cache_latents: bool,
+    pub standardize_latents: bool,
     pub prefetch_batches: usize,
     pub pin_prefetched_batches: bool,
 }
@@ -247,6 +256,7 @@ pub struct Dit {
 impl Default for Dit {
     fn default() -> Self {
         Self {
+            vae_checkpoint: None,
             training: Training::default(),
             sampling: DitSampling::default(),
             model: ModelConfig::default(),
@@ -255,6 +265,7 @@ impl Default for Dit {
             microbatch_pack: 1,
             hip_graph: false,
             cache_latents: false,
+            standardize_latents: true,
             prefetch_batches: 2,
             pin_prefetched_batches: false,
         }
@@ -262,6 +273,18 @@ impl Default for Dit {
 }
 
 impl Dit {
+    pub fn apply_size(&mut self, size: DitSize) {
+        if matches!(size, DitSize::DiffMath) {
+            // Match MathDiT's backbone scale, not its distinct conditioning network or VAE.
+            self.model.width = 768;
+            self.model.layers = 16;
+            self.model.heads = 12;
+            self.model.dit_rope = true;
+            self.training.batch_size = 8;
+            self.accumulation_steps = 8;
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.microbatch_pack > 0 && self.microbatch_pack <= self.accumulation_steps,
@@ -315,6 +338,20 @@ impl Default for DitSampling {
 }
 
 impl DitSampling {
+    pub fn enable_fixed_probes(&mut self, every: usize) {
+        self.every = every;
+        self.steps = 32;
+        self.seed = 42;
+        self.expressions = [
+            "3x^2-2x+1=0",
+            r"\frac{a+b}{c-d}",
+            r"\sqrt{x^2+y^2}",
+            r"x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}",
+            r"\frac{x^2+2x+1}{x+1}=x+1",
+            r"\int_0^1\frac{x^2+1}{\sqrt{1+x^2}}\,dx=\frac{\sqrt{2}+\ln(1+\sqrt{2})}{2}",
+        ].into_iter().map(str::to_owned).collect();
+    }
+
     fn validate(&self) -> Result<()> {
         if self.every == 0 {
             return Ok(());

@@ -35,6 +35,7 @@ struct GraphMixer {
     attention: Attention,
     length_first: Linear,
     length_last: Linear,
+    train_length_features: bool,
 }
 
 pub(super) struct Encoding {
@@ -64,7 +65,9 @@ impl GraphEncoder {
             symbol: embedding(archive, "model.graph.symbol.weight", vocabulary, width)?,
             relation: embedding(archive, "model.graph.relation.weight", RELATIONS, width)?,
             depth: embedding(archive, "model.graph.depth.weight", MAX_DEPTH + 1, width)?,
-            mixer: GraphMixer::load(archive, width, config.heads as usize, device)?,
+            mixer: GraphMixer::load(
+                archive, width, config.heads as usize, config.train_length_features, device,
+            )?,
         })
     }
 
@@ -112,6 +115,7 @@ impl GraphMixer {
         archive: &ModelWeights<'_, '_>,
         width: usize,
         heads: usize,
+        train_length_features: bool,
         device: &Device,
     ) -> Result<Self> {
         Ok(Self {
@@ -166,6 +170,7 @@ impl GraphMixer {
                 true,
                 device,
             )?,
+            train_length_features,
         })
     }
 
@@ -203,10 +208,12 @@ impl GraphMixer {
             .sum_dim(1)
             .squeeze_dim::<2>(1)
             / valid.clone().float().sum_dim(1).clamp_min(1.);
+        // The baseline keeps length supervision out of the shared prompt encoder.
+        let length_features = if self.train_length_features { pooled } else { pooled.detach() };
         let length = self
             .length_last
             .forward(activation::silu(self.length_first.forward(Tensor::cat(
-                vec![pooled.detach(), counts.log1p().unsqueeze_dim::<2>(1)],
+                vec![length_features, counts.log1p().unsqueeze_dim::<2>(1)],
                 1,
             ))))
             .cast(FloatDType::F32);
@@ -232,4 +239,40 @@ fn embedding(
     Ok(nn::Embedding {
         weight: burn::module::Param::initialized(burn::module::ParamId::new(), weight),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::Parameters;
+
+    #[test]
+    fn length_loss_can_train_shared_prompt_features() -> Result<()> {
+        let device = Device::flex();
+        for train_length_features in [false, true] {
+            let config = ModelConfig {
+                width: 32,
+                heads: 4,
+                train_length_features,
+                ..Default::default()
+            };
+            let master = Parameters::new(None, "model", &device);
+            let weights = ModelWeights::new(&master, true, false);
+            let encoder = GraphEncoder::load(&weights, &config, 32, 16, &device)?;
+            let tree = Tensor::from_data([[[2i64, 0, 0, 0], [3, 1, 1, 1]]], &device);
+            let positions = encoder.positions(super::super::super::layers::indices(4, &device));
+            let encoding = encoder.forward(tree, Tensor::from_data([2.], &device), positions);
+            let distance = (encoding.location - 12_f64.ln()) * encoding.log_scale.clone().neg().exp();
+            let length_nll = (distance.square() * 0.5 + encoding.log_scale).mean();
+            weights.accumulate(length_nll.backward());
+            let gradients = weights.finish();
+            assert!(gradients.contains_key("graph.length_head.last.weight"));
+            let symbol_gradient = gradients.get("graph.symbol.weight");
+            assert_eq!(symbol_gradient.is_some(), train_length_features);
+            if let Some(gradient) = symbol_gradient {
+                assert!(gradient.clone().abs().sum().try_into_scalar::<f32>()? > 0.);
+            }
+        }
+        Ok(())
+    }
 }

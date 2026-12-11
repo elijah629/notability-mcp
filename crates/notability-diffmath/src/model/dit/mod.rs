@@ -29,7 +29,7 @@ pub struct Inputs {
     pub valid: Tensor<2, Bool>,
     pub tree: Tensor<3, Int>,
     pub counts: Tensor<1>,
-    pub point_counts: Tensor<1>,
+    pub length_targets: Tensor<1>,
     pub condition_drop: Tensor<1, Bool>,
     pub time: Tensor<1>,
     pub noise: Tensor<3>,
@@ -101,7 +101,7 @@ impl Inputs {
             valid: cat!(valid),
             tree: cat!(tree),
             counts: cat!(counts),
-            point_counts: cat!(point_counts),
+            length_targets: cat!(length_targets),
             condition_drop: cat!(condition_drop),
             time: cat!(time),
             noise: cat!(noise),
@@ -111,6 +111,7 @@ impl Inputs {
 
 pub struct Loss {
     pub diffusion: Tensor<1>,
+    pub validation_totals: Option<Tensor<1>>,
     pub length_nll: Tensor<1>,
     pub total: Tensor<1>,
 }
@@ -191,14 +192,27 @@ impl MathDit {
         })
     }
 
-    pub fn forward(&self, input: &Inputs, tables: &Tables<'_>) -> Loss {
-        let (prediction, nll) = self.predict(input, tables);
+    pub fn forward(&self, input: &Inputs, tables: &Tables<'_>, validation: bool) -> Loss {
+        let (prediction, nll, log_length) = self.predict(input, tables);
         let (error, mask) = Self::masked_error(input, &prediction);
+        let validation_totals = validation.then(|| {
+            // Near the start of sampling, little ink structure survives in the input.
+            let high_noise = input.time.clone().greater_equal_elem(0.75).float().unsqueeze_dim::<2>(1);
+            let channels = input.clean.dims()[2] as f64;
+            let count = (mask.clone() * high_noise.clone()).sum() * channels;
+            let sum = (error.clone() * high_noise.unsqueeze_dim::<3>(2)).sum();
+            let length_error = log_length.exp().round().clamp_min(1.) - input.length_targets.clone();
+            let length_mae = length_error.clone().abs().sum();
+            let length_bias = length_error.sum();
+            let rows = Tensor::full([1], input.length_targets.dims()[0] as f64, &input.clean.device());
+            Tensor::cat(vec![sum, count, length_mae, length_bias, rows], 0)
+        });
         let diffusion = error.sum() / (mask.sum() * input.clean.dims()[2] as f64).clamp_min(1.);
         let length_nll = nll.mean();
         let total = diffusion.clone() + length_nll.clone() * self.length_weight;
         Loss {
             diffusion,
+            validation_totals,
             length_nll,
             total,
         }
@@ -211,7 +225,7 @@ impl MathDit {
         groups: &[usize],
         total_rows: usize,
     ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
-        let (prediction, nll) = self.predict(input, tables);
+        let (prediction, nll, _) = self.predict(input, tables);
         let (error, mask) = Self::masked_error(input, &prediction);
         let [batch, positions, channels] = input.clean.dims();
         // Reduce to one value per row before slicing. Each slice's backward
@@ -259,7 +273,7 @@ impl MathDit {
         (error, mask)
     }
 
-    fn predict(&self, input: &Inputs, tables: &Tables<'_>) -> (Tensor<3>, Tensor<1>) {
+    fn predict(&self, input: &Inputs, tables: &Tables<'_>) -> (Tensor<3>, Tensor<1>, Tensor<1>) {
         let encoding = timing::measure("graph_encoder", || self.graph.forward(
             input.tree.clone(),
             input.counts.clone(),
@@ -296,13 +310,14 @@ impl MathDit {
             },
             tables.denoiser,
         ));
-        let distance = (input.point_counts.clone().log() - encoding.location)
+        let distance = (input.length_targets.clone().log() - encoding.location.clone())
             * encoding.log_scale.clone().neg().exp();
-        (prediction, distance.square() * 0.5 + encoding.log_scale)
+        (prediction, distance.square() * 0.5 + encoding.log_scale, encoding.location)
     }
 }
 
 pub struct SampleOptions {
+    pub adaptive: bool,
     pub max_points: usize,
     pub steps: usize,
     pub points: Option<usize>,
@@ -324,19 +339,19 @@ impl MathDit {
         let range = indices(keys, &device);
         let positions = self.graph.positions(range.clone());
         let graph = self.graph.forward(tree, count.clone(), positions);
-        let points = match opts.points {
+        let output_length = match opts.points {
             Some(value) => value,
             None => {
-                let noise = Tensor::random([1], Distribution::Normal(0., 1.), &device);
+                let length_noise = Tensor::random([1], Distribution::Normal(0., 1.), &device);
                 let estimated = (graph.location
-                    + noise * graph.log_scale.exp() * opts.length_variation)
+                    + length_noise * graph.log_scale.exp() * opts.length_variation)
                     .clamp(0., (opts.max_points as f64).ln())
                     .exp()
                     .try_into_scalar::<f32>()?;
                 (estimated.round() as usize).clamp(1, opts.max_points)
             }
         };
-        let length = points.div_ceil(4);
+        let length = if opts.adaptive { output_length } else { output_length.div_ceil(4) };
         let channels = self.denoiser.latent();
         let valid = Tensor::<2, Bool>::ones([1, length], &device);
         let mut latent =
@@ -393,6 +408,6 @@ impl MathDit {
             let residual = (latent - estimate.clone() * signal.max(0.)) / noise.max(1e-5);
             latent = estimate * next_signal.max(0.) + residual * next_noise;
         }
-        Ok((latent, valid, points))
+        Ok((latent, valid, output_length))
     }
 }

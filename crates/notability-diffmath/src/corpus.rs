@@ -606,6 +606,16 @@ impl BatchSource {
         self.plan[range].to_vec()
     }
 
+    pub(crate) fn with_batch_size<T>(&mut self, batch_size: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        debug_assert!((1..=32766).contains(&batch_size));
+        let original = std::mem::replace(&mut self.batch_size, batch_size);
+        self.epoch = None;
+        let result = f(self);
+        self.batch_size = original;
+        self.epoch = None;
+        result
+    }
+
     pub fn selection_ids(&self) -> &[i64] {
         &self.ids
     }

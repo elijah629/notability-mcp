@@ -30,12 +30,12 @@ pub struct LatentCache {
     channels: usize,
 }
 
-type Record = (usize, usize, i64, Vec<u8>, Vec<u8>);
+type Record = (usize, usize, usize, i64, Vec<u8>, Vec<u8>);
 
 impl LatentCache {
     pub fn path(directory: &Path, key: &str, source: &BatchSource) -> PathBuf {
         let mut digest = Sha256::new();
-        digest.update(b"diffmath-latent-cache-v1");
+        digest.update(b"diffmath-latent-cache-v2");
         digest.update(key.as_bytes());
         for id in source.selection_ids() {
             digest.update(id.to_le_bytes());
@@ -54,7 +54,7 @@ impl LatentCache {
         source: &mut BatchSource,
         device: &Device,
         channels: usize,
-        mut encode: impl FnMut(Tensor<3>) -> (Tensor<3>, Tensor<2, Bool>),
+        mut encode: impl FnMut(Tensor<3>) -> Result<(Tensor<3>, Tensor<2, Bool>)>,
         stopped: impl Fn() -> bool,
         log: &mut RunLog,
     ) -> Result<PathBuf> {
@@ -84,12 +84,12 @@ impl LatentCache {
             .tempfile_in(directory)?;
         let mut db = Connection::open(tmp.path())?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;
-            CREATE TABLE latents (id INTEGER PRIMARY KEY, points INTEGER NOT NULL,
+            CREATE TABLE latents (id INTEGER PRIMARY KEY, points INTEGER NOT NULL, length INTEGER NOT NULL,
             tokens INTEGER NOT NULL, symbols INTEGER NOT NULL, z BLOB NOT NULL, graph BLOB NOT NULL);")?;
         let transaction = db.transaction()?;
         {
             let mut insert =
-                transaction.prepare("INSERT INTO latents VALUES (?, ?, ?, ?, ?, ?)")?;
+                transaction.prepare("INSERT INTO latents VALUES (?, ?, ?, ?, ?, ?, ?)")?;
             for index in 0..source.batches() {
                 ensure!(
                     !stopped(),
@@ -98,7 +98,7 @@ impl LatentCache {
                 let ids = source.batch_ids(index, false);
                 let (ink, tree, count) = source.batch(index, device, false)?;
                 let points = ink.clone().select_dim::<2>(2, 3).int().sum_dim(1);
-                let (clean, valid) = encode(ink);
+                let (clean, valid) = encode(ink)?;
                 let lengths = valid.int().sum_dim(1);
                 let tokens = tree
                     .clone()
@@ -134,7 +134,7 @@ impl LatentCache {
                 for (row, id) in ids.iter().enumerate() {
                     let n = lengths[row] as usize * channels;
                     ensure!(
-                        lengths[row] == (points[row] + 3) / 4,
+                        (1..=points[row]).contains(&lengths[row]) && n <= z_stride,
                         "latent length differs from point count"
                     );
                     let z_bytes: Vec<u8> = z[row * z_stride..row * z_stride + n]
@@ -149,6 +149,7 @@ impl LatentCache {
                     insert.execute(params![
                         id,
                         points[row],
+                        lengths[row],
                         tokens[row],
                         counts[row],
                         z_bytes,
@@ -176,19 +177,19 @@ impl LatentCache {
     pub fn batch_shape(&self, ids: &[i64]) -> Result<(usize, usize)> {
         let placeholders = vec!["?"; ids.len()].join(",");
         let sql =
-            format!("SELECT max(points), max(tokens) FROM latents WHERE id IN ({placeholders})");
-        let (points, tokens): (usize, usize) = self
+            format!("SELECT max(length), max(tokens) FROM latents WHERE id IN ({placeholders})");
+        let (length, tokens): (usize, usize) = self
             .db
             .prepare_cached(&sql)?
             .query_row(params_from_iter(ids), |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok((points.div_ceil(4), tokens))
+        Ok((length, tokens))
     }
 
     pub fn batch(&self, ids: &[i64], device: &Device, pin: bool) -> Result<LatentBatch> {
         ensure!(!ids.is_empty(), "empty latent batch");
         let placeholders = vec!["?"; ids.len()].join(",");
         let sql = format!(
-            "SELECT id, points, tokens, symbols, z, graph FROM latents WHERE id IN ({placeholders})"
+            "SELECT id, points, length, tokens, symbols, z, graph FROM latents WHERE id IN ({placeholders})"
         );
         let mut stmt = self.db.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(ids))?;
@@ -197,12 +198,12 @@ impl LatentCache {
         let mut max_tokens = 0;
         while let Some(row) = rows.next()? {
             let points: usize = row.get(1)?;
-            let tokens: usize = row.get(2)?;
-            let length = points.div_ceil(4);
-            let z: Vec<u8> = row.get(4)?;
-            let graph: Vec<u8> = row.get(5)?;
+            let length: usize = row.get(2)?;
+            let tokens: usize = row.get(3)?;
+            let z: Vec<u8> = row.get(5)?;
+            let graph: Vec<u8> = row.get(6)?;
             ensure!(
-                points > 0
+                (1..=points).contains(&length)
                     && tokens > 0
                     && z.len() == length * self.channels * 4
                     && graph.len() == tokens * 32,
@@ -210,7 +211,7 @@ impl LatentCache {
             );
             max_length = max_length.max(length);
             max_tokens = max_tokens.max(tokens);
-            records.insert(row.get(0)?, (points, tokens, row.get(3)?, z, graph));
+            records.insert(row.get(0)?, (points, length, tokens, row.get(4)?, z, graph));
         }
         let batch = ids.len();
         let mut clean = vec![0_f32; batch * max_length * self.channels];
@@ -219,8 +220,7 @@ impl LatentCache {
         let mut counts = Vec::with_capacity(batch);
         let mut points = Vec::with_capacity(batch);
         for (i, id) in ids.iter().enumerate() {
-            let (n, tokens, count, z, g) = records.remove(id).context("missing cached latent")?;
-            let length = n.div_ceil(4);
+            let (n, length, tokens, count, z, g) = records.remove(id).context("missing cached latent")?;
             let start = i * max_length * self.channels;
             for (dst, bytes) in clean[start..start + length * self.channels]
                 .iter_mut()
