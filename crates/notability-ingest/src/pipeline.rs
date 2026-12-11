@@ -12,7 +12,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::{
-    audio::{self, ModelIdentity, hash_bytes, hash_file},
+    audio::{self, hash_bytes, hash_file},
     config::Config,
     folders::{Folders, Resource},
     state::{State, now},
@@ -24,7 +24,6 @@ pub struct Worker<'a> {
     config: &'a Config,
     folders: Folders,
     state: State,
-    model: Option<ModelIdentity>,
 }
 
 pub struct Scan {
@@ -38,7 +37,6 @@ impl<'a> Worker<'a> {
             config,
             folders,
             state,
-            model: None,
         }
     }
 
@@ -233,13 +231,10 @@ impl<'a> Worker<'a> {
                 &audio::transcribe(
                     self.config,
                     &self.state,
-                    &mut self.model,
                     recording,
-                    scratch.path(),
-                    path,
                 )
                 .with_context(|| format!("Transcribe recording {}", index + 1))?
-                .markdown(),
+                .as_markdown(),
             );
             markdown.push('\n');
         }

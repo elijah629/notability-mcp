@@ -69,14 +69,19 @@ pub struct Progress {
     start_ms: u64,
     start_monotonic_ms: u64,
     total: usize,
+    kind: &'static str,
     timing: RefCell<Timing>,
 }
 
 impl Progress {
     pub fn start(config: &Config, boot: &str, total: usize) -> Result<Self> {
+        Self::start_tagged(config, boot, total, "composition")
+    }
+
+    pub fn start_tagged(config: &Config, boot: &str, total: usize, kind: &'static str) -> Result<Self> {
         let start_ms = unix_ms();
         let start_monotonic_ms = monotonic_ms();
-        let initial = json!({"status":"pending","boot":boot,"started_at_ms":start_ms,
+        let initial = json!({"status":"pending","kind":kind,"boot":boot,"started_at_ms":start_ms,
             "start_monotonic_ms":start_monotonic_ms,
             "progress":{"phase":"preparing","completed_units":0,"total_units":total}});
         let id = library::artifact(config, |stage| publish(stage, &initial, true))?;
@@ -87,6 +92,7 @@ impl Progress {
             start_ms,
             start_monotonic_ms,
             total,
+            kind,
             timing: RefCell::new(Timing {
                 phase: "preparing",
                 phase_start: Instant::now(),
@@ -141,7 +147,7 @@ impl Progress {
     }
     fn state(&self) -> Value {
         let t = self.timing.borrow();
-        json!({"status":"pending","boot":self.boot,"started_at_ms":self.start_ms,
+        json!({"status":"pending","kind":self.kind,"boot":self.boot,"started_at_ms":self.start_ms,
             "start_monotonic_ms":self.start_monotonic_ms,"estimate_at_ms":t.estimate_at_ms,
             "progress":{"phase":t.phase,"completed_units":t.completed,"total_units":self.total,
             "estimated_render_seconds_remaining":t.remaining_seconds,
@@ -178,7 +184,7 @@ impl Progress {
         match result {
             Ok(result) => value["result"] = result,
             Err(error) => {
-                eprintln!("Composition failed: {error:#}");
+                eprintln!("Notability job failed: {error:#}");
                 value["error"] = json!(error.to_string());
             }
         }

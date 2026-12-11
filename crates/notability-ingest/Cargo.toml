@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+notability-transcription = { path = "../notability-transcription" }
 notability-library = { path = "../notability-library" }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

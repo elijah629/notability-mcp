@@ -133,7 +133,7 @@ impl Bundle {
         Ok(path)
     }
 
-    pub fn recordings(&mut self) -> Result<Vec<Recording>> {
+    fn recording_names(&mut self) -> Result<Vec<String>> {
         let session = self.session()?;
         let base = session
             .as_deref()
@@ -187,13 +187,33 @@ impl Bundle {
                     .unwrap_or(usize::MAX)
             });
         }
-        files
-            .into_iter()
-            .map(|name| {
-                let path = self.extract(&name)?;
-                let name = name.rsplit('/').next().unwrap_or(&name).to_owned();
-                Ok(Recording { name, path })
-            })
+        Ok(files)
+    }
+
+    fn extract_recording(&mut self, name: &str) -> Result<Recording> {
+        let path = self.extract(name)?;
+        let name = name.rsplit('/').next().unwrap_or(name).to_owned();
+        Ok(Recording { name, path })
+    }
+
+    pub fn recordings(&mut self) -> Result<Vec<Recording>> {
+        self.recording_names()?
+            .iter()
+            .map(|name| self.extract_recording(name))
             .collect()
+    }
+
+    pub fn recording(&mut self, number: usize) -> Result<(Recording, usize)> {
+        let names = self.recording_names()?;
+        let name = number
+            .checked_sub(1)
+            .and_then(|i| names.get(i))
+            .with_context(|| {
+                format!(
+                    "Recording {number} is unavailable; note has {} recording(s)",
+                    names.len()
+                )
+            })?;
+        Ok((self.extract_recording(name)?, names.len()))
     }
 }

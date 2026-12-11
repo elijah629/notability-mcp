@@ -98,7 +98,6 @@ for obsolete in [ml/'downloads/scrawler/diffink',ml/'models/diffink',ml/'diffink
 
 merge(ml/'models/scrawler',ml/'scrawler')
 merge(ml/'models/diffmath',ml/'diffmath')
-merge(ml/'models/parakeet',ml/'parakeet')
 merge(ml/'styles',ml/'scrawler/styles')
 for source in [ml/'downloads/scrawler/scrawler-downloads',ml/'models/.cache/scrawler-downloads',ml/'downloads/scrawler']:
     if source.is_dir():
@@ -172,7 +171,7 @@ if db_path.is_file():
         db.execute("UPDATE metadata SET value=? WHERE key='identity' AND value=?",(new_identity,old_identity))
         db.commit()
 
-for folder in ('notability','processed','authoring/exports','assets','state','ml/scrawler','ml/scrawler/styles','ml/parakeet','ml/diffmath/data','ml/diffmath/prepared','ml/diffmath/runs'):
+for folder in ('notability','processed','authoring/exports','assets','state','ml/scrawler','ml/scrawler/styles','ml/diffmath/data','ml/diffmath/prepared','ml/diffmath/runs'):
     (root/folder).mkdir(parents=True,exist_ok=True)
 print("Migration complete. Existing checkpoints, backup notes and processing state preserved.")
 print("Review custom absolute paths in TOMLs and regenerate service manifests before restarting.")

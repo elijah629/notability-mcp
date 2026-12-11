@@ -25,6 +25,17 @@ pub struct Recording {
     pub path: PathBuf,
 }
 
+/// Extract only the requested one-based recording, without rendering the note.
+#[cfg(target_os = "macos")]
+pub fn extract_recording(input: &Path, scratch: &Path, number: usize) -> Result<(Recording, usize)> {
+    Bundle::open(input, scratch)?.recording(number)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn extract_recording(_: &Path, _: &Path, _: usize) -> anyhow::Result<(Recording, usize)> {
+    anyhow::bail!("Native Notability recording extraction requires macOS")
+}
+
 /// Read a native bundle, reconstruct visible pages and extract its recordings.
 /// The caller owns the private scratch directory and the destination PDF.
 #[cfg(target_os = "macos")]

@@ -180,7 +180,8 @@ async fn send_file(config: &Config, id: &str, format: &str) -> Response {
 
 #[derive(Default, Deserialize)]
 struct TranscriptionQuery {
-    backend: Option<audio::Backend>,
+    #[serde(flatten)]
+    options: audio::Options,
 }
 
 async fn transcribe_audio(
@@ -207,7 +208,7 @@ async fn transcribe_audio(
     let result = async {
         let tmp = tempfile::NamedTempFile::new()?;
         tokio::fs::write(tmp.path(), bytes).await?;
-        engine.transcribe(tmp.path(), query.backend).await
+        engine.transcribe(tmp.path(), query.options).await
     }.await;
     match result {
         Ok(transcript) => ([(header::CACHE_CONTROL, "private, no-store")], axum::Json(transcript)).into_response(),
@@ -266,7 +267,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let protected = if config.audio.is_some() {
         protected.merge(Router::new()
             .route("/transcribe", post(transcribe_audio))
-            .layer(DefaultBodyLimit::max(audio::MAX_UPLOAD))
+            .layer(DefaultBodyLimit::max(crate::upload::LIMIT))
             .with_state(handler))
     } else { protected };
     let protected = protected.route_layer(middleware::from_fn_with_state(auth, authorized));
@@ -295,15 +296,16 @@ mod transcription_tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    #[ignore = "requires FFmpeg, whisper-cli, a local model, and a synthetic spoken fixture"]
+    #[ignore = "requires FFmpeg, the local MLX runtime, and a synthetic spoken fixture"]
     async fn direct_api_transcribes_real_audio() {
         let fixture = std::env::var("NOTABILITY_TEST_AUDIO").unwrap();
-        let model = std::env::var("NOTABILITY_TEST_MODEL").unwrap();
+        let setting = |name| serde_json::to_string(&std::env::var(name).unwrap()).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let config_file = scratch.path().join("notability-mcp.toml");
         std::fs::write(&config_file, format!(
-            "[mcp.transcription]\nmodel = {}\n",
-            serde_json::to_string(&model).unwrap()
+            "[transcription]\ncohere_model = {}\nqwen_model = {}\npython = {}\nworker = {}\nffmpeg = {}\n",
+            setting("NOTABILITY_TEST_MODEL"), setting("NOTABILITY_TEST_QWEN"),
+            setting("NOTABILITY_TEST_PYTHON"), setting("NOTABILITY_TEST_WORKER"), setting("NOTABILITY_TEST_FFMPEG")
         )).unwrap();
         let config = Arc::new(Config::read(&config_file).unwrap());
         let server = Server::new(config, true, Arc::new(Downloads::default()));
@@ -313,7 +315,7 @@ mod transcription_tests {
             StatusCode::FORBIDDEN);
         assert_eq!(transcribe_audio(State(server.clone()), Query(TranscriptionQuery::default()), request(true, Body::empty())).await.status(),
             StatusCode::BAD_REQUEST);
-        let response = transcribe_audio(State(server), Query(TranscriptionQuery { backend: Some(audio::Backend::Whisper) }), request(true, Body::from(std::fs::read(fixture).unwrap()))).await;
+        let response = transcribe_audio(State(server.clone()), Query(TranscriptionQuery { options: audio::Options { backend: Some(notability_transcription::Backend::Cohere), language: Some("en".into()), ..Default::default() } }), request(true, Body::from(std::fs::read(&fixture).unwrap()))).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
@@ -321,5 +323,27 @@ mod transcription_tests {
         assert_eq!(result["language"], "en");
         assert!(result["text"].as_str().unwrap().to_lowercase().contains("cascade pivot"), "{result}");
         assert!(result["segments"][0]["end_ms"].as_u64().unwrap() > 0);
+        let response = transcribe_audio(State(server), Query(TranscriptionQuery {
+            options: audio::Options { backend: Some(notability_transcription::Backend::Qwen), ..Default::default() },
+        }), request(true, Body::from(std::fs::read(&fixture).unwrap()))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let qwen: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(qwen["engine"], "qwen3-asr-1.7b");
+        assert!(qwen["text"].as_str().unwrap().to_lowercase().contains("cascade pivot"), "{qwen}");
+        if let Ok(path) = std::env::var("NOTABILITY_TEST_LONG_AUDIO") {
+            let long = Server::new(Arc::new(Config::read(&config_file).unwrap()), true, Arc::new(Downloads::default()));
+            let options = audio::Options {
+                backend: Some(notability_transcription::Backend::Cohere), language: Some("en".into()),
+                diarize: Some(true),
+            };
+            let response = transcribe_audio(State(long), Query(TranscriptionQuery { options }), request(true, Body::from(std::fs::read(path).unwrap()))).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await.unwrap()).unwrap();
+            assert!(result["duration_ms"].as_u64().unwrap() > 3_600_000);
+            let segments = result["segments"].as_array().unwrap();
+            assert!(segments.iter().any(|segment| segment["start_ms"].as_u64().unwrap() > 3_600_000 &&
+                segment["text"].as_str().unwrap().to_lowercase().contains("cascade pivot")
+                && segment["speaker"] == "right_channel"), "{result}");
+        }
     }
 }

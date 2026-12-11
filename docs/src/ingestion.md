@@ -9,18 +9,20 @@ nix run .#notability-ingest -- run --once
 
 ## Transcription and OCR
 
-Build the Swift helper with Xcode's command line tools on macOS 15 or newer. Ingest looks for it at `library/state/bin/notability-parakeet` by default.
+Set a single `[transcription]` table as shown in [the example TOML](../examples/notability-mcp.toml). The ingestion worker uses its default backend to index embedded recordings. Changing the model does not rewrite existing note backups or force a bulk reprocess. For a new setup on Apple Silicon:
 
-```sh
-swift build -c release --package-path tools/parakeet --scratch-path "$PWD/target/parakeet"
-install -d -m 700 library/state/bin
-install -m 755 target/parakeet/release/notability-parakeet library/state/bin/
-library/state/bin/notability-parakeet --prepare
-```
+1. Provision Python 3.12, FFmpeg and MLX Audio. Example:
+   `uv pip install --python /path/to/venv/bin/python 'mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@c69a7fcefa35b98f1fe891edddfc124e02afeb91'`.
+2. Download the [Cohere BF16 checkpoint](https://huggingface.co/mlx-community/cohere-transcribe-2.0-bf16)
+   and optionally [Qwen3-ASR-1.7B 8-bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit)
+   into dedicated local directories. Point `cohere_model` and `qwen_model` to those directories
+   and `worker` to `tools/transcription/mlx_worker.py`. Inference is offline.
+3. On an old deployment, remove `[mcp.transcription]` and the ingestion-specific audio settings
+   before switching both binaries to this shared configuration. Keep the original backups.
 
-Preparation downloads Parakeet and its vocabulary rescoring models into `library/ml/parakeet/`. Ingestion runs Core ML transcription with those models, then indexes the recording text alongside the note. Put global vocabulary terms in `library/state/vocabulary.txt`, one per line. Optional topic-specific terms go in `library/state/vocabulary-contexts.json`, where each key is a case-insensitive substring of the note context and each value is an array of terms.
-
-For OCR on scanned PDFs, build the Vision helper with `swiftc -O tools/parakeet/notability-ocr.swift -o library/state/bin/notability-ocr`, then set `ocr_cli = "state/bin/notability-ocr"`. Configure `ffmpeg` and `pdftotext` in `[ingest]`.
+For OCR on scanned PDFs, build the optional Vision helper with
+`swiftc -O tools/notability-ocr.swift -o library/state/bin/notability-ocr`, then set
+`ocr_cli = "state/bin/notability-ocr"` under `[ingest]`. The PDF tool is also configured there.
 
 ## WebDAV backups
 

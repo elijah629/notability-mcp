@@ -10,11 +10,24 @@ Use `generate_ink` for standalone strokes or `create_worksheet` for automatic mi
 
 Omit `seed` for fresh handwriting. For `generate_ink` and `create_worksheet`, an optional seed is a reproducible base for the whole request, and the result reports the base used. Each generated equation or text segment, including repeated content, gets a distinct variation. In `compose_document`, each handwriting object can supply its own base; object and segment order determine the variation. Reuse the same input, styles and seed to reproduce the ink.
 
-For uploaded PDFs, configure exact trusted download hostnames under `mcp.upload_hosts`. The `inspect_document` and `compose_document` tools advertise ChatGPT file parameters. Inspect returns a temporary ID, page geometry and a raster preview; compose with that ID or pass an attached PDF directly. PDF inputs are size-limited, HTTPS-only, and fetched without redirects or proxy use. All original pages must be represented in the composition. Temporary imports are removed after successful composition or expiry. Use `get_files` for fresh download links. Use `background: true` for long compositions. The response provides an explicit job ID; `get_job` returns pending, completed, failed or interrupted. Job results persist until expiry, but active work is interrupted on process restart. Direct `.note` attachment import and lossless modern archive editing are not implemented in this change.
+For uploaded PDFs, configure exact trusted download hostnames under `mcp.upload_hosts`. The `inspect_document` and `compose_document` tools advertise ChatGPT file parameters. Inspect returns a temporary ID, page geometry and a raster preview; compose with that ID or pass an attached PDF directly. Attachment downloads are size-limited and HTTPS-only. Every redirect is checked against the host policy and DNS-pinned to public IPv4; proxies are not used. Regional ChatGPT attachment hosts under OpenAI’s domain are supported; shared hosting services still need exact administrator-approved names. All original pages must be represented in the composition. Temporary imports are removed after successful composition or expiry. Use `get_files` for fresh download links. Use `background: true` for long compositions. The response provides an explicit job ID; `get_job` returns pending, completed, failed or interrupted. Job results persist until expiry, but active work is interrupted on process restart. Direct `.note` attachment import and lossless modern archive editing are not implemented in this change.
 
 Scrawler caches the style-only FiLM projections across text lines, without changing the sampler or model. Set `NOTABILITY_DISABLE_ENGLISH_FILM_CACHE=1` to compare against the uncached path.
 
 Set `mcp.warm_models = true` on an always-on generation server to exercise the default English and math models once in the background at startup. Search, note reads and status checks remain available. `model_status` reports startup readiness and per-model time; handwriting requests during warmup should wait and retry. Neither the warmup samples nor their strokes are saved. The engines remain resident until the MCP process stops; new tensor shapes can still incur some first-use compilation. Model-free deployments can leave this off.
+
+## Standalone audio transcription
+
+Enable the shared `[transcription]` table and attach audio or video to `transcribe_audio`. The first audio track streams through bounded model windows with no recording-duration cap. Attachment transport still accepts up to 64 MiB; ChatGPT can impose a smaller client limit. Poll `get_transcription` after `poll_after_seconds`, then follow `result.next_offset` for every timestamped segment. The normal export retention policy applies. Temporary audio is deleted after processing.
+
+Cohere Transcribe 2.0 BF16 is the default; set `backend: "qwen"` for Qwen3-ASR-1.7B. `language: "auto"` lets either recognize audio without a specified language. A code like `"es"` specifies the spoken language. Qwen reports detected languages and window-level timings. Cohere supplies word timing where alignment is available, but does not identify its auto-detected language in the result. `diarize: true` labels dominant left/right channels only where speakers were separately recorded.
+
+Use `transcribe_note_recording` with a synced native note ID and a one-based `recording` number
+(default: 1). It accepts the same model and language options and returns a fresh job without changing
+either the note or its existing indexed transcript. New or changed backups automatically use this
+same engine when processed by ingestion.
+
+The direct authenticated `POST /transcribe` endpoint returns the transcript in its HTTP response and accepts the same options as query parameters. It is separate from the ChatGPT tool and remains synchronous.
 
 ## Native worksheets and ink
 

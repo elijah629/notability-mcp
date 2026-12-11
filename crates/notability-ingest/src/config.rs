@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -22,21 +22,10 @@ pub struct Config {
     #[serde(rename = "library_user", default, skip_serializing)]
     _retired_library_user: Option<String>,
     pub state_dir: PathBuf,
-    #[serde(default = "parakeet")]
-    pub parakeet_cli: PathBuf,
-    #[serde(default = "ffmpeg")]
-    pub ffmpeg: PathBuf,
+    #[serde(skip)]
+    pub audio: Option<notability_transcription::Engine>,
     pub pdftotext: Option<PathBuf>,
     pub ocr_cli: Option<PathBuf>,
-    // Read legacy configurations without using any Whisper settings.
-    #[serde(rename = "whisper_model", default, skip_serializing)]
-    _retired_whisper_model: Option<PathBuf>,
-    #[serde(rename = "whisper_cli", default, skip_serializing)]
-    _retired_whisper_cli: Option<PathBuf>,
-    #[serde(rename = "language", default, skip_serializing)]
-    _retired_language: Option<String>,
-    #[serde(rename = "vad_model", default, skip_serializing)]
-    _retired_vad_model: Option<PathBuf>,
     #[serde(default = "interval")]
     pub reconcile_seconds: u64,
     #[serde(default = "settle")]
@@ -45,13 +34,6 @@ pub struct Config {
     pub max_note_mib: u64,
 }
 
-fn ffmpeg() -> PathBuf {
-    "/opt/homebrew/bin/ffmpeg".into()
-}
-fn parakeet() -> PathBuf {
-    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-        .join(".local/bin/notability-parakeet")
-}
 fn interval() -> u64 {
     300
 }
@@ -75,6 +57,7 @@ impl Config {
         let table: toml::Table = toml::from_str(&input)
             .map_err(|error| anyhow::anyhow!("Invalid config: {}", error.message()))?;
         let base = path.parent().context("Config must have a parent directory")?;
+        let transcription = table.get("transcription").map(|v| v.clone().try_into::<notability_transcription::Settings>()).transpose()?;
         let mut result: Self = match table.get("library") {
             Some(settings) => {
                 let settings: notability_library::Settings = settings.clone().try_into()?;
@@ -90,12 +73,6 @@ impl Config {
                     &base.join(settings.root),
                     settings.legacy_note_root.as_deref(),
                 )?;
-                if !ingest.contains_key("parakeet_cli") {
-                    ingest.insert(
-                        "parakeet_cli".into(),
-                        toml::Value::try_from(library.state.join("bin/notability-parakeet"))?,
-                    );
-                }
                 ingest.insert("root_dir".into(), toml::Value::try_from(library.root)?);
                 ingest.insert("state_dir".into(), toml::Value::try_from(library.state)?);
                 let mut config: Self = toml::Value::Table(ingest).try_into()?;
@@ -116,9 +93,8 @@ impl Config {
                 *item = base.join(&item);
             }
         }
-        for tool in [&mut result.ffmpeg, &mut result.parakeet_cli]
-            .into_iter().chain([&mut result.pdftotext, &mut result.ocr_cli].into_iter().flatten())
-        {
+        result.audio = transcription.map(|settings| settings.resolve(base, &result.state_dir));
+        for tool in [&mut result.pdftotext, &mut result.ocr_cli].into_iter().flatten() {
             if tool.components().count() > 1 {
                 *tool = base.join(&tool);
             }
@@ -173,14 +149,9 @@ impl Config {
             listen,
             backup_user,
             _retired_library_user: None,
-            ffmpeg: ffmpeg(),
+            audio: None,
             pdftotext: None,
             ocr_cli: None,
-            parakeet_cli: parakeet(),
-            _retired_whisper_model: None,
-            _retired_whisper_cli: None,
-            _retired_language: None,
-            _retired_vad_model: None,
             reconcile_seconds: interval(),
             settle_seconds: settle(),
             max_note_mib: max_note(),

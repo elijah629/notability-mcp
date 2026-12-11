@@ -3,7 +3,6 @@ mod http;
 mod library;
 mod index;
 mod upload;
-mod audio;
 mod jobs;
 mod warmup;
 mod native;
@@ -12,8 +11,9 @@ mod ink_move;
 
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use notability_transcription as audio;
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt, handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ServerCapabilities, ServerInfo}, service::{RequestContext, RoleServer},
@@ -101,10 +101,34 @@ struct File {
 
 #[derive(Deserialize, JsonSchema)]
 struct TranscribeAudio {
-    /// Select whisper or parakeet. If omitted, use the server default.
-    backend: Option<audio::Backend>,
+    #[serde(flatten)]
+    options: audio::Options,
     /// One uploaded audio or video file; only the first audio track is transcribed.
     file: upload::Attachment,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TranscribeNoteRecording {
+    /// Synced native note ID returned by search or list_notes.
+    id: String,
+    /// One-based recording number in the note. Defaults to the first.
+    recording: Option<usize>,
+    #[serde(flatten)]
+    options: audio::Options,
+}
+
+enum TranscriptionSource {
+    Upload(upload::Attachment),
+    Note { id: String, number: usize },
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TranscriptionPage {
+    /// Job ID returned by transcribe_audio or transcribe_note_recording.
+    id: String,
+    /// Segment offset from next_offset. Omit on the first request.
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -168,6 +192,8 @@ struct Inspect {
     #[serde(default = "first_page")]
     page: usize,
 }
+fn advance_transcription(progress: &mut jobs::Progress) { progress.phase("transcribing_audio"); }
+
 fn first_page() -> usize { 1 }
 
 fn reply(result: Value) -> Result<CallToolResult, ErrorData> {
@@ -199,7 +225,13 @@ impl Server {
                 route.attr.meta = Some(meta);
             }
         }
-        if config.audio.is_none() { tool_router.map.remove("transcribe_audio"); }
+        if config.audio.is_none() {
+            for name in ["transcribe_audio", "transcribe_note_recording", "get_transcription"] {
+                tool_router.map.remove(name);
+            }
+        } else if !cfg!(target_os = "macos") {
+            tool_router.map.remove("transcribe_note_recording");
+        }
         let boot = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
         let authoring = Arc::new(Semaphore::new(1));
         let warmup = warmup::Warmup::start(config.clone(), authoring.clone());
@@ -240,14 +272,86 @@ impl Server {
         Ok(())
     }
 
-    #[tool(description = "Transcribe an uploaded audio file locally with Whisper or Parakeet. Returns plain text and segments with millisecond timestamps. Does not create or edit any note. Accepts up to 64 MiB and 15 minutes.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Start local transcription of an uploaded audio/video file. Streams long recordings without a duration cap; upload limit is 64 MiB. Poll get_transcription with the returned ID, then follow next_offset for the complete transcript.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     async fn transcribe_audio(&self, Parameters(input): Parameters<TranscribeAudio>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         self.can_write(&context).map_err(user_error)?;
-        let engine = self.config.audio.as_ref().ok_or_else(|| ErrorData::internal_error("Transcription is disabled", None))?;
-        let _permit = self.transcription.try_acquire().map_err(|_| ErrorData::internal_error("Transcription is busy; retry shortly.", None))?;
-        let file = upload::fetch(&self.config, input.file).await.map_err(user_error)?;
-        let transcript = engine.transcribe(file.path(), input.backend).await.map_err(user_error)?;
-        reply(serde_json::to_value(transcript).map_err(|e| user_error(e.into()))?)
+        self.start_transcription(TranscriptionSource::Upload(input.file), input.options)
+    }
+
+    #[tool(description = "Transcribe a recording embedded in a synced Notability note using the same local engine as uploaded audio. Read the note ID from search/list_notes. Does not modify the note or its indexed transcript. Poll get_transcription with the returned job ID.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    async fn transcribe_note_recording(&self, Parameters(input): Parameters<TranscribeNoteRecording>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let number = input.recording.unwrap_or(1);
+        if number == 0 { return Err(ErrorData::invalid_params("Recording numbers start at one", None)); }
+        self.start_transcription(TranscriptionSource::Note { id: input.id, number }, input.options)
+    }
+
+    fn start_transcription(&self, source: TranscriptionSource, options: audio::Options) -> Result<CallToolResult, ErrorData> {
+        let config = self.config.clone();
+        let permit = self.transcription.clone().try_acquire_owned()
+            .map_err(|_| ErrorData::internal_error("Transcription is busy; retry shortly.", None))?;
+        if config.audio.is_none() { return Err(ErrorData::internal_error("Transcription is disabled", None)); }
+        let mut progress = jobs::Progress::start_tagged(&config, &self.boot, 0, "transcription").map_err(user_error)?;
+        let accepted = progress.accepted();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = async {
+                let engine = config.audio.as_ref().context("Transcription is disabled")?;
+                match source {
+                    TranscriptionSource::Upload(attachment) => {
+                        progress.phase("downloading_audio");
+                        let file = upload::fetch(&config, attachment).await?;
+                        advance_transcription(&mut progress);
+                        Ok(serde_json::to_value(engine.transcribe(file.path(), options).await?)?)
+                    }
+                    TranscriptionSource::Note { id, number } => {
+                        progress.phase("extracting_recording");
+                        let note = library::file(&config, &id, "note")?.0;
+                        let (directory, recording, count) = tokio::task::spawn_blocking(move || -> Result<_> {
+                            let directory = tempfile::tempdir()?;
+                            let (recording, count) = notability_render::extract_recording(&note, directory.path(), number)?;
+                            Ok((directory, recording, count))
+                        }).await??;
+                        advance_transcription(&mut progress);
+                        let mut value = serde_json::to_value(engine.transcribe(&recording.path, options).await?)?;
+                        value["recording"] = serde_json::json!({"note_id": id, "number": number, "count": count, "file_name": recording.name});
+                        drop(directory);
+                        Ok(value)
+                    }
+                }
+            }.await;
+            if let Err(error) = progress.finish(result) { eprintln!("Could not record transcription result: {error:#}"); }
+        });
+        reply(accepted)
+    }
+
+    #[tool(description = "Read status and timestamped pages for an upload or note recording transcription job. Wait poll_after_seconds while pending; when completed follow next_offset to read all text. Speaker values are optional channel labels, not identities.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_transcription(&self, Parameters(input): Parameters<TranscriptionPage>, context: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.can_write(&context).map_err(user_error)?;
+        let boot = self.boot.clone();
+        self.run(false, move |config| {
+            let mut job = jobs::get(config, &input.id, &boot)?;
+            ensure!(job["kind"] == "transcription", "Not a transcription job");
+            if job["status"] == "completed" {
+                let result = &mut job["result"];
+                let all = result["segments"].take();
+                let all = all.as_array().context("Missing transcript segments")?;
+                let start = input.offset.min(all.len());
+                let mut end = start;
+                let mut chars = 0;
+                while end < all.len() {
+                    chars += all[end]["text"].as_str().unwrap_or("").len();
+                    if chars > 10_000 && end > start { break; }
+                    end += 1;
+                }
+                let page = &all[start..end];
+                result["text"] = serde_json::json!(page.iter().filter_map(|s| s["text"].as_str()).collect::<Vec<_>>().join(" "));
+                result["segments"] = serde_json::json!(page);
+                result["next_offset"] = serde_json::json!((end < all.len()).then_some(end));
+                result["total_segments"] = serde_json::json!(all.len());
+            }
+            Ok(job)
+        }).await
     }
 
     #[tool(description = "Find notes by title, extracted PDF text or recording transcript.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -320,6 +424,7 @@ impl Server {
         let downloads = self.downloads.clone();
         self.run(false, move |config| {
             let mut job = jobs::get(config,&input.id,&boot)?;
+            ensure!(job["kind"] != "transcription", "Use get_transcription for transcription jobs");
             if job["status"] == "completed" {
                 let result = job["result"].take();
                 job["result"] = downloads.with_links(config,result)?;
