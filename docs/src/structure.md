@@ -48,7 +48,7 @@ library/
 
 Managed directory names are lowercase. Original note names and collection subfolders are unchanged. WebDAV stores backups directly in `notability/`. MCP authoring never writes into that tree or `processed/`.
 
-Only the service config and required inference files need copying to the Mac. Scrawler source checkpoints and DiffMath training archives, corpora and optimizer state are not needed for inference. The trainer resolves paths relative to its TOML; the service resolves weights relative to `ml/` and reference images relative to `ml/scrawler/styles/`. The optional `[export].path` is relative to the training config. The library is Git-ignored.
+Only the service config and required inference files need copying to the Mac. Scrawler source checkpoints and DiffMath training archives, corpora and optimizer state are not needed for inference. From the repository root, the trainer uses `library/ml/diffmath/` for relative paths and writes `math.safetensors` there on export. The service resolves weights relative to `ml/` and reference images relative to `ml/scrawler/styles/`. The library is Git-ignored.
 
 Stop ingestion, MCP and training before migration:
 
