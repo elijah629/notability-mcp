@@ -103,18 +103,19 @@ pub fn search(config: &Config, query: &str) -> Result<Value> {
 pub fn read_text(path: &Path, limit: u64) -> Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 pub(crate) fn readable_markdown(config: &Config, relative: &Path) -> Result<PathBuf> {
-    resolve(&config.raw, relative)?;
-    resolve(&config.processed, &relative.join("note.md")).or_else(|error| {
-        if source_format(relative) == Some("source_markdown") {
-            resolve(&config.raw, relative)
-        } else {
-            Err(error)
-        }
-    })
+    let raw = resolve(&config.raw, relative)?;
+    markdown_for(config, relative, &raw)
+}
+
+pub(crate) fn markdown_for(config: &Config, relative: &Path, raw: &Path) -> Result<PathBuf> {
+    match resolve(&config.processed, &relative.join("note.md")) {
+        Err(_) if source_format(relative) == Some("source_markdown") => Ok(raw.to_owned()),
+        other => other,
+    }
 }
 
 pub fn fetch(config: &Config, id: &str, offset: usize) -> Result<Value> {
@@ -137,7 +138,7 @@ pub fn file(config: &Config, id: &str, format: &str) -> Result<(PathBuf, &'stati
     let relative = Path::new(id);
     let source = resolve(&config.raw, relative)?;
     match format {
-        "markdown" => Ok((readable_markdown(config, relative)?, "text/markdown; charset=utf-8")),
+        "markdown" => Ok((markdown_for(config, relative, &source)?, "text/markdown; charset=utf-8")),
         "source_markdown" if source_format(relative) == Some("source_markdown") =>
             Ok((source, "text/markdown; charset=utf-8")),
         "note" if source_format(relative) == Some("note") => Ok((source, "application/zip")),

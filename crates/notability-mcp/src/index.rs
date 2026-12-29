@@ -23,23 +23,40 @@ pub fn refresh(config: &Config) -> Result<()> {
     let paths = library::list(&config.raw, Path::new(""))?;
     let mut db = open(config)?;
     let tx = db.transaction()?;
-    tx.execute_batch("CREATE TEMP TABLE seen(id TEXT PRIMARY KEY);")?;
+    // FTS5 stores id as UNINDEXED. Remove all stale rows in one pass, then
+    // stream the replacement bodies into the same transaction.
+    tx.execute_batch("CREATE TEMP TABLE unchanged(id TEXT PRIMARY KEY);")?;
+    let mut changed = Vec::new();
     for relative in paths {
         let id = relative.to_str().expect("library paths are UTF-8");
         let raw = match library::resolve(&config.raw, &relative) { Ok(p) => p, Err(_) => continue };
+        let markdown = library::markdown_for(config, &relative, &raw).ok();
+        let raw_stamp = stamp(&raw)?;
+        let revision = match markdown.as_deref() {
+            Some(p) if p == raw => format!("{raw_stamp}:{raw_stamp}"),
+            Some(p) => format!("{raw_stamp}:{}", stamp(p)?),
+            None => format!("{raw_stamp}:"),
+        };
+        let previous: Option<String> = tx.prepare_cached("SELECT stamp FROM notes WHERE id=?1")?
+            .query_row([id], |r| r.get(0)).optional()?;
+        if previous.as_deref() == Some(&revision) {
+            tx.prepare_cached("INSERT INTO unchanged VALUES (?1)")?.execute([id])?;
+        } else {
+            changed.push((relative, revision));
+        }
+    }
+    if tx.execute("DELETE FROM notes WHERE id NOT IN (SELECT id FROM unchanged)", [])? > 0 {
+        tx.execute("DELETE FROM content WHERE id NOT IN (SELECT id FROM unchanged)", [])?;
+    }
+    for (relative, revision) in changed {
+        let id = relative.to_str().expect("library paths are UTF-8");
         let markdown = library::readable_markdown(config, &relative).ok();
-        let revision = format!("{}:{}", stamp(&raw)?, markdown.as_deref().map(stamp).transpose()?.unwrap_or_default());
-        tx.execute("INSERT INTO seen VALUES (?1)", [id])?;
-        let previous: Option<String> = tx.query_row("SELECT stamp FROM notes WHERE id=?1", [id], |r| r.get(0)).optional()?;
-        if previous.as_deref() == Some(&revision) { continue; }
         let body = markdown.as_deref().map(|p| library::read_text(p, library::MAX_TEXT)).transpose()?.unwrap_or_default();
         let title = relative.file_stem().and_then(|x| x.to_str()).unwrap_or(id);
-        tx.execute("DELETE FROM content WHERE id=?1", [id])?;
-        tx.execute("INSERT INTO content(id,title,path,body) VALUES (?1,?2,?1,?3)", params![id,title,body])?;
-        tx.execute("INSERT INTO notes VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp", params![id,revision])?;
+        tx.prepare_cached("INSERT INTO content(id,title,path,body) VALUES (?1,?2,?1,?3)")?
+            .execute(params![id,title,body])?;
+        tx.prepare_cached("INSERT INTO notes VALUES (?1,?2)")?.execute(params![id,revision])?;
     }
-    tx.execute("DELETE FROM content WHERE id NOT IN (SELECT id FROM seen)", [])?;
-    tx.execute("DELETE FROM notes WHERE id NOT IN (SELECT id FROM seen)", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -73,6 +90,33 @@ pub fn search(config: &Config, query: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refresh_replaces_changed_rows_and_drops_deleted_notes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("test.toml");
+        std::fs::write(&path, "")?;
+        let cfg = Config::read(&path)?;
+        let write = |name: &str, text: &str| std::fs::write(cfg.raw.join(name), text);
+        write("a.md", "unchanged")?;
+        write("b.md", "before")?;
+        write("c.md", "removed")?;
+        refresh(&cfg)?;
+        write("b.md", "replacement")?;
+        std::fs::rename(cfg.raw.join("c.md"), cfg.raw.join("d.md"))?;
+        refresh(&cfg)?;
+        refresh(&cfg)?;
+        let db = open(&cfg)?;
+        let mut stmt = db.prepare("SELECT id,body FROM content ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows, vec![
+            ("a.md".to_owned(), "unchanged".to_owned()),
+            ("b.md".to_owned(), "replacement".to_owned()),
+            ("d.md".to_owned(), "removed".to_owned()),
+        ]);
+        Ok(())
+    }
+
     #[test]
     fn escapes_search_syntax() {
         assert_eq!(query_tokens("Algebra 5.6 OR \"foo\""), "\"Algebra\"* AND \"5\"* AND \"6\"* AND \"OR\"* AND \"foo\"*");
