@@ -613,11 +613,9 @@ fn formatted(
             ("NBAttributedLayoutStringCodingKey", Tree::uid(attr_index)),
         ],
     )?;
-    let version = enc.add(Tree::int(5));
-    let alignment = enc.add(Tree::int(0));
     let mut fields = vec![
-        ("formatVersion", version),
-        ("formattedStringTextAlignmentKey", alignment),
+        ("formatVersion", Tree::int(5)),
+        ("formattedStringTextAlignmentKey", Tree::int(0)),
         ("attributedString", legacy),
         ("NBAttributedBackingString", backing),
     ];
@@ -1350,7 +1348,6 @@ pub fn make(
     let language = enc.value("en_US")?;
     let version = enc.value("15.4")?;
     let tags = enc.value("")?;
-    let format = enc.add(Tree::int(9));
     let root = enc.simple(
         "NoteTakingSession",
         [
@@ -1360,7 +1357,7 @@ pub fn make(
             ("subject", subject),
             ("tags", tags),
             ("creationDate", date),
-            ("sessionFormatVersion", format),
+            ("sessionFormatVersion", Tree::int(9)),
             ("contentPlaybackEventManager", playback),
             (
                 "NBNoteTakingSessionDocumentPaperLayoutModelKey",
@@ -1487,6 +1484,26 @@ mod native_export_tests {
         assert!(validate_generated(&path, "wrong", 2, &[]).is_err());
         assert!(validate_generated(&path, "Algebra _ review", 2, &["missing.pdf".into()]).is_err());
         assert_eq!(crate::validate_native_ink(&path).unwrap(), 2);
+
+        let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_name("Algebra _ review/Session.plist")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let archive: plist::Dictionary = plist::from_bytes(&bytes).unwrap();
+        let objects = archive["$objects"].as_array().unwrap();
+        let deref = |v: &plist::Value| &objects[v.as_uid().unwrap().get() as usize];
+        let root = deref(&archive["$top"].as_dictionary().unwrap()["$0"])
+            .as_dictionary()
+            .unwrap();
+        let text = deref(&root["richText"]).as_dictionary().unwrap();
+        assert_eq!(root["sessionFormatVersion"].as_unsigned_integer(), Some(9));
+        assert_eq!(text["formatVersion"].as_unsigned_integer(), Some(5));
+        assert_eq!(
+            text["formattedStringTextAlignmentKey"].as_unsigned_integer(),
+            Some(0)
+        );
     }
 
     #[test]
